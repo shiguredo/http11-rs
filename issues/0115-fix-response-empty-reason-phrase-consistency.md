@@ -2,7 +2,7 @@
 
 - Priority: High
 - Created: 2026-07-08
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-18
 - Model: Grok 4.5
 - Branch: feature/fix-response-empty-reason-phrase-consistency
 - Polished: {YYYY-MM-DD}
@@ -75,16 +75,17 @@ let mut response_for_headers = Response::new(status_code, reason_phrase)?;
 - `cargo test --all` が通る
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
 
-## 解決方法
-
-1. `Response::new` / `with_version` の reason 検証を Head と同じ分岐にする
-2. encoder の status-line 出力が空 reason で破綻しないことを確認・必要なら修正する
-3. `tests/test_response.rs` / `tests/test_encoder/` に空 reason の構築・encode テストを追加する
-4. `CHANGES.md` を更新する
-
 ## 影響範囲
 
 - `src/response.rs`
 - `src/encoder.rs` (出力確認)
 - `tests/test_response.rs` / `tests/test_encoder/**`
 - `examples/http11_reverse_proxy` (挙動改善。コード変更は必須ではない)
+
+## 解決方法
+
+- `src/response.rs` の `Response::new` / `Response::with_version` で reason-phrase が空のときは absent として許容し、非空のときのみ `is_valid_reason_phrase` を適用するようにした
+- `ResponseHead` / `Response::from_raw_parts` と空 reason-phrase の受理方針を一致させた
+- `encode_response` が空 reason-phrase を `HTTP/1.1 200 \r\n` 形式で出力することをテストで固定した
+- `tests/test_response.rs` に空 reason-phrase の構築と decoder 経由の再送信テストを追加した
+- `CHANGES.md` の `## develop` に `[FIX]` を追記した
