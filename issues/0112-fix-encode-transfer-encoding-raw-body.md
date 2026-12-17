@@ -2,7 +2,7 @@
 
 - Priority: High
 - Created: 2026-07-08
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-18
 - Model: Grok 4.5
 - Branch: feature/fix-encode-transfer-encoding-raw-body
 - Polished: {YYYY-MM-DD}
@@ -70,17 +70,17 @@ TE 値そのものの厳密検証 (chunked のみ / 重複 chunked 禁止等) �
 - `cargo test --all` が通る
 - `CHANGES.md` の `## develop` に `[FIX]` (必要ならエラー variant 追加なら破壊的変更の有無を明記) を追記する
 
-## 解決方法
-
-1. `encode_request` / `encode_response` に TE 存在かつ body ありの検査を追加する
-2. 必要なら `EncodeError` に専用 variant を追加する (既存 variant で足りるなら流用可)
-3. `tests/test_encoder/` に成功しないこと・エラー種別を固定するテストを追加する
-4. 既存の TE+body テストを更新する
-5. `CHANGES.md` を更新する
-
 ## 影響範囲
 
 - `src/encoder.rs`
 - `src/error.rs` (variant 追加時)
 - `tests/test_encoder/**` / 関連 PBT
 - 利用側で「TE を付けた Request/Response に body を載せて `encode()` していた」コードはコンパイルは通るが実行時 Err になる (正しい失敗)
+
+## 解決方法
+
+- `src/encoder.rs` の `encode_request` / `encode_response` を方針 B で修正し、`Transfer-Encoding: chunked` のときは body の有無に関わらず `encode_chunks` で chunked フレーミングと終端チャンクを出力するようにした
+- リクエストで chunked 以外の `Transfer-Encoding` を拒否する検証を追加した
+- レスポンスで chunked 以外の `Transfer-Encoding` は close-delimited として生の body を連結するようにした
+- `tests/test_encoder/main.rs` に chunked の body あり / なし、非 chunked リクエスト拒否、非 chunked レスポンスの生 body 応答のテストを追加した
+- `CHANGES.md` の `## develop` に `[FIX]` を追記した
