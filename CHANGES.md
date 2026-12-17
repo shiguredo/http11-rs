@@ -70,6 +70,8 @@
 
 ### misc
 
+- [UPDATE] examples の rustls 非推奨 API を `builder_with_provider` に置き換える
+  - @voluntas
 - [UPDATE] 公開 API のフィールドと variant の doc を補い、`missing_docs` lint を有効化する
   - クレート直下の doc にデコーダーのストリーミング利用例を移し、docs.rs で参照できるようにする
   - @voluntas
