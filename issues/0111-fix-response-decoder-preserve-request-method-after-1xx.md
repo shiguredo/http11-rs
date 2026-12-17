@@ -2,7 +2,7 @@
 
 - Priority: High
 - Created: 2026-07-08
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-18
 - Model: Grok 4.5
 - Branch: feature/fix-response-decoder-preserve-request-method-after-1xx
 - Polished: {YYYY-MM-DD}
@@ -88,16 +88,16 @@ keep-alive の次リクエスト用途としては正しいが、**同一リク�
 - `cargo test --all` が通る
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
 
-## 解決方法
-
-1. `src/decoder/response.rs` の Complete 遷移 / `decode()` 完了時の `request_method` クリア条件を「非 1xx 完了時のみ」に変更する
-2. 1xx 完了時は phase / バッファ関連のみリセットし method を残す
-3. `tests/test_decoder/` または `pbt/tests/prop_decoder/response/` に HEAD+100→200、CONNECT+1xx→2xx のテストを追加する
-4. 既存の method クリア PBT のコメントを「最終応答完了後」の意図に合わせて直す
-5. `CHANGES.md` を更新する
-
 ## 影響範囲
 
 - `src/decoder/response.rs`
 - `tests/test_decoder/**` / `pbt/tests/prop_decoder/response/**`
 - `examples/http11_client` / `examples/http11_reverse_proxy` は 1xx を最終扱いする別問題があるが、本 issue のスコープ外 (別 issue)
+
+## 解決方法
+
+- `src/decoder/response.rs` の `DecodePhase::Complete` 分岐と `decode()` 完了時で、直前の応答が 1xx のときは `request_method` をクリアせず保持するようにした
+- 最終応答 (非 1xx) の完了時のみ `request_method` をクリアし、keep-alive で次のレスポンスに HEAD / CONNECT の文脈が残らないようにした
+- `reset()` で `request_method` をクリアする既存動作を維持した
+- `tests/test_decoder/streaming.rs` に HEAD の 1xx → 200、CONNECT の 1xx → 2xx、一括 `decode()` の 1xx 後の最終応答を検証するテストを追加した
+- `CHANGES.md` の `## develop` に `[FIX]` を追記した
