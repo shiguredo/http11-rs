@@ -2,7 +2,7 @@
 
 - Priority: High
 - Created: 2026-07-08
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-18
 - Model: Grok 4.5
 - Branch: feature/fix-uri-empty-port-host-boundary
 - Polished: {YYYY-MM-DD}
@@ -71,15 +71,15 @@ fn test_uri_empty_port() {
 - `cargo test --all` が通る
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
 
-## 解決方法
-
-1. `parse_authority` の空 port 分岐で `host_end` を colon 前に設定する
-2. `tests/test_uri.rs` の期待値とコメントを修正する
-3. 必要なら PBT / fuzz で空 port を追加する
-4. `CHANGES.md` を更新する
-
 ## 影響範囲
 
 - `src/uri.rs`
 - `tests/test_uri.rs` / `pbt/tests/prop_uri.rs`
 - `host()` の戻り値に依存し `example.com:` を特殊扱いしていたコードがあれば要確認 (通常は存在しない想定)
+
+## 解決方法
+
+- `src/uri.rs` の `parse_authority` で空ポート (`host:`) の場合も `host_end` をコロン直前 (userinfo 補正後) に設定し、`port` を `None` にするようにした
+- IPv6 リテラル `[::1]:` の空ポートも host に余計な `:` を含めないようにした
+- `tests/test_uri.rs` の `test_uri_empty_port` の期待値を RFC 3986 Section 3.2.2 に準拠した値に更新し、userinfo 付きと IPv6 の回帰ケースを追加した
+- `CHANGES.md` の `## develop` に `[FIX]` を追記した
