@@ -696,6 +696,95 @@ fn test_set_cookie_domain_builder_validation() {
     assert!(matches!(result, Err(CookieError::InvalidAttribute)));
 }
 
+/// builder の Path / Domain は parse と同様に前後 OWS を除去して保持する
+#[test]
+fn test_set_cookie_builder_ows_trim_and_roundtrip() {
+    let parsed = SetCookie::parse("name=value; Path=/foo ; Domain= .Example.COM ", 2026)
+        .expect("Cookie のパースは成功するはず (実装バグ)");
+    assert_eq!(parsed.path(), Some("/foo"));
+    assert_eq!(parsed.domain(), Some("example.com"));
+
+    let built = SetCookie::new("name", "value")
+        .expect("Cookie の構築は成功するはず (実装バグ)")
+        .with_path("/foo ")
+        .expect("Path の検証は成功するはず (実装バグ)")
+        .with_domain(" .Example.COM ")
+        .expect("Domain の検証は成功するはず (実装バグ)");
+    assert_eq!(built.path(), Some("/foo"));
+    assert_eq!(built.domain(), Some("example.com"));
+    assert_eq!(built.path(), parsed.path());
+    assert_eq!(built.domain(), parsed.domain());
+
+    let displayed = built.to_string();
+    let reparsed =
+        SetCookie::parse(&displayed, 2026).expect("Cookie のパースは成功するはず (実装バグ)");
+    assert_eq!(reparsed.path(), Some("/foo"));
+    assert_eq!(reparsed.domain(), Some("example.com"));
+
+    // HTAB も OWS として前後から除去する
+    let built = SetCookie::new("name", "value")
+        .expect("Cookie の構築は成功するはず (実装バグ)")
+        .with_path("\t/bar\t")
+        .expect("Path の検証は成功するはず (実装バグ)")
+        .with_domain("\t.Example.COM\t")
+        .expect("Domain の検証は成功するはず (実装バグ)");
+    assert_eq!(built.path(), Some("/bar"));
+    assert_eq!(built.domain(), Some("example.com"));
+}
+
+/// parse の Path は CTL / obs-text を含むと無視される
+#[test]
+fn test_set_cookie_parse_path_invalid_chars_ignored() {
+    for input in [
+        "name=value; Path=/foo\u{1}",
+        "name=value; Path=/foo\u{7f}",
+        "name=value; Path=/foo\u{80}",
+        "name=value; Path=/日本",
+    ] {
+        let cookie =
+            SetCookie::parse(input, 2026).expect("Cookie のパースは成功するはず (実装バグ)");
+        assert!(
+            cookie.path().is_none(),
+            "不正な文字を含む Path は無視するはず: {input:?}"
+        );
+    }
+}
+
+/// builder の Path は CR / LF / `;` / obs-text を含むと拒否される
+#[test]
+fn test_set_cookie_builder_path_invalid_chars_rejected() {
+    for path in [
+        "",
+        "/foo\rbar",
+        "/foo\nbar",
+        "/foo;bar",
+        "/foo\u{7f}",
+        "/foo\u{80}",
+    ] {
+        let result = SetCookie::new("name", "value")
+            .expect("Cookie の構築は成功するはず (実装バグ)")
+            .with_path(path);
+        assert!(
+            matches!(result, Err(CookieError::InvalidAttribute)),
+            "不正な Path は拒否されるはず: {path:?}"
+        );
+    }
+}
+
+/// builder の Domain は空値・非 LDH を拒否する
+#[test]
+fn test_set_cookie_builder_domain_invalid_rejected() {
+    for domain in ["", "   ", "foo bar", "foo_bar", "日本.example"] {
+        let result = SetCookie::new("name", "value")
+            .expect("Cookie の構築は成功するはず (実装バグ)")
+            .with_domain(domain);
+        assert!(
+            matches!(result, Err(CookieError::InvalidAttribute)),
+            "不正な Domain は拒否されるはず: {domain:?}"
+        );
+    }
+}
+
 /// 負の Max-Age は 0 に clamp される
 #[test]
 fn test_set_cookie_negative_max_age_clamped() {

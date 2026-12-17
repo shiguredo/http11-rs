@@ -28,6 +28,7 @@ use io_uring::opcode;
 use io_uring::squeue::Flags;
 use io_uring::types::Fd;
 use io_uring::{IoUring, Probe};
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, SupportedCipherSuite};
@@ -419,7 +420,9 @@ fn load_tls_config(
     let key = PrivateKeyDer::from_pem_file(key_path)?;
 
     // kTLS 互換の暗号スイートのみを有効化
-    let mut config = ServerConfig::builder()
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
 

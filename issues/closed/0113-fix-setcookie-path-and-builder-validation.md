@@ -2,7 +2,7 @@
 
 - Priority: High
 - Created: 2026-07-08
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-18
 - Model: Grok 4.5
 - Branch: feature/fix-setcookie-path-and-builder-validation
 - Polished: 2026-09-08
@@ -84,14 +84,16 @@ Domain のラベル制約強化 (空ラベル禁止等) は本 issue に含め�
 - `cargo test --workspace` が通る
 - `CHANGES.md` に `[FIX]` (parse Path の文字種検証) を追記する。builder 署名の `[CHANGE]` は記載済みである
 
-## 解決方法
-
-1. `src/cookie.rs` の `SetCookie::with_path` / `SetCookie::with_domain` で、既存の検証・正規化前に parse と同じ `trim_ows` を適用する。path-value 検証ヘルパと parse への適用、builder の `Result` 化・検証、Max-Age の負値クランプは実装済みの処理を維持する
-2. `tests/test_cookie.rs` / `pbt/tests/prop_cookie.rs` に前後 OWS と round-trip、未検証の文字種の回帰条件を反映する。builder 呼び出しの `Result` 化への追従は完了済みである (examples に builder 利用はない)
-3. `CHANGES.md` に未記載の Path 文字種検証の `[FIX]` を追記する
-
 ## 影響範囲
 
 - `src/cookie.rs`
 - `tests/test_cookie.rs` / 関連 PBT
 - `SetCookie` builder を使う外部利用者 (署名変更は反映済み。残作業では前後 OWS の受理・格納値が変わる)
+
+## 解決方法
+
+- `src/cookie.rs` の `SetCookie::with_path` / `SetCookie::with_domain` に parse と同じ `trim_ows` を適用し、前後 SP / HTAB を除去してから検証・正規化するようにした
+- `with_path("/foo ")` は `"/foo"`、`with_domain(" .Example.COM ")` は `"example.com"` を保持し、`Display` 再 parse の round-trip が一致するようにした
+- `tests/test_cookie.rs` に前後 OWS と round-trip、parse Path の CTL / obs-text 無視、builder Path の CR / LF / `;` / obs-text 拒否、builder Domain の空値 / 非 LDH 拒否のテストを追加した
+- `pbt/tests/prop_cookie.rs` の Path / Domain ラウンドトリップ PBT で前後 OWS を付加した入力を検証するようにした
+- `CHANGES.md` の `## develop` に `[FIX]` (parse Path の文字種検証と builder の前後 OWS 処理) を追記した

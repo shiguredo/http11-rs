@@ -78,6 +78,15 @@ fn cookie_value_alnum(ctx: &mut noprop::TestCaseContext) -> String {
     s
 }
 
+/// OWS (SP / HTAB) の文字列を生成する
+fn ows(ctx: &mut noprop::TestCaseContext) -> String {
+    match noprop::sample_usize_in(ctx, 0..3) {
+        0 => String::new(),
+        1 => " ".to_string(),
+        _ => "\t".to_string(),
+    }
+}
+
 /// 元の戦略: "/[a-zA-Z0-9_-]{0,16}"
 fn cookie_path(ctx: &mut noprop::TestCaseContext) -> String {
     let len = noprop::sample_usize_in(ctx, 0..=16);
@@ -204,11 +213,14 @@ fn prop_set_cookie_with_attributes() -> noprop::TestResult {
         let name = cookie_name_alnum(ctx);
         let value = cookie_value_alnum(ctx);
         let path = cookie_path(ctx);
+        // builder は parse と同様に前後 OWS を除去するため、付加しても
+        // ラウンドトリップで元の path に戻ることを検証する。
+        let wrapped_path = format!("{}{}{}", ows(ctx), path, ows(ctx));
         let max_age = noprop::sample_u64_in(ctx, 0..=86400) as i64;
 
         let cookie = SetCookie::new(&name, &value)
             .expect("Cookie のパースは成功するはず (実装バグ)")
-            .with_path(&path)
+            .with_path(&wrapped_path)
             .expect("Path の検証は成功するはず (実装バグ)")
             .with_max_age(max_age)
             .with_secure(true)
@@ -282,10 +294,13 @@ fn prop_set_cookie_with_domain() -> noprop::TestResult {
         let name = cookie_name_alnum(ctx);
         let value = cookie_value_alnum(ctx);
         let domain = cookie_domain(ctx);
+        // builder は parse と同様に前後 OWS を除去するため、付加しても
+        // ラウンドトリップで元の domain に戻ることを検証する。
+        let wrapped_domain = format!("{}{}{}", ows(ctx), domain, ows(ctx));
 
         let cookie = SetCookie::new(&name, &value)
             .expect("Cookie のパースは成功するはず (実装バグ)")
-            .with_domain(&domain)
+            .with_domain(&wrapped_domain)
             .expect("Domain の検証は成功するはず (実装バグ)");
 
         let displayed = cookie.to_string();
