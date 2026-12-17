@@ -63,6 +63,10 @@
   - @voluntas
 - [FIX] chunked / header の行探索を前回位置から再開し、断片入力時の O(N²) 走査を解消する
   - @voluntas
+- [FIX] `SetCookie::parse` の Path 属性に path-value の文字種検証を追加し、builder の Domain / Path の前後 OWS 処理を parse と揃える
+  - CTL / obs-text / `;` を含む Path を無視する
+  - `with_domain` / `with_path` は前後 SP / HTAB を除去してから検証・正規化し、Display 再 parse の round-trip を保つ
+  - @voluntas
 
 ### misc
 
