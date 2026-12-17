@@ -417,10 +417,13 @@ impl SetCookie {
 
     /// Domain を設定
     ///
-    /// RFC 6265 Section 5.2.3 に合わせて先頭の "." を 1 つだけ除去し、
-    /// 小文字化した LDH 形式で保存する。空文字列や不正な文字は
-    /// `CookieError::InvalidAttribute` を返す。
+    /// 入力の前後の OWS (SP / HTAB) を除去したうえで、RFC 6265 Section 5.2.3 に
+    /// 合わせて先頭の "." を 1 つだけ除去し、小文字化した LDH 形式で保存する。
+    /// 空文字列や不正な文字は `CookieError::InvalidAttribute` を返す。
     pub fn with_domain(mut self, domain: &str) -> Result<Self, CookieError> {
+        // parse は属性値に trim_ows を適用してから検証するため、builder も同じ
+        // 前処理を行い、受理範囲と格納値を一致させる。
+        let domain = trim_ows(domain);
         let d = domain.strip_prefix('.').unwrap_or(domain);
         if d.is_empty() || d.starts_with('.') || !is_valid_domain_value(d) {
             return Err(CookieError::InvalidAttribute);
@@ -431,10 +434,13 @@ impl SetCookie {
 
     /// Path を設定
     ///
-    /// RFC 6265 Section 5.2.4 の path-value を要求する。
-    /// 空文字列、"/" 始まりでない値、制御文字を含む値は
+    /// 入力の前後の OWS (SP / HTAB) を除去したうえで、RFC 6265 Section 5.2.4 の
+    /// path-value を要求する。空文字列、"/" 始まりでない値、制御文字を含む値は
     /// `CookieError::InvalidAttribute` を返す。
     pub fn with_path(mut self, path: &str) -> Result<Self, CookieError> {
+        // parse は属性値に trim_ows を適用してから検証するため、builder も同じ
+        // 前処理を行い、末尾 OWS が Display 再 parse で失われる round-trip 破綻を防ぐ。
+        let path = trim_ows(path);
         if !is_valid_path_value(path) {
             return Err(CookieError::InvalidAttribute);
         }
