@@ -14,6 +14,7 @@
 - コメントはしっかり入れること
 - テストはコメントを重視すること
 - モックやスタブは絶対に利用しないこと
+- grep ではなく ripgrep (rg) を使うこと
 
 ## リポジトリ固有の設定について
 
@@ -25,11 +26,19 @@
 
 ## Git について
 
-- git 操作を行うときは `shiguredo-git` スキルを参照すること
+- git 操作や PR の作成・マージを行うときは `shiguredo-git` スキルを参照すること
 
 ## issues について
 
 - issues を作成・管理するときは `shiguredo-issues` スキルを参照すること
+
+## GitHub Actions について
+
+- GitHub Actions を作成・変更・レビューするときは `shiguredo-github-actions` スキルを参照すること
+
+## テストについて
+
+- テストを書く・レビューするときは `shiguredo-test` スキルを参照すること
 
 ## 言語について
 
@@ -37,6 +46,8 @@
 - Rust のコードを書くときは `shiguredo-rust` スキルを参照すること
 - Python のコードを書くときは `shiguredo-python` スキルを参照すること
 - TypeScript のコードを書くときは `shiguredo-typescript` スキルを参照すること
+- Swift のコードを書くときは `shiguredo-swift` スキルを参照すること
+- Lean を扱うときは `shiguredo-lean` スキルを参照すること
 
 ## 変更履歴について
 
