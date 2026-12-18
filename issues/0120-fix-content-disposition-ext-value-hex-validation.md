@@ -3,7 +3,7 @@
 - Created: 2026-12-18
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-content-disposition-ext-value-hex-validation
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-18
 
 ## 目的
 
@@ -19,7 +19,7 @@ RFC 8187 の ext-value は `%` の後に 2 桁の `HEXDIG` が続く形式のみ
 ## 設計方針
 
 - `%` の後 2 文字が ASCII の `HEXDIG` 2 文字であることを明示的に検証する
-- 検証後は既存の `from_hex_char` と同等の変換で 1 バイトを組み立てる
+- 検証後は `src/uri.rs` の `from_hex_char` と同等の変換で 1 バイトを組み立てる
 - `+` や `-` を含むパーセント表記を `ContentDispositionError::InvalidExtValue` で拒否する
 
 ## 完了条件
@@ -27,6 +27,6 @@ RFC 8187 の ext-value は `%` の後に 2 桁の `HEXDIG` が続く形式のみ
 - `ContentDisposition::parse("attachment; filename*=UTF-8''%+A")` が `InvalidExtValue` を返す
 - `%+1`、`%-A` などの不正な表記を拒否する
 - 通常の `%E6%97%A5%E6%9C%AC%E8%AA%9E` などの有効なパーセントエンコーディングは従来どおり受理される
-- 不正な 16 進表記と正常系の単体テストが追加されている
+- 不正な 16 進表記の単体テストが追加され、既存の正常系単体テスト (`tests/test_content_disposition.rs` の `test_parse_filename_ext`) が成功する
 - `make fmt && make clippy && make check && make test` がすべて成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
