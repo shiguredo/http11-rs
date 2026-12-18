@@ -3,7 +3,7 @@
 - Created: 2026-12-18
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-response-decoder-close-delimited-eof
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-18
 
 ## 目的
 
@@ -25,18 +25,28 @@
 
 ## 設計方針
 
-- EOF を受け取ったことを `eof: bool` のような状態として保持し、フェーズ遷移と独立して記録する
-- `CloseDelimited` では、バッファのデータを `peek_body()` / `consume_body()` で消費できる状態を維持する
-- バッファを消費し終えた後、かつ EOF が通知されている場合に `Complete` に遷移する
-- `decode()` の close-delimited 経路も、`mark_eof()` の呼び出し順に依存せずバッファ済みデータを取得できるようにする
-- `mark_eof()` をヘッダー完了前に呼んだ場合も、EOF 通知を保持して後続のデコードで反映する
+- EOF を受け取ったことを `eof: bool` として保持し、フェーズ遷移と独立して記録する。`eof` は close-delimited の完了判定にのみ使い、Content-Length / Chunked / None / Tunnel の挙動には影響させない
+- EOF 状態と close-delimited の完了判定は `ResponseDecoder` 側で行い、`RequestDecoder` と共有する `BodyDecoder` のインターフェースは変えない
+- `CloseDelimited` では、`mark_eof()` 後もバッファのデータを `peek_body()` / `consume_body()` で消費できるよう `BodyCloseDelimited` の状態を維持する
+- バッファが空の状態で EOF が通知された場合、またはバッファを消費し終えた後に EOF が通知されている場合に `Complete` に遷移する。`mark_eof()` 時にバッファが空なら即座に `Complete` にし、バッファが残る場合は最後の 1 バイトを消費するか `progress()` が空バッファを観測した時点で `Complete` にする
+- `ResponseDecoder::consume_body()` / `ResponseDecoder::progress()` は、EOF 通知済みの close-delimited でバッファを消費し終えたときに `BodyProgress::Complete` (trailers は空) を返す
+- `decode_headers()` が close-delimited を確定した時点でバッファが空かつ EOF 通知済みなら `Complete` に遷移し、ヘッダーのみの close-delimited 応答も `decode()` が `body: Some(vec![])` の `Response` を返せるようにする
+- `decode()` の close-delimited 経路も、`mark_eof()` の呼び出し順に依存せずバッファ済みデータを取得できるようにする。`decode()` を先に呼んで `None` を返した後に `mark_eof()` を呼ぶ順でも、それまでに `decoded_body` へ取り込んだデータを保持して完了させる
+- `mark_eof()` をヘッダー完了前に呼んだ場合も、EOF 通知を保持して後続のデコードで反映する。1xx の完了では `request_method` と同様に `eof` を保持して最終応答へ引き継ぎ、最終応答 (非 1xx) の完了時と `reset()` で `eof` をクリアする
+- `is_close_delimited()` は未消費のバッファデータが残る間は `true` を維持し、`Complete` 遷移後に `false` になる
+- 既存の公開ドキュメント (`ResponseDecoder::mark_eof` / `ResponseDecoder::decode` の doc コメントと `src/lib.rs` の close-delimited サンプル) を新しい契約に合わせて更新する
 
 ## 完了条件
 
 - `feed` → `decode_headers` → `mark_eof` → `peek_body` / `consume_body` の順でバッファ済みデータを全て取得できる
 - `feed` → `mark_eof` → `decode` でヘッダーとバッファ済みボディを取得できる
-- `mark_eof` 後に追加データがない場合、バッファ消費後に `Complete` へ遷移する
+- ヘッダーのみの close-delimited 応答に `feed` → `mark_eof` → `decode` を行い、`body: Some(vec![])` の `Response` を取得できる
+- `feed` → `decode` (`None`) → `mark_eof` → `decode` の順でも、バッファ済みボディを取得できる
+- `mark_eof` 後に追加データがない場合、バッファ消費後に `Complete` へ遷移し、最終データを消費した `consume_body` / 空バッファの `progress` は `BodyProgress::Complete` を返す
+- 1xx の後に最終 close-delimited 応答が続く場合でも、ヘッダー完了前に呼んだ `mark_eof` の通知が最終応答へ引き継がれる
+- `reset()` と最終応答の完了後に `eof` がクリアされ、後続のレスポンスのフレーミング判定に影響しない
 - close-delimited 以外の状態で `mark_eof` を呼んでも既存の挙動が壊れない
-- 上記の状態遷移を検証する単体テストが追加されている
+- 上記の再現ケースと状態遷移を検証する単体テストが追加されている
+- `is_close_delimited()` の新しい契約に合わせて既存 PBT `prop_response_is_close_delimited` を更新し、`ResponseDecoder::mark_eof` / `ResponseDecoder::decode` の doc コメントと `src/lib.rs` の close-delimited サンプルを新しい契約に更新する
 - `make fmt && make clippy && make check && make test` がすべて成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
