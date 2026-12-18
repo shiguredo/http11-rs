@@ -3,7 +3,7 @@
 - Created: 2026-12-18
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-reverse-proxy-upgrade-leftover-data
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-18
 
 ## 目的
 
@@ -18,15 +18,15 @@
 
 ## 設計方針
 
-- 101 Switching Protocols を検出した時点で、レスポンス側デコーダの `take_remaining()` を取得してダウンストリームへ転送してから `copy_bidirectional` を開始する
-- リクエスト側も Upgrade 要求でヘッダー終端後に残ったデータを `take_remaining()` で取得し、上流へ送信してからトンネルを開始する
+- 101 Switching Protocols を検出したら、`forward_informational_response` で 101 のヘッダーをダウンストリームへ送信した後、`copy_bidirectional` を開始する前に、レスポンス側デコーダの `take_remaining()` で取得したバッファ残りデータをダウンストリームへ転送して flush する
+- リクエスト側も Upgrade 要求でリクエストボディの処理を終えた後に `RequestDecoder::take_remaining()` でヘッダー終端後に残ったデータを取得し、上流へのリクエスト送信に続けてそのデータを送信する。101 を受信した場合は、その後に `copy_bidirectional` を開始する
 - 通常の HTTP リクエスト/レスポンス転送の挙動は変えない
 
 ## 完了条件
 
 - 101 のヘッダーと同時に届いた上流のプロトコルデータが欠落せずダウンストリームへ転送される
 - リクエストヘッダーと同時に届いたクライアントのプロトコルデータが欠落せず上流へ転送される
-- 101 前後のバッファ残りデータを検証するテストが追加されている
+- `examples/http11_reverse_proxy/tests/` に、101 のヘッダーと同時に受信した上流のプロトコルデータ、およびリクエストヘッダーと同時に受信したクライアントのプロトコルデータが欠落しないことを検証する結合テストが追加されている
 - 通常の Upgrade でない HTTP リクエスト/レスポンスの転送が壊れない
 - `make fmt && make clippy && make check && make test` がすべて成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
