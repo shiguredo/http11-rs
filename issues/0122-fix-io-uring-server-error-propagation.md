@@ -3,7 +3,7 @@
 - Created: 2026-12-18
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-io-uring-server-error-handling
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-18
 
 ## 目的
 
@@ -23,20 +23,21 @@
 - 不正な request-line やヘッダー
 - CRLF を含まないまま `DecoderLimits::max_buffer_size` を超えるデータ (デコーダの `BufferOverflow`)
 
-また `handle_write` や `submit_read` のエラーも同様に `main` へ伝播する。
+なお、`handle_write` や `submit_read` のエラーも `main` へ伝播するが、本 issue では `ConnectionState::Reading` ブランチのデコーダエラーのみを扱う。
 
 ## 設計方針
 
 - クライアント入力に起因するエラーは、その接続だけを閉じてサーバーを継続する
 - `handle_read` の `Reading` ブランチで `decoder.feed` と `decoder.decode` のエラーを捕捉し、`close_connection` を呼んで `Ok(())` を返す
-- 必要であればエラー応答 (400 Bad Request) を `pending_writes` に積んでから閉じる。ただし不正なデータで応答送出も失敗する可能性を考慮し、確実に接続を閉じる経路を優先する
-- `main` のイベントループで接続由来のエラーを `?` でプロセス終了にしない
+- エラー応答 (400 Bad Request) を返す場合は、`pending_writes` に積んでから `close_connection` を呼ぶのではなく、`ConnectionState::Writing` へ遷移して `submit_write` し、書き込み完了後に `Closing` から `close_connection` を呼ぶ。ただし不正なデータで応答送出も失敗する可能性を考慮し、まず接続を確実に閉じる経路を優先する
+- `handle_read` の `Reading` ブランチで捕捉したデコーダエラーを `main` のイベントループへ `?` で伝播させない
 
 ## 完了条件
 
 - 不正な request-line、不正なヘッダー、巨大な未完了ヘッダーを送ってもサーバープロセスが終了しない
 - エラーになった接続だけが閉じられ、他の接続とサーバー自体は継続する
 - `handle_read` の `Reading` ブランチで `decoder.feed` / `decoder.decode` のエラーが接続単位で処理される
-- エラー経路のテストまたは手動確認手順が issue に記録されている
+- エラー経路の手動確認手順 (Linux 環境でのサーバー起動、不正な request-line / ヘッダー / `DecoderLimits::max_buffer_size` を超える未完了ヘッダーの送信、接続クローズ後のプロセス継続の確認) をこの issue に追記する
 - `make fmt && make clippy && make check && make test` がすべて成功する
+- `examples/http11_server_io_uring` は workspace の `exclude` 対象なので、Linux 環境で `cargo fmt --check` (`examples/http11_server_io_uring` ディレクトリ) と `cargo clippy --manifest-path examples/http11_server_io_uring/Cargo.toml -- -D warnings` も成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
