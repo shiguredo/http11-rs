@@ -3,7 +3,7 @@
 - Created: 2026-12-18
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-reverse-proxy-absolute-form-host
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-18
 
 ## 目的
 
@@ -21,17 +21,19 @@
 
 ## 設計方針
 
-- upstream へ送るリクエストの request-target を origin-form に変換する
-  - `Uri::parse` で URI をパースし、`origin_form()` を得る
-  - origin-form の入力は従来どおりそのまま扱う
+- upstream へ送るリクエストの request-target のうち、http/https の absolute-form を origin-form に変換する
+  - クライアントの request-target が absolute-form の場合、`Uri::parse` でパースし、`scheme()` が `http` または `https` (case-insensitive) であることを確認してから `origin_form()` を得る
+  - OPTIONS の absolute-form で path が空かつ query がない場合は `*` に変換する (RFC 9112 Section 3.2.4)
+  - origin-form (先頭が `/`) と asterisk-form (`*`) の入力は従来どおりそのまま扱う
+  - http/https 以外のスキームや authority を持たない absolute-form は変換対象外とし、従来どおりの挙動にする
 - `Host` ヘッダーは upstream のホストで統一する
 - 変換できない不正な URI は従来どおりエラーにする
 
 ## 完了条件
 
-- absolute-form のリクエストを送っても `encode_request` が `HostAuthorityMismatch` を返さず上流へ転送される
+- http/https の absolute-form のリクエストを送っても `encode_request` が `HostAuthorityMismatch` を返さず上流へ転送される
 - origin-form のリクエストは従来どおり動作する
 - upstream の `Host` ヘッダーは引き続き upstream のホストになる
-- absolute-form と origin-form のテストが追加されている
+- `examples/http11_reverse_proxy/src/main.rs` の単体テストに、absolute-form から origin-form へ変換するケース、OPTIONS の absolute-form から `*` へ変換するケース、origin-form をそのまま維持するケースを追加する
 - `make fmt && make clippy && make check && make test` がすべて成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
