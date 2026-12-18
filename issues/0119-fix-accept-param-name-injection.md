@@ -3,7 +3,7 @@
 - Created: 2026-12-18
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-accept-parameter-name-validation
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-18
 
 ## 目的
 
@@ -33,7 +33,8 @@ HTTP デコーダ経由のヘッダー値は CR/LF を拒否しているが、`A
 ## 完了条件
 
 - `Accept::parse` が CR/LF、DQUOTE、HTAB、空文字列を含むパラメータ名を拒否する
-- `Accept::parse("text/html; a\r\nX-Injected: 1=2")` の `Display` 出力に改行が含まれない
+- `Accept::parse("text/html; a\r\nX-Injected: 1=2")` が `AcceptError::InvalidParameter` を返す
+- 有効なパラメータ名を含む入力から生成した `Display` 出力に改行が含まれない
 - 有効なパラメータ名 (`charset`, `q`, `x-custom`) は従来どおり受理される
 - CR/LF、DQUOTE、HTAB、空文字列、正常系の単体テストが追加されている
 - `make fmt && make clippy && make check && make test` がすべて成功する
