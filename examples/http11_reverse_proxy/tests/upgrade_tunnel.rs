@@ -329,6 +329,105 @@ async fn upgrade_rejection_does_not_forward_early_data() {
     drop(proxy);
 }
 
+/// absolute-form のリクエストが origin-form と upstream の Host で転送されること
+#[tokio::test]
+async fn absolute_form_request_is_forwarded_as_origin_form() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("上流リスナーの bind は成功するはず (実装バグ)");
+    let upstream_port = upstream_listener
+        .local_addr()
+        .expect("上流リスナーの local_addr は成功するはず (実装バグ)")
+        .port();
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut conn, _) = upstream_listener
+            .accept()
+            .await
+            .expect("上流への接続受付は成功するはず (実装バグ)");
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while find_header_end(&received).is_none() {
+            let n = tokio::time::timeout(READ_TIMEOUT, conn.read(&mut chunk))
+                .await
+                .expect("上流のリクエスト受信がタイムアウトした")
+                .expect("上流のリクエスト受信は成功するはず (実装バグ)");
+            assert!(n > 0, "上流へのリクエストが途中で切断された");
+            received.extend_from_slice(&chunk[..n]);
+        }
+        conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .expect("200 応答の送信は成功するはず (実装バグ)");
+        conn.flush()
+            .await
+            .expect("200 応答の flush は成功するはず (実装バグ)");
+        received
+    });
+
+    let (proxy, proxy_port) = start_reverse_proxy(upstream_port).await;
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("reverse proxy への接続は成功するはず (実装バグ)");
+    client
+        .write_all(
+            b"GET http://example.com/path?next=https://example.org/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("リクエストの送信は成功するはず (実装バグ)");
+    client
+        .flush()
+        .await
+        .expect("リクエストの flush は成功するはず (実装バグ)");
+
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while find_header_end(&received).is_none() || !received.ends_with(b"ok") {
+        let n = tokio::time::timeout(READ_TIMEOUT, client.read(&mut chunk))
+            .await
+            .expect("200 応答の受信がタイムアウトした")
+            .expect("200 応答の受信は成功するはず (実装バグ)");
+        assert!(n > 0, "200 応答が途中で切断された");
+        received.extend_from_slice(&chunk[..n]);
+    }
+    let client_header_end =
+        find_header_end(&received).expect("200 応答のヘッダー終端が見つからない (実装バグ)");
+    assert!(
+        received.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "200 応答が先頭にない: {:?}",
+        String::from_utf8_lossy(&received)
+    );
+    assert_eq!(
+        &received[client_header_end + 4..],
+        b"ok",
+        "200 応答のボディが一致しない"
+    );
+
+    let upstream_request = tokio::time::timeout(READ_TIMEOUT, upstream_task)
+        .await
+        .expect("上流タスクが時間内に終了しなかった")
+        .expect("上流タスクがパニックした");
+    let upstream_header_end = find_header_end(&upstream_request)
+        .expect("上流リクエストのヘッダー終端が見つからない (実装バグ)");
+    let request_head = String::from_utf8_lossy(&upstream_request[..upstream_header_end]);
+    assert!(
+        request_head.starts_with("GET /path?next=https://example.org/ HTTP/1.1\r\n"),
+        "absolute-form が origin-form に変換されていない: {request_head}"
+    );
+    let upstream_host = format!("Host: 127.0.0.1:{upstream_port}");
+    assert!(
+        has_header_line(&upstream_request[..upstream_header_end], &upstream_host),
+        "upstream の Host ヘッダーが upstream のホストになっていない: {request_head}"
+    );
+    assert!(
+        !has_header_line(
+            &upstream_request[..upstream_header_end],
+            "Host: example.com"
+        ),
+        "元の Host ヘッダーが残っている: {request_head}"
+    );
+    drop(proxy);
+}
+
 /// Upgrade でない通常の HTTP リクエストとレスポンスが転送されること
 #[tokio::test]
 async fn normal_http_forwarding_still_works() {
