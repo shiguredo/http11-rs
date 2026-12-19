@@ -190,8 +190,21 @@ impl ContentDisposition {
             }
 
             if let Some(eq_pos) = part.find('=') {
-                let param_name = trim_ows(&part[..eq_pos]).to_ascii_lowercase();
+                let param_name = trim_ows(&part[..eq_pos]);
                 let param_value = trim_ows(&part[eq_pos + 1..]);
+
+                // RFC 6266 Section 4.1: disposition-parm の名前は token、または ext-token
+                // (token 文字の末尾に "*") であり、tchar には "*" が含まれる
+                // (RFC 9110 Section 5.6.2)。空文字列は token = 1*tchar に反するため不正になる。
+                // 本検証は本リリース時点の RFC 6266 / RFC 9110 に基づく。
+                // 将来の RFC 改訂や erratum で token の ABNF が変更される可能性がある。
+                // 検証しないまま parameters へ格納すると Display が名前をそのまま出力するため、
+                // CR/LF はヘッダー注入 (CWE-113)、DQUOTE は引用符構造を壊し、HTAB は
+                // tchar 外の OWS がパラメータ名に混入して解釈差を生む経路になる。
+                if !is_valid_token(param_name) {
+                    return Err(ContentDispositionError::InvalidParameter);
+                }
+                let param_name = param_name.to_ascii_lowercase();
 
                 // 重複パラメータチェック
                 if seen_params.iter().any(|n: &String| n == &param_name) {

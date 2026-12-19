@@ -57,6 +57,8 @@
   - CTL / obs-text / `;` を含む Path を無視する
   - `with_domain` / `with_path` は前後 SP / HTAB を除去してから検証・正規化し、Display 再 parse の round-trip を保つ
   - @voluntas
+- [FIX] Content-Disposition のパラメータ名検証不足によるヘッダー注入を修正する
+  - @voluntas
 
 ### misc
 

@@ -244,6 +244,124 @@ fn test_content_disposition_parameter_case_insensitive() {
 }
 
 // ========================================
+// パラメータ名の token 検証 (RFC 6266 Section 4.1 / RFC 9110 Section 5.6.2)
+// ========================================
+
+#[test]
+fn test_content_disposition_parameter_name_rejects_cr_lf() {
+    // パラメータ名に CR / LF が含まれると Display でヘッダー注入に使われ得るため拒否する
+    for c in ['\r', '\n'] {
+        let input = format!("attachment; a{}b=1", c);
+        let result = ContentDisposition::parse(&input);
+        assert!(
+            matches!(result, Err(ContentDispositionError::InvalidParameter)),
+            "char {:?} を含むパラメータ名は InvalidParameter であるべき: {:?}",
+            c,
+            result
+        );
+    }
+
+    // ヘッダー注入の再現例そのものも拒否する
+    let result = ContentDisposition::parse("attachment; a\r\nX-Injected: 1=2");
+    assert!(
+        matches!(result, Err(ContentDispositionError::InvalidParameter)),
+        "CR/LF を含むパラメータ名は InvalidParameter であるべき: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_content_disposition_parameter_name_rejects_dquote_and_htab() {
+    // DQUOTE は tchar に含まれないためパラメータ名として不正
+    let result = ContentDisposition::parse("attachment; a\"b=1");
+    assert!(
+        matches!(result, Err(ContentDispositionError::InvalidParameter)),
+        "DQUOTE を含むパラメータ名は InvalidParameter であるべき: {:?}",
+        result
+    );
+
+    // HTAB は前後の OWS としてのみ許され、パラメータ名の途中では不正
+    let result = ContentDisposition::parse("attachment; a\tb=1");
+    assert!(
+        matches!(result, Err(ContentDispositionError::InvalidParameter)),
+        "HTAB を含むパラメータ名は InvalidParameter であるべき: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_content_disposition_parameter_name_rejects_non_tchar_chars() {
+    // tchar 以外の ASCII 文字の代表例
+    for c in [
+        '\0', '\x1f', ':', '@', '/', '(', ')', ',', '<', '>', '?', '[', ']', '{', '}', '\\', ' ',
+        '\x7f',
+    ] {
+        let input = format!("attachment; a{}b=1", c);
+        let result = ContentDisposition::parse(&input);
+        assert!(
+            matches!(result, Err(ContentDispositionError::InvalidParameter)),
+            "char {:?} を含むパラメータ名は InvalidParameter であるべき: {:?}",
+            c,
+            result
+        );
+    }
+
+    // 非 ASCII 文字も tchar ではない
+    let result = ContentDisposition::parse("attachment; 名前=1");
+    assert!(
+        matches!(result, Err(ContentDispositionError::InvalidParameter)),
+        "非 ASCII 文字を含むパラメータ名は InvalidParameter であるべき: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_content_disposition_parameter_name_rejects_empty() {
+    // token = 1*tchar のため、空のパラメータ名は不正
+    let result = ContentDisposition::parse("attachment; =value");
+    assert!(
+        matches!(result, Err(ContentDispositionError::InvalidParameter)),
+        "空のパラメータ名は InvalidParameter であるべき: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_content_disposition_parameter_name_allows_surrounding_ows() {
+    // RFC 6266 Section 4.1 は単語と区切り文字の間の OWS (SP / HTAB) を許容する
+    let cd = ContentDisposition::parse("attachment; \tfilename\t = \t\"example.txt\"\t")
+        .expect("Content-Disposition のパースは成功するはず (実装バグ)");
+    assert_eq!(cd.filename(), Some("example.txt"));
+}
+
+#[test]
+fn test_content_disposition_parameter_name_accepts_valid_tokens() {
+    // filename / filename* / name は既知パラメータの後方互換、x-custom は "-" を
+    // 含む未知トークンの受理を確認する。x-symbol は tchar の記号をすべて含む。
+    let cd = ContentDisposition::parse(
+        "attachment; filename=\"fallback.txt\"; filename*=UTF-8''preferred.txt; \
+         name=\"field\"; x-custom=\"value\"; x-symbol!#$%&'*+-.^_`|~=\"value\"",
+    )
+    .expect("Content-Disposition のパースは成功するはず (実装バグ)");
+    assert_eq!(cd.filename_ascii(), Some("fallback.txt"));
+    assert_eq!(cd.filename_ext(), Some("preferred.txt"));
+    assert_eq!(cd.name(), Some("field"));
+    assert_eq!(cd.parameter("x-custom"), Some("value"));
+    assert_eq!(cd.parameter("x-symbol!#$%&'*+-.^_`|~"), Some("value"));
+
+    // 有効なパラメータ名だけを含むパース結果の Display 出力に改行は含まれない
+    let display = cd.to_string();
+    assert!(
+        !display.contains('\n') && !display.contains('\r'),
+        "Display 出力に改行を含めない: {display}"
+    );
+    // Display を再 parse しても有効なパラメータ名が保持される
+    let reparsed = ContentDisposition::parse(&display)
+        .expect("Display 出力の再パースは成功するはず (実装バグ)");
+    assert_eq!(reparsed.parameter("x-symbol!#$%&'*+-.^_`|~"), Some("value"));
+}
+
+// ========================================
 // quoted-string / quoted-pair の CTL 拒否 (RFC 9110 Section 5.6.4)
 // ========================================
 
