@@ -1,7 +1,7 @@
 # reverse proxy が absolute-form のリクエストを上流へ転送できるようにする
 
 - Created: 2026-12-18
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-reverse-proxy-absolute-form-host
 - Polished: 2026-12-18
 
@@ -37,3 +37,10 @@
 - `examples/http11_reverse_proxy/src/main.rs` の単体テストに、absolute-form から origin-form へ変換するケース、OPTIONS の absolute-form から `*` へ変換するケース、origin-form をそのまま維持するケースを追加する
 - `make fmt && make clippy && make check && make test` がすべて成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
+
+## 解決方法
+
+- `handle_client` で `req_head.into_parts()` の `uri` を `upstream_request_target` で変換してから `Request::new` に渡すようにした。http/https の absolute-form は origin-form に、OPTIONS で path が空かつ query がない absolute-form は `*` に変換する。origin-form、asterisk-form、非 http/https、authority なし、fragment 付き、parse 不能な入力は変更しない
+- 変換後の request-target と upstream の Host で `HostAuthorityMismatch` にならないよう、`src/encoder.rs` の request-target 形式判定を decoder と同じ順序に修正し、authority を持たない absolute-form の Host 検証を `Uri::parse` の authority に基づくよう修正した。scheme を持たない `://` 付き target は拒否し、userinfo のみの authority では Host を空に限定する
+- `examples/http11_reverse_proxy/src/main.rs` に absolute-form / OPTIONS / origin-form / unsupported form の単体テストと、`tests/upgrade_tunnel.rs` に実 proxy を通した absolute-form 転送と Host 差し替えの結合テストを追加した。encoder の回帰テストも追加した
+- `CHANGES.md` の `## develop` の `### misc` に reverse proxy の `[FIX]`、トップレベルに encoder の `[FIX]` を追記した
