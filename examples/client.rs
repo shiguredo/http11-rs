@@ -1,30 +1,32 @@
 //! HTTP/HTTPS クライアントの例
 //!
 //! 使い方:
-//!   cargo run -p http11_client -- https://example.com/
-//!   cargo run -p http11_client -- http://httpbin.org/get
+//!   cargo run -p examples --bin client -- https://example.com/
+//!   cargo run -p examples --bin client -- http://httpbin.org/get
 //!
 //! 圧縮対応:
-//!   Accept-Encoding ヘッダーで gzip, br, zstd を要求し、
+//!   Accept-Encoding ヘッダーで gzip, deflate, zstd を要求し、
 //!   Content-Encoding ヘッダーに基づいてレスポンスボディを **ストリーミング展開** する。
-//!   展開器の本体は `src/decompressor.rs` (Decompressor トレイト実装) で、
-//!   `src/transport.rs` で peek_body() / consume_body() と組み合わせて駆動する。
+//!   展開器の本体は `shiguredo_tokio_http11::client::decompressor` (Decompressor トレイト実装) で、
+//!   `shiguredo_tokio_http11::client` が peek_body() / consume_body() と組み合わせて駆動する。
 //!
 //! ストリーミング API:
 //!   このサンプルは decode() 一括 API ではなく、
 //!   decode_headers() + peek_body() / consume_body() / progress() を
-//!   使用したストリーミング API の実装例 (`src/transport.rs` を参照)。
+//!   使用する client API を利用している。
 
-use http11_client::decompressor::supported_encodings;
-use http11_client::{http_request, https_request, parse_url};
 use shiguredo_http11::{HttpHead, Request, Response};
+use shiguredo_tokio_http11::client::decompressor::supported_encodings;
+use shiguredo_tokio_http11::client::{http_request, https_request};
+use shiguredo_tokio_http11::parse_url;
 use tracing::info;
 
-fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt::init();
 
     let mut args = noargs::raw_args();
-    args.metadata_mut().app_name = "http11_client";
+    args.metadata_mut().app_name = "client";
 
     // --help フラグ
     noargs::HELP_FLAG.take_help(&mut args);
@@ -43,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // 位置引数: URL
     let url: String = noargs::arg("<URL>")
         .doc("URL to fetch (e.g., https://example.com/)")
+        .example("https://example.com/")
         .take(&mut args)
         .then(|a| Ok::<_, &str>(a.value().to_string()))
         .map_err(|e| format!("{:?}", e))?;
@@ -76,10 +79,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let request_bytes = request.encode()?;
 
     if scheme == "https" {
-        let response = https_request(host, port, &request_method, &request_bytes)?;
+        let response = https_request(host, port, &request_method, &request_bytes).await?;
         print_response(&response);
     } else {
-        let response = http_request(host, port, &request_method, &request_bytes)?;
+        let response = http_request(host, port, &request_method, &request_bytes).await?;
         print_response(&response);
     }
 

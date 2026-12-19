@@ -28,6 +28,14 @@
   - @voluntas
 - [ADD] RequestHead / ResponseHead に所有権を消費してフィールドを取り出す into_xxx() メソッドと into_parts() メソッドを追加する
   - @voluntas
+- [ADD] Tokio 統合ライブラリ crate `shiguredo_tokio_http11` を追加する
+  - client の URL 解析 (`ParsedUrl` / `parse_url`)、transport、decompressor を移設し、Tokio ベースの `client` API を追加する
+  - server の accept ループ、Keep-Alive、リクエスト処理を移設し、`Handler` ベースの `server` API を追加する
+  - reverse proxy の接続プール、転送、Upgrade、接続数上限を移設し、`ProxyConfig` / `serve_proxy` を追加する
+  - 圧縮・展開は noflate (gzip / deflate) と shiguredo_zstd (zstd) を利用する
+  - サーバー向けの圧縮、HTTP-date 整形、TLS 設定読み込みを `server` のサブモジュールとして提供する
+  - 当面は非公開 (`version = "0.0.0"`, `publish = false`) とする
+  - @voluntas
 - [UPDATE] `skills/shiguredo-http11/SKILL.md` のバージョンと MSRV を更新する
   - @voluntas
 - [UPDATE] unsafe コードの使用を禁止するため crate 属性に `#![forbid(unsafe_code)]` を追加し、`Method` / `HeaderName` / `Scheme` の `as_str` を安全な UTF-8 変換に変更する
@@ -121,6 +129,15 @@
 - [UPDATE] `examples/http11_server` と `examples/http11_reverse_proxy` の accept ループで完了タスクを回収し、reverse proxy に downstream の同時接続数上限 (既定 1024) を追加する
   - 上限は `--max-connections` で変更でき、超過時はログを出して接続を即座に拒否する
   - server に `--debug` を追加し、完了タスク回収を結合テストで確認できるようにする
+  - @voluntas
+- [UPDATE] examples/client.rs の展開を gzip / deflate / zstd に変更し、brotli 対応を削除する
+  - Accept-Encoding から br を外し deflate を追加する
+  - @voluntas
+- [UPDATE] examples の integration test を shiguredo_tokio_http11 へ移し、examples を最小デモにする
+  - nginx / サーバー / reverse proxy の integration test を tokio-http11/tests に移す
+  - examples を client.rs / server.rs / proxy.rs の 1 パッケージに統一する
+  - サンプルアプリと圧縮、library ラッパー、テスト用依存を削除し、最小の HTTP/HTTPS デモにする
+  - prek と CI の e2e テスト対象を shiguredo_tokio_http11 に変更する
   - @voluntas
 - [FIX] canary.py の `cargo update shiguredo_http11` が Cargo.lock 上の複数バージョンで曖昧になる問題を修正する
   - `cargo update -p shiguredo_http11@<更新前バージョン>` で workspace の path 版だけを更新する

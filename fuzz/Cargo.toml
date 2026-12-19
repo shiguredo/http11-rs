@@ -329,5 +329,5 @@ arbitrary = { version = "1.5", features = ["derive"] }
 # libFuzzer ランタイムとのリンク
 libfuzzer-sys = "0.4"
 
-[dependencies.shiguredo_http11]
-path = ".."
+# 本ライブラリ (workspace ルートを参照)
+shiguredo_http11 = { path = ".." }

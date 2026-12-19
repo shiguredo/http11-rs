@@ -7,8 +7,9 @@
 
 mod helpers;
 
-use http11_client::{http_request, parse_url};
 use shiguredo_http11::Request;
+use shiguredo_tokio_http11::client::http_request;
+use shiguredo_tokio_http11::parse_url;
 
 /// WebDAV PUT + 静的ファイル配信を有効にした nginx 設定
 ///
@@ -84,12 +85,9 @@ async fn put_10mb_binary_roundtrip() {
     let put_method = put_request.method().to_string();
     let put_bytes = put_request.encode().expect("encode に失敗");
 
-    let host_put = host.clone();
-    let put_response =
-        tokio::task::spawn_blocking(move || http_request(&host_put, port, &put_method, &put_bytes))
-            .await
-            .expect("spawn_blocking タスクが失敗")
-            .expect("PUT リクエストが失敗");
+    let put_response = http_request(&host, port, &put_method, &put_bytes)
+        .await
+        .expect("PUT リクエストが失敗");
 
     assert!(
         put_response.status_code() == 201 || put_response.status_code() == 204,
@@ -108,12 +106,9 @@ async fn put_10mb_binary_roundtrip() {
     let get_method = get_request.method().to_string();
     let get_bytes = get_request.encode().expect("encode に失敗");
 
-    let host_get = host.clone();
-    let get_response =
-        tokio::task::spawn_blocking(move || http_request(&host_get, port, &get_method, &get_bytes))
-            .await
-            .expect("spawn_blocking タスクが失敗")
-            .expect("GET リクエストが失敗");
+    let get_response = http_request(&host, port, &get_method, &get_bytes)
+        .await
+        .expect("GET リクエストが失敗");
 
     assert_eq!(get_response.status_code(), 200);
     let received = get_response
@@ -173,11 +168,9 @@ async fn post_10mb_binary_accepted() {
         "Content-Length が 10485760 であるべき: ヘッダー = {header_str:?}"
     );
 
-    let response =
-        tokio::task::spawn_blocking(move || http_request(&host, port, &method, &request_bytes))
-            .await
-            .expect("spawn_blocking タスクが失敗")
-            .expect("POST リクエストが失敗");
+    let response = http_request(&host, port, &method, &request_bytes)
+        .await
+        .expect("POST リクエストが失敗");
 
     assert_eq!(
         response.status_code(),
@@ -231,11 +224,9 @@ server {
     let method = request.method().to_string();
     let request_bytes = request.encode().expect("encode に失敗");
 
-    let response =
-        tokio::task::spawn_blocking(move || http_request(&host, port, &method, &request_bytes))
-            .await
-            .expect("spawn_blocking タスクが失敗")
-            .expect("POST リクエスト自体は送信できるべき");
+    let response = http_request(&host, port, &method, &request_bytes)
+        .await
+        .expect("POST リクエスト自体は送信できるべき");
 
     assert_eq!(
         response.status_code(),

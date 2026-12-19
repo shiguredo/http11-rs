@@ -9,12 +9,13 @@
 
 mod helpers;
 
-use http11_client::{http_request, parse_url};
 use shiguredo_http11::{HttpHead, Method, Request};
+use shiguredo_tokio_http11::client::http_request;
+use shiguredo_tokio_http11::parse_url;
 
 /// nginx に対して 1 リクエスト送って Response を返す共通ヘルパー
 ///
-/// 各テスト関数の重複を減らすため、ヘッダー組み立て + encode + spawn_blocking までを一括する。
+/// 各テスト関数の重複を減らすため、ヘッダー組み立て + encode + http_request までを一括する。
 async fn fetch(
     nginx: &helpers::NginxHandle,
     method: Method,
@@ -30,16 +31,15 @@ async fn fetch(
         .expect("Request::new に失敗")
         .header("Host", &host_header)
         .expect("Host ヘッダーの設定に失敗")
-        .header("User-Agent", "http11_client-test")
+        .header("User-Agent", "shiguredo_tokio_http11-test")
         .expect("User-Agent ヘッダーの設定に失敗")
         .header("Connection", "close")
         .expect("Connection ヘッダーの設定に失敗");
     let request_method = request.method().to_string();
     let request_bytes = request.encode().expect("encode に失敗");
 
-    tokio::task::spawn_blocking(move || http_request(&host, port, &request_method, &request_bytes))
+    http_request(&host, port, &request_method, &request_bytes)
         .await
-        .expect("spawn_blocking タスクが失敗")
         .expect("http_request が失敗")
 }
 

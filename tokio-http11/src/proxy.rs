@@ -1,11 +1,11 @@
-//! HTTP/1.1 リバースプロキシの例（接続プール対応）
+//! Tokio ベースの HTTP/1.1 リバースプロキシ
 //!
-//! 使い方:
-//!   cargo run -p http11_reverse_proxy -- --port 8888 --upstream https://example.com
-//!   curl http://localhost:8888/
+//! downstream からのリクエストを upstream へ転送し、レスポンスを返す。
+//! 接続プール、Keep-Alive、Upgrade、absolute-form の request-target 変換、
+//! 同時接続数制限、graceful shutdown を提供する。
 
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -30,6 +30,163 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tracing::{debug, error, info};
+
+use crate::Error;
+
+/// リバースプロキシの設定
+#[derive(Debug, Clone)]
+pub struct ProxyConfig {
+    /// 転送先 upstream の URL
+    pub upstream_url: String,
+    /// downstream の同時接続数上限
+    pub max_connections: usize,
+    /// graceful shutdown 時に実行中タスクを待つタイムアウト
+    pub shutdown_timeout: Duration,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            upstream_url: "https://example.com".to_string(),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            shutdown_timeout: Duration::from_secs(SHUTDOWN_TIMEOUT_SECS),
+        }
+    }
+}
+
+/// リバースプロキシを起動する
+///
+/// `shutdown` が完了するまで downstream の接続を受け付け、完了後は接続プールを
+/// drain して実行中タスクを待機する。タイムアウトした場合は残りのタスクを abort する。
+pub async fn serve_proxy(
+    listener: TcpListener,
+    config: ProxyConfig,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Error> {
+    if config.max_connections == 0 || config.max_connections > Semaphore::MAX_PERMITS {
+        return Err(format!(
+            "max_connections must be between 1 and {}",
+            Semaphore::MAX_PERMITS
+        )
+        .into());
+    }
+
+    // upstream URL から scheme / host / port を抽出
+    let upstream = parse_upstream_url(&config.upstream_url)?;
+    let upstream_host_header = format_host_header(upstream.scheme, &upstream.host, upstream.port);
+    let upstream = Arc::new(upstream);
+
+    // TLS 設定を事前に作成
+    let tls_config = Arc::new(ClientConfig::with_platform_verifier()?);
+    let tls_connector = TlsConnector::from(tls_config);
+
+    // 接続プールを作成 (状態は pool_task が単一所有し、mpsc チャネルで操作を依頼する)
+    let pool_config = PoolConfig::default();
+    let (pool_tx, pool_rx) = mpsc::channel::<PoolCmd>(POOL_CHANNEL_CAPACITY);
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    tasks.spawn(pool_task(ConnectionPool::new(pool_config.clone()), pool_rx));
+
+    // 定期的なクリーンアップタスク (CancellationToken で停止可能)
+    let cancel_token = CancellationToken::new();
+    let cleanup_pool = pool_tx.clone();
+    let cleanup_cancel = cancel_token.clone();
+    tasks.spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tokio::select! {
+                _ = cleanup_cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    // プールタスクが終了済みなら送信失敗するためその場合は終了する
+                    if cleanup_pool.send(PoolCmd::Cleanup).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        debug!("Cleanup task stopped");
+    });
+
+    let addr = listener.local_addr()?;
+    info!(
+        addr = %addr,
+        upstream = %config.upstream_url,
+        max_connections = config.max_connections,
+        "Reverse proxy listening"
+    );
+    info!(
+        max_connections_per_host = pool_config.max_connections_per_host,
+        idle_timeout_secs = pool_config.idle_timeout_secs,
+        max_lifetime_secs = pool_config.max_lifetime_secs,
+        "Connection pool enabled"
+    );
+
+    tokio::pin!(shutdown);
+    let connection_limit = Arc::new(Semaphore::new(config.max_connections));
+
+    loop {
+        tokio::select! {
+            result = listener.accept() => {
+                let (socket, peer_addr) = result?;
+                let permit = match connection_limit.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        info!(peer_addr = %peer_addr, "Connection limit reached");
+                        continue;
+                    }
+                };
+                let upstream = upstream.clone();
+                let upstream_host_header = upstream_host_header.clone();
+                let pool = pool_tx.clone();
+                let tls_connector = tls_connector.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    if let Err(e) = handle_client(socket, &upstream, &upstream_host_header, pool, tls_connector).await {
+                        error!(peer_addr = %peer_addr, error = %e, "Client handler error");
+                    }
+                });
+            }
+            // 完了したタスクを回収して JoinSet の管理情報を解放する。
+            // JoinSet が空のとき join_next() は即座に None を返すためガードする。
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                match result {
+                    Some(Ok(())) => debug!("Reaped finished task"),
+                    Some(Err(e)) => error!(error = %e, "Task join error"),
+                    None => {}
+                }
+            }
+            _ = &mut shutdown => break,
+        }
+    }
+
+    // Graceful shutdown
+    info!("Shutting down gracefully, waiting for active connections");
+
+    // クリーンアップタスクを停止する
+    cancel_token.cancel();
+
+    // 接続プール内の idle 接続を drain する
+    let (drain_reply, drain_rx) = oneshot::channel();
+    // プールタスクが既に終了している場合は送信失敗する (その場合は 0 件扱い)
+    let _ = pool_tx.send(PoolCmd::Drain { reply: drain_reply }).await;
+    let drained = drain_rx.await.unwrap_or(0);
+    info!(drained_connections = drained, "Connection pool drained");
+
+    // 実行中タスク (クリーンアップ + クライアント接続) の完了を待機する
+    if tokio::time::timeout(config.shutdown_timeout, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        info!("Shutdown timeout reached, aborting remaining tasks");
+        tasks.abort_all();
+        // abort 後の JoinError は期待動作のため無視する
+        while tasks.join_next().await.is_some() {}
+    }
+
+    info!("Reverse proxy stopped");
+    Ok(())
+}
 
 /// upstream の scheme
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,7 +233,7 @@ type UpstreamKey = (Scheme, String, u16);
 ///
 /// path / query 部は upstream への接続に使用しない (クライアントの request-target は
 /// リクエストごとに上流へ転送する)。
-fn parse_upstream_url(url: &str) -> Result<UpstreamUrl, Box<dyn std::error::Error>> {
+fn parse_upstream_url(url: &str) -> Result<UpstreamUrl, Error> {
     let uri = shiguredo_http11::uri::Uri::parse(url)?;
     let scheme = match uri.scheme().map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("http") => Scheme::Http,
@@ -387,7 +544,7 @@ const SHUTDOWN_TIMEOUT_SECS: u64 = 30;
 ///
 /// RFC 9112 Section 9.4: 過剰な open connections のような DoS 的トラフィックを
 /// 拒否できる。upstream 接続プールの idle 保持上限とは独立している。
-const DEFAULT_MAX_CONNECTIONS: &str = "1024";
+const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 /// upstream への接続タイムアウト
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// upstream / downstream の読み取りタイムアウト
@@ -477,236 +634,6 @@ fn upstream_request_target(method: &str, target: &str) -> String {
         return "*".to_string();
     }
     uri.origin_form()
-}
-
-/// CTRL+C (SIGINT) または SIGTERM (Unix) を待ち受ける
-///
-/// RFC 9112 Section 9.5: graceful close を意図する server はシグナルを監視し
-/// 適切に応答すべき (SHOULD)。
-async fn shutdown_signal() {
-    let ctrl_c = tokio::signal::ctrl_c();
-
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
-    }
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = noargs::raw_args();
-    args.metadata_mut().app_name = "http11_reverse_proxy";
-
-    // --help フラグ
-    noargs::HELP_FLAG.take_help(&mut args);
-
-    // --version フラグ
-    let version_flag: bool = noargs::flag("version")
-        .short('V')
-        .doc("Show version")
-        .take(&mut args)
-        .is_present();
-    if version_flag {
-        println!("{}", env!("CARGO_PKG_VERSION"));
-        std::process::exit(0);
-    }
-
-    // --debug フラグ
-    let debug: bool = noargs::flag("debug")
-        .doc("Enable debug logging")
-        .take(&mut args)
-        .is_present();
-
-    // --port オプション
-    let port: u16 = noargs::opt("port")
-        .short('p')
-        .doc("Port to listen on (default: 8888)")
-        .default("8888")
-        .take(&mut args)
-        .then(|o| o.value().parse())
-        .map_err(|e| format!("{:?}", e))?;
-
-    // --upstream オプション
-    let upstream_url: String = noargs::opt("upstream")
-        .short('u')
-        .doc(concat!(
-            "Upstream URL with scheme (http or https) and optional port\n",
-            "Default: https://example.com\n",
-            "Examples: http://internal:8080, https://[::1]:8443"
-        ))
-        .default("https://example.com")
-        .take(&mut args)
-        .then(|o| Ok::<_, &str>(o.value().to_string()))
-        .map_err(|e| format!("{:?}", e))?;
-
-    // --max-connections オプション
-    let max_connections: usize = noargs::opt("max-connections")
-        .doc("Maximum number of downstream connections (default: 1024)")
-        .default(DEFAULT_MAX_CONNECTIONS)
-        .take(&mut args)
-        .then(|o| o.value().parse())
-        .map_err(|e| format!("{:?}", e))?;
-    if max_connections == 0 || max_connections > Semaphore::MAX_PERMITS {
-        return Err(format!(
-            "--max-connections must be between 1 and {}",
-            Semaphore::MAX_PERMITS
-        )
-        .into());
-    }
-
-    // 未知の引数があればエラー、ヘルプが返されたら表示
-    if let Some(help) = args.finish().map_err(|e| format!("{:?}", e))? {
-        print!("{}", help);
-        std::process::exit(0);
-    }
-
-    // tracing の初期化
-    // tracing は stderr に出す。stdout はテストハーネスが parse する
-    // LISTENING_PORT=<port> 出力専用にしてログとの混在を避ける
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_max_level(if debug {
-            tracing::Level::DEBUG
-        } else {
-            tracing::Level::INFO
-        })
-        .init();
-
-    // upstream URL から scheme / host / port を抽出
-    let upstream = parse_upstream_url(&upstream_url)?;
-    let upstream_host_header = format_host_header(upstream.scheme, &upstream.host, upstream.port);
-    let upstream = Arc::new(upstream);
-
-    // TLS 設定を事前に作成
-    let tls_config = Arc::new(ClientConfig::with_platform_verifier()?);
-    let tls_connector = TlsConnector::from(tls_config);
-
-    // 接続プールを作成 (状態は pool_task が単一所有し、mpsc チャネルで操作を依頼する)
-    let pool_config = PoolConfig::default();
-    let (pool_tx, pool_rx) = mpsc::channel::<PoolCmd>(POOL_CHANNEL_CAPACITY);
-    let mut tasks: JoinSet<()> = JoinSet::new();
-    tasks.spawn(pool_task(ConnectionPool::new(pool_config.clone()), pool_rx));
-
-    // 定期的なクリーンアップタスク (CancellationToken で停止可能)
-    let cancel_token = CancellationToken::new();
-
-    let cleanup_pool = pool_tx.clone();
-    let cleanup_cancel = cancel_token.clone();
-    tasks.spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
-        loop {
-            tokio::select! {
-                _ = cleanup_cancel.cancelled() => break,
-                _ = interval.tick() => {
-                    // プールタスクが終了済みなら送信失敗するためその場合は終了する
-                    if cleanup_pool.send(PoolCmd::Cleanup).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        debug!("Cleanup task stopped");
-    });
-
-    let bind_addr = format!("0.0.0.0:{}", port);
-    let listener = TcpListener::bind(&bind_addr).await?;
-    let local_addr = listener.local_addr()?;
-    println!("LISTENING_PORT={}", local_addr.port());
-    std::io::stdout().flush().expect("stdout flush failed");
-    let addr = local_addr.to_string();
-
-    info!(
-        addr = %addr,
-        upstream = %upstream_url,
-        max_connections,
-        "Reverse proxy listening"
-    );
-    info!(
-        max_connections_per_host = pool_config.max_connections_per_host,
-        idle_timeout_secs = pool_config.idle_timeout_secs,
-        max_lifetime_secs = pool_config.max_lifetime_secs,
-        "Connection pool enabled"
-    );
-
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
-    let connection_limit = Arc::new(Semaphore::new(max_connections));
-
-    loop {
-        tokio::select! {
-            result = listener.accept() => {
-                let (socket, peer_addr) = result?;
-                let permit = match connection_limit.clone().try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        info!(peer_addr = %peer_addr, "Connection limit reached");
-                        continue;
-                    }
-                };
-                let upstream = upstream.clone();
-                let upstream_host_header = upstream_host_header.clone();
-                let pool = pool_tx.clone();
-                let tls_connector = tls_connector.clone();
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    if let Err(e) = handle_client(socket, &upstream, &upstream_host_header, pool, tls_connector).await {
-                        error!(peer_addr = %peer_addr, error = %e, "Client handler error");
-                    }
-                });
-            }
-            // 完了したタスクを回収して JoinSet の管理情報を解放する。
-            // JoinSet が空のとき join_next() は即座に None を返すためガードする。
-            result = tasks.join_next(), if !tasks.is_empty() => {
-                match result {
-                    Some(Ok(())) => debug!("Reaped finished task"),
-                    Some(Err(e)) => error!(error = %e, "Task join error"),
-                    None => {}
-                }
-            }
-            _ = &mut shutdown => break,
-        }
-    }
-
-    // Graceful shutdown
-    info!("Shutting down gracefully, waiting for active connections");
-
-    // クリーンアップタスクを停止する
-    cancel_token.cancel();
-
-    // 接続プール内の idle 接続を drain する
-    let (drain_reply, drain_rx) = oneshot::channel();
-    // プールタスクが既に終了している場合は送信失敗する (その場合は 0 件扱い)
-    let _ = pool_tx.send(PoolCmd::Drain { reply: drain_reply }).await;
-    let drained = drain_rx.await.unwrap_or(0);
-    info!(drained_connections = drained, "Connection pool drained");
-
-    // 実行中タスク (クリーンアップ + クライアント接続) の完了を待機する
-    let timeout = Duration::from_secs(SHUTDOWN_TIMEOUT_SECS);
-    if tokio::time::timeout(timeout, async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-        info!("Shutdown timeout reached, aborting remaining tasks");
-        tasks.abort_all();
-        // abort 後の JoinError は期待動作のため無視する
-        while tasks.join_next().await.is_some() {}
-    }
-
-    info!("Reverse proxy stopped");
-    Ok(())
 }
 
 async fn handle_client(

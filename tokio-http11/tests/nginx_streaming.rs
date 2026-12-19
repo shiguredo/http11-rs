@@ -14,10 +14,11 @@ mod helpers;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use http11_client::decompressor::GzipDecompressor;
-use http11_client::{http_request, parse_url};
 use shiguredo_http11::compression::CompressionStatus;
 use shiguredo_http11::{BodyProgress, HeaderName, Method, Request, ResponseDecoder};
+use shiguredo_tokio_http11::client::decompressor::GzipDecompressor;
+use shiguredo_tokio_http11::client::http_request;
+use shiguredo_tokio_http11::parse_url;
 
 /// gzip 圧縮を強制してレスポンスを `Transfer-Encoding: chunked` で返させる nginx 設定
 ///
@@ -77,7 +78,7 @@ async fn fetch_with_headers(
         .expect("Request::new に失敗")
         .header("Host", &host_header)
         .expect("Host ヘッダーの設定に失敗")
-        .header("User-Agent", "http11_client-test")
+        .header("User-Agent", "shiguredo_tokio_http11-test")
         .expect("User-Agent ヘッダーの設定に失敗");
     for &(name, value) in extra_headers {
         request = request
@@ -90,9 +91,8 @@ async fn fetch_with_headers(
     let request_method = request.method().to_string();
     let request_bytes = request.encode().expect("encode に失敗");
 
-    tokio::task::spawn_blocking(move || http_request(&host, port, &request_method, &request_bytes))
+    http_request(&host, port, &request_method, &request_bytes)
         .await
-        .expect("spawn_blocking タスクが失敗")
         .expect("http_request が失敗")
 }
 

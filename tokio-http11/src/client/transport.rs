@@ -12,19 +12,23 @@
 //! 一方 `ResponseDecoder::peek_body_decompressed` を使う経路は integration test
 //! 側 (`tests/nginx_streaming.rs::peek_body_decompressed_streams_gzip`) で示す。
 
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use rustls_platform_verifier::ConfigVerifierExt;
 use shiguredo_http11::compression::{CompressionStatus, Decompressor, NoCompression};
 use shiguredo_http11::{BodyKind, BodyProgress, Response, ResponseDecoder, ResponseHead};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use tracing::info;
 
-use crate::decompressor::AnyDecompressor;
+use super::decompressor::AnyDecompressor;
+
+/// クライアントのエラー型
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// 1 回の `read` で要求する最大バイト数
 const READ_CHUNK: usize = 8192;
@@ -41,17 +45,43 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// 展開後のサイズは別途制限する。圧縮爆弾によるメモリ枯渇を防ぐ。
 const MAX_DECOMPRESSED_BODY: usize = 64 * 1024 * 1024;
 
-/// TCP 接続を作成し、読み書きタイムアウトを設定する。
-fn connect_tcp(
-    host: &str,
-    port: u16,
-) -> Result<TcpStream, Box<dyn std::error::Error + Send + Sync>> {
-    let mut addrs = (host, port).to_socket_addrs()?;
-    let addr = addrs.next().ok_or("no address resolved for host")?;
-    let stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    Ok(stream)
+/// TCP 接続を作成する。
+async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, BoxError> {
+    match tokio::time::timeout(IO_TIMEOUT, TcpStream::connect((host, port))).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err("connection timed out".into()),
+    }
+}
+
+/// リクエストを送信し、送信完了時刻を返す。
+async fn write_request<S>(stream: &mut S, request_bytes: &[u8]) -> Result<Instant, BoxError>
+where
+    S: AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(IO_TIMEOUT, stream.write_all(request_bytes)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Err("request write timed out".into()),
+    }
+    match tokio::time::timeout(IO_TIMEOUT, stream.flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Err("request flush timed out".into()),
+    }
+    Ok(Instant::now())
+}
+
+/// タイムアウト付きで 1 回読み取る。
+async fn read_with_timeout<S>(stream: &mut S, buf: &mut [u8]) -> Result<usize, BoxError>
+where
+    S: AsyncRead + Unpin,
+{
+    match tokio::time::timeout(IO_TIMEOUT, stream.read(buf)).await {
+        Ok(Ok(n)) => Ok(n),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err("read timed out".into()),
+    }
 }
 
 /// 平文 HTTP で 1 リクエスト送信して 1 レスポンスを受信する (Keep-Alive 不使用)
@@ -59,58 +89,15 @@ fn connect_tcp(
 /// `request_method` は decoder に伝えるために必要。HEAD / CONNECT のように
 /// レスポンスボディが抑止されるケース (RFC 9110 §9.3.2 / §9.3.6) を
 /// `BodyKind::None` / `BodyKind::Tunnel` として正しく扱うため。
-pub fn http_request(
+pub async fn http_request(
     host: &str,
     port: u16,
     request_method: &str,
     request_bytes: &[u8],
-) -> Result<Response, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Response, BoxError> {
     let connect_at = Instant::now();
-    let mut stream = connect_tcp(host, port)?;
-    stream.write_all(request_bytes)?;
-    let request_sent_at = Instant::now();
-
-    let mut session = ResponseSession::new(request_method);
-    let mut output_buf = vec![0u8; DECOMPRESS_OUTPUT_CAP];
-
-    'outer: loop {
-        let want = session.decoder.available_buf().min(READ_CHUNK);
-        if want == 0 {
-            return Err("decoder buffer full".into());
-        }
-        let buf = session.decoder.mut_buf(want)?;
-        let n = stream.read(buf)?;
-        if n == 0 {
-            session.decoder.advance_buf(0);
-            session.decoder.mark_eof();
-        } else {
-            session.decoder.advance_buf(n);
-        }
-
-        if session.try_decode_headers()? {
-            // ヘッダーが揃った
-        } else if n == 0 {
-            return Err("Connection closed before headers complete".into());
-        } else {
-            continue;
-        }
-
-        if session.body_done() {
-            break 'outer;
-        }
-        if session.pump_body(&mut output_buf)? {
-            break 'outer;
-        }
-
-        if n == 0 {
-            if matches!(session.body_kind, Some(BodyKind::CloseDelimited)) {
-                continue;
-            }
-            return Err("Connection closed before response complete".into());
-        }
-    }
-
-    session.finish(connect_at, request_sent_at)
+    let mut stream = connect_tcp(host, port).await?;
+    send_request(&mut stream, request_method, request_bytes, connect_at).await
 }
 
 /// HTTPS で 1 リクエスト送信して 1 レスポンスを受信する (Keep-Alive 不使用)
@@ -118,21 +105,37 @@ pub fn http_request(
 /// `request_method` は decoder に伝えるために必要。HEAD / CONNECT のように
 /// レスポンスボディが抑止されるケース (RFC 9110 §9.3.2 / §9.3.6) を
 /// `BodyKind::None` / `BodyKind::Tunnel` として正しく扱うため。
-pub fn https_request(
+pub async fn https_request(
     host: &str,
     port: u16,
     request_method: &str,
     request_bytes: &[u8],
-) -> Result<Response, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Response, BoxError> {
     let connect_at = Instant::now();
     let config = ClientConfig::with_platform_verifier()?;
     let server_name = ServerName::try_from(host.to_string())?;
-    let conn = ClientConnection::new(Arc::new(config), server_name)?;
-    let sock = connect_tcp(host, port)?;
-    let mut tls = StreamOwned::new(conn, sock);
+    let connector = TlsConnector::from(Arc::new(config));
+    let stream = connect_tcp(host, port).await?;
+    let mut tls =
+        match tokio::time::timeout(IO_TIMEOUT, connector.connect(server_name, stream)).await {
+            Ok(Ok(tls)) => tls,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err("TLS handshake timed out".into()),
+        };
+    send_request(&mut tls, request_method, request_bytes, connect_at).await
+}
 
-    tls.write_all(request_bytes)?;
-    let request_sent_at = Instant::now();
+/// 接続済みストリームへリクエストを送信し、レスポンスを受信する。
+async fn send_request<S>(
+    stream: &mut S,
+    request_method: &str,
+    request_bytes: &[u8],
+    connect_at: Instant,
+) -> Result<Response, BoxError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let request_sent_at = write_request(stream, request_bytes).await?;
 
     let mut session = ResponseSession::new(request_method);
     let mut output_buf = vec![0u8; DECOMPRESS_OUTPUT_CAP];
@@ -143,28 +146,13 @@ pub fn https_request(
             return Err("decoder buffer full".into());
         }
         let buf = session.decoder.mut_buf(want)?;
-        let n = match tls.read(buf) {
-            Ok(0) => {
-                session.decoder.advance_buf(0);
-                session.decoder.mark_eof();
-                0
-            }
-            Ok(n) => {
-                session.decoder.advance_buf(n);
-                n
-            }
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                session.decoder.advance_buf(0);
-                return Err("TLS read timed out".into());
-            }
-            Err(e) => {
-                session.decoder.advance_buf(0);
-                return Err(e.into());
-            }
-        };
+        let n = read_with_timeout(stream, buf).await?;
+        if n == 0 {
+            session.decoder.advance_buf(0);
+            session.decoder.mark_eof();
+        } else {
+            session.decoder.advance_buf(n);
+        }
 
         if session.try_decode_headers()? {
             // ヘッダーが揃った
@@ -248,7 +236,7 @@ impl ResponseSession {
             }
 
             // RFC 9110 Section 8.4 では Content-Encoding に複数値 (chained encoding,
-            // 例: `gzip, br`) や複数ヘッダーが許される。本サンプルでは
+            // 例: `gzip, deflate`) や複数ヘッダーが許される。本サンプルでは
             // 1) 最初の Content-Encoding ヘッダーのみを参照する
             // 2) chained encoding の値 (カンマ区切り) は AnyDecompressor::for_encoding
             //    で「未知のエンコーディング」として弾く

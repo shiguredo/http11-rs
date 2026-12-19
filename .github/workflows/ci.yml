@@ -48,13 +48,14 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # examples の integration test は外部依存 (curl / Docker) を要求するため
-      # 別 job (e2e-test) に分離し、ここでは除外する
-      - run: cargo test --workspace --exclude http11_client --exclude http11_server
+      # nginx コンテナや curl を要求する integration test は別 job (e2e-test) に分離し、
+      # ここでは除外する
+      - run: cargo test --workspace --exclude shiguredo_tokio_http11
 
   e2e-test:
     name: e2e-test
-    # examples の integration test は curl / Docker daemon が揃っている Linux でのみ実行する
+    # nginx コンテナや curl を要求する integration test は curl / Docker daemon が
+    # 揃っている Linux でのみ実行する
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
@@ -66,7 +67,7 @@ jobs:
         with:
           os: ubuntu-26.04
           toolchain: "1.95"
-      - run: cargo test -p http11_client -p http11_server
+      - run: cargo test -p shiguredo_tokio_http11
 
   slack_notify:
     needs: [ci, e2e-test]
