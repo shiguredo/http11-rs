@@ -44,7 +44,7 @@ hooks = [
 # rev は prek auto-update で更新する
 [[repos]]
 repo = "https://github.com/tombi-toml/tombi-pre-commit"
-rev = "v1.12.0"
+rev = "v1.12.1"
 hooks = [
   # Cargo.lock は cargo が独自に再生成する自動生成ファイルなので対象外にする
   # ファイルを書き換えるのではなく、整形済みかどうかだけを検査する
