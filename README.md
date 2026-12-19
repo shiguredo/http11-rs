@@ -452,6 +452,17 @@ loop {
 
 - obs-text (0x80-0xFF) の非 UTF-8 バイト列はヘッダー値として拒否されます。RFC 9110 では obs-text を含むフィールド値は構文上有効ですが、本ライブラリはヘッダー値を Rust の `String` として扱うため、非 UTF-8 バイト列を受け付けません。
 
+## Tokio 統合ライブラリ
+
+`tokio-http11/` に Tokio ベースの HTTP/1.1 クライアント / サーバー / リバースプロキシを実装するためのクレートがあります。package 名は `shiguredo_tokio_http11` で、現在は非公開 (`version = "0.0.0"`, `publish = false`) です。
+
+- `client`: Tokio の TCP / TLS ストリームで HTTP / HTTPS リクエストを送信する
+- `server`: accept ループ、Keep-Alive、同時接続数制限、graceful shutdown と `Handler` ベースのリクエスト処理を提供する
+- `proxy`: 接続プール、Upgrade、absolute-form の request-target 変換、同時接続数制限を備えたリバースプロキシを提供する
+- `url`: 接続用ホストと Host ヘッダー値を 1 回の URL パース結果から組み立てる
+
+`examples/http11_client`、`examples/http11_server`、`examples/http11_reverse_proxy` はこのクレートを利用するサンプルです。
+
 ## サンプル
 
 サンプルは [Tokio](https://github.com/tokio-rs/tokio) と [Rustls](https://github.com/rustls/rustls) を利用しています。引数のパースには [noargs](https://github.com/sile/noargs)、暗号バックエンドには [aws-lc-rs](https://github.com/aws/aws-lc-rs)を利用しています。
