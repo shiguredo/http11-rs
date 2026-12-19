@@ -237,6 +237,17 @@ fn close_delimited_mark_eof() {
     // Complete に遷移 (is_close_delimited() が false になる)
     assert!(!decoder.is_close_delimited());
     assert_eq!(body, b"hello world");
+
+    // 完了後に EOF がクリアされ、次の close-delimited 応答へ漏れない
+    decoder
+        .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    let (_, body_kind) = decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(body_kind, BodyKind::CloseDelimited);
+    assert!(decoder.is_close_delimited());
 }
 
 /// close-delimited の decode() メソッドでの mark_eof テスト
@@ -265,6 +276,778 @@ fn close_delimited_decode_with_mark_eof() {
         .expect("結果は存在するはず (実装バグ)")
         .expect("ボディのデコードは成功するはず (実装バグ)");
     assert_eq!(response.body_bytes(), Some(&b"body data"[..]));
+}
+
+mod close_delimited {
+    use shiguredo_http11::{BodyKind, BodyProgress, ResponseDecoder};
+
+    /// close-delimited で mark_eof() 後にバッファのボディデータを取得できること
+    #[test]
+    fn close_delimited_mark_eof_keeps_buffered_body_for_streaming() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+
+        // EOF 通知後も未消費データが残る間は BodyCloseDelimited を維持する
+        decoder.mark_eof();
+        assert!(decoder.is_close_delimited());
+        let data = decoder
+            .peek_body()
+            .expect("EOF 後もバッファのボディデータを取得できるはず (実装バグ)")
+            .to_vec();
+        assert_eq!(data, b"hello");
+
+        // 部分消費ではまだ Complete にならず、残りデータを取得できる
+        let progress = decoder
+            .consume_body(2)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(progress, BodyProgress::Advanced);
+        assert!(
+            decoder.is_close_delimited(),
+            "未消費データが残る間は close-delimited のままのはず"
+        );
+        let rest = decoder
+            .peek_body()
+            .expect("残りのボディデータを取得できるはず (実装バグ)")
+            .to_vec();
+        assert_eq!(rest, b"llo");
+
+        // 最後のデータを消費すると Complete を返し、close-delimited が終了する
+        let progress = decoder
+            .consume_body(rest.len())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Complete {
+                trailers: Vec::new()
+            }
+        );
+        assert!(!decoder.is_close_delimited());
+        assert!(decoder.peek_body().is_none());
+    }
+
+    /// close-delimited でヘッダー完了前に mark_eof() を呼んでも decode() で取得できること
+    #[test]
+    fn close_delimited_mark_eof_before_decode() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder.mark_eof();
+
+        let response = decoder
+            .decode()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(response.status_code(), 200);
+        assert_eq!(response.body_bytes(), Some(&b"hello"[..]));
+    }
+
+    /// ヘッダーのみの close-delimited 応答で mark_eof() 後に空ボディの Response を返すこと
+    #[test]
+    fn close_delimited_headers_only_with_mark_eof() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder.mark_eof();
+
+        let response = decoder
+            .decode()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(response.body_bytes(), Some(&b""[..]));
+    }
+
+    /// ヘッダーのみの close-delimited 応答で mark_eof() 後の progress() が Complete を返すこと
+    #[test]
+    fn close_delimited_progress_after_mark_eof() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        assert!(decoder.is_close_delimited());
+
+        decoder.mark_eof();
+        assert!(!decoder.is_close_delimited());
+        let progress = decoder
+            .progress()
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Complete {
+                trailers: Vec::new()
+            }
+        );
+    }
+
+    /// 1xx の完了を挟んでもヘッダー完了前の mark_eof() が最終応答へ引き継がれること
+    #[test]
+    fn close_delimited_mark_eof_preserved_across_1xx_streaming() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder.mark_eof();
+
+        let (head, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(head.status_code(), 100);
+        assert_eq!(body_kind, BodyKind::None);
+
+        let (head, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(head.status_code(), 200);
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        assert!(decoder.is_close_delimited());
+
+        let data = decoder
+            .peek_body()
+            .expect("未消費のボディデータがあるはず (実装バグ)")
+            .to_vec();
+        assert_eq!(data, b"hello");
+        let progress = decoder
+            .consume_body(data.len())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Complete {
+                trailers: Vec::new()
+            }
+        );
+        assert!(!decoder.is_close_delimited());
+
+        // 最終応答の完了後に EOF がクリアされている
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        assert!(decoder.is_close_delimited());
+    }
+
+    /// 1xx の完了を挟んでもヘッダー完了前の mark_eof() が decode() の最終応答へ引き継がれること
+    #[test]
+    fn close_delimited_mark_eof_preserved_across_1xx_with_decode() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder.mark_eof();
+
+        let first = decoder
+            .decode()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(first.status_code(), 100);
+
+        let second = decoder
+            .decode()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(second.status_code(), 200);
+        assert_eq!(second.body_bytes(), Some(&b"hello"[..]));
+
+        // 最終応答の完了後に EOF がクリアされている
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert!(
+            decoder
+                .decode()
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+                .is_none()
+        );
+    }
+
+    /// 最終応答の完了後に EOF がクリアされ、次の close-delimited に影響しないこと
+    #[test]
+    fn close_delimited_completion_clears_eof() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder.mark_eof();
+        let response = decoder
+            .decode()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(response.body_bytes(), Some(&b"hello"[..]));
+
+        // 次のヘッダーのみ応答は、EOF が残っていないので mark_eof() まで完了しない
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert!(
+            decoder
+                .decode()
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+                .is_none()
+        );
+        decoder.mark_eof();
+        let response = decoder
+            .decode()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(response.body_bytes(), Some(&b""[..]));
+    }
+
+    /// streaming API で最終応答の完了後に EOF がクリアされること
+    #[test]
+    fn close_delimited_streaming_completion_clears_eof() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        decoder.mark_eof();
+        let data = decoder
+            .peek_body()
+            .expect("未消費のボディデータがあるはず (実装バグ)")
+            .to_vec();
+        let progress = decoder
+            .consume_body(data.len())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Complete {
+                trailers: Vec::new()
+            }
+        );
+
+        // 次のヘッダーのみ応答は EOF が残っていないので close-delimited のまま
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        assert!(decoder.is_close_delimited());
+    }
+
+    /// Content-Length 応答に続く close-delimited 応答を EOF 通知 1 回で decode() できること
+    #[test]
+    fn mark_eof_decodes_content_length_then_close_delimited_with_decode() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirstHTTP/1.1 200 OK\r\n\r\nsecond")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder.mark_eof();
+
+        let first = decoder
+            .decode()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(first.body_bytes(), Some(&b"first"[..]));
+
+        let second = decoder
+            .decode()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(second.body_bytes(), Some(&b"second"[..]));
+
+        // 最終応答完了後は EOF がクリアされる
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert!(
+            decoder
+                .decode()
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+                .is_none()
+        );
+    }
+
+    /// Content-Length 応答に続く close-delimited 応答を streaming API と EOF 通知で処理できること
+    #[test]
+    fn mark_eof_decodes_content_length_then_close_delimited_streaming() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirstHTTP/1.1 200 OK\r\n\r\nsecond")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder.mark_eof();
+
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::ContentLength(5));
+        let data = decoder
+            .peek_body()
+            .expect("Content-Length のボディデータがあるはず (実装バグ)")
+            .to_vec();
+        assert_eq!(data, b"first");
+        let progress = decoder
+            .consume_body(data.len())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Complete {
+                trailers: Vec::new()
+            }
+        );
+
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        assert!(decoder.is_close_delimited());
+        let data = decoder
+            .peek_body()
+            .expect("close-delimited のボディデータがあるはず (実装バグ)")
+            .to_vec();
+        assert_eq!(data, b"second");
+        let progress = decoder
+            .consume_body(data.len())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Complete {
+                trailers: Vec::new()
+            }
+        );
+        assert!(!decoder.is_close_delimited());
+    }
+
+    /// close-delimited で EOF 通知後の take_remaining() が完了状態へ遷移すること
+    #[test]
+    fn close_delimited_take_remaining_after_mark_eof_completes() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        decoder.mark_eof();
+        assert!(decoder.is_close_delimited());
+
+        assert_eq!(decoder.take_remaining(), b"hello");
+        assert!(!decoder.is_close_delimited());
+
+        // 完了後に EOF がクリアされ、次の close-delimited 応答へ漏れない
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        assert!(decoder.is_close_delimited());
+    }
+
+    /// close-delimited で EOF 未通知の take_remaining() は完了状態にしないこと
+    #[test]
+    fn close_delimited_take_remaining_without_mark_eof_keeps_state() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+
+        assert_eq!(decoder.take_remaining(), b"hello");
+        assert!(
+            decoder.is_close_delimited(),
+            "EOF 通知前は close-delimited のままのはず"
+        );
+        decoder.mark_eof();
+        assert!(!decoder.is_close_delimited());
+    }
+
+    /// ヘッダーのみの close-delimited 応答で mark_eof() が完了させ、EOF をクリアすること
+    #[test]
+    fn close_delimited_headers_only_mark_eof_completion_clears_eof() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        assert!(decoder.is_close_delimited());
+
+        decoder.mark_eof();
+        assert!(!decoder.is_close_delimited());
+
+        // 完了後に EOF がクリアされ、次の close-delimited 応答へ漏れない
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        assert!(decoder.is_close_delimited());
+    }
+
+    /// 非 1xx 応答の完了後に decode() 経路で mark_eof() しても次の応答へ漏れないこと
+    #[test]
+    fn mark_eof_after_decode_completion_does_not_leak_to_next_response() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert!(
+            decoder
+                .decode()
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+                .is_some()
+        );
+
+        decoder.mark_eof();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert!(
+            decoder
+                .decode()
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+                .is_none(),
+            "完了済み応答の後の mark_eof は次の応答へ漏れないはず"
+        );
+    }
+
+    /// 1xx 応答の完了後に mark_eof() を呼んでも最終応答へ引き継がれること
+    #[test]
+    fn close_delimited_mark_eof_after_1xx_completion_is_preserved() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::None);
+
+        decoder.mark_eof();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+
+        let data = decoder
+            .peek_body()
+            .expect("未消費のボディデータがあるはず (実装バグ)")
+            .to_vec();
+        assert_eq!(data, b"hello");
+        let progress = decoder
+            .consume_body(data.len())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Complete {
+                trailers: Vec::new()
+            }
+        );
+        assert!(!decoder.is_close_delimited());
+    }
+
+    /// decode() で 1xx を完了した直後に mark_eof() しても最終応答へ引き継がれること
+    #[test]
+    fn close_delimited_mark_eof_after_1xx_decode_completion_is_preserved() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let first = decoder
+            .decode()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(first.status_code(), 100);
+
+        decoder.mark_eof();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let second = decoder
+            .decode()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(second.status_code(), 200);
+        assert_eq!(second.body_bytes(), Some(&b"hello"[..]));
+    }
+
+    /// 応答完了後に次の応答のヘッダー解析中に mark_eof() しても保持されること
+    #[test]
+    fn mark_eof_during_headers_after_completion_is_preserved() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::None);
+
+        // ステータス行だけを解析して Headers フェーズに入る
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert!(
+            decoder
+                .decode_headers()
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+                .is_none()
+        );
+
+        decoder.mark_eof();
+        decoder
+            .feed(b"\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+
+        let data = decoder
+            .peek_body()
+            .expect("未消費のボディデータがあるはず (実装バグ)")
+            .to_vec();
+        assert_eq!(data, b"hello");
+        let progress = decoder
+            .consume_body(data.len())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Complete {
+                trailers: Vec::new()
+            }
+        );
+    }
+
+    /// decode() 完了後に take_remaining() で残留バッファを破棄した場合に EOF がクリアされること
+    #[test]
+    fn take_remaining_after_decode_completion_clears_eof() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder.mark_eof();
+        let response = decoder
+            .decode()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(response.status_code(), 200);
+
+        assert_eq!(decoder.take_remaining(), b"HTTP/1.1 200 OK\r\n\r\nhello");
+
+        // 完了済み応答に紐づく EOF は take_remaining でバッファを空にした時点でクリアされる
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert!(
+            decoder
+                .decode()
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+                .is_none()
+        );
+    }
+
+    /// 完了状態で後続応答がバッファに残っているときは mark_eof() の EOF が保持されること
+    #[test]
+    fn mark_eof_after_completion_with_buffered_next_response_is_preserved() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::None);
+
+        decoder.mark_eof();
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        assert!(decoder.is_close_delimited());
+
+        let data = decoder
+            .peek_body()
+            .expect("未消費のボディデータがあるはず (実装バグ)")
+            .to_vec();
+        assert_eq!(data, b"hello");
+        let progress = decoder
+            .consume_body(data.len())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Complete {
+                trailers: Vec::new()
+            }
+        );
+    }
+
+    /// reset() で EOF がクリアされること
+    #[test]
+    fn close_delimited_reset_clears_eof() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\nhello")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder.mark_eof();
+        decoder.reset();
+
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert!(
+            decoder
+                .decode()
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+                .is_none(),
+            "reset 後は EOF が残っていないはず"
+        );
+    }
+
+    /// Chunked ボディに mark_eof() を呼んでも既存の挙動が壊れないこと
+    #[test]
+    fn mark_eof_does_not_affect_chunked_body() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::Chunked);
+
+        // Chunked フェーズで mark_eof() を呼んでも完了判定に影響しない
+        decoder.mark_eof();
+        assert!(!decoder.is_close_delimited());
+
+        let mut body = Vec::new();
+        loop {
+            if let Some(data) = decoder.peek_body() {
+                body.extend_from_slice(data);
+                let len = data.len();
+                match decoder
+                    .consume_body(len)
+                    .expect("ボディのデコードは成功するはず (実装バグ)")
+                {
+                    BodyProgress::Complete { .. } => break,
+                    _ => continue,
+                }
+            }
+            match decoder
+                .progress()
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+            {
+                BodyProgress::Complete { .. } => break,
+                BodyProgress::Advanced => continue,
+                BodyProgress::NeedData => break,
+            }
+        }
+        assert_eq!(body, b"hello");
+
+        // 次のヘッダーのみ close-delimited 応答に EOF が漏れない
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        assert!(decoder.is_close_delimited());
+    }
+
+    /// ボディなし応答に mark_eof() を呼んでも既存の挙動が壊れないこと
+    #[test]
+    fn mark_eof_does_not_affect_no_body_response() {
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::None);
+
+        // None の完了状態で mark_eof() を呼んでも close-delimited 判定は変わらない
+        decoder.mark_eof();
+        assert!(!decoder.is_close_delimited());
+
+        // 次の応答は EOF がクリアされているため close-delimited のまま
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::CloseDelimited);
+        assert!(decoder.is_close_delimited());
+    }
+
+    /// CONNECT トンネルモードに mark_eof() を呼んでも既存の挙動が壊れないこと
+    #[test]
+    fn mark_eof_does_not_affect_tunnel_mode() {
+        let mut decoder = ResponseDecoder::new();
+        decoder.set_request_method("CONNECT");
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\n\r\ntunnel-data")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(body_kind, BodyKind::Tunnel);
+        assert!(decoder.is_tunnel());
+
+        // Tunnel フェーズで mark_eof() を呼んでもトンネルデータは取得できる
+        decoder.mark_eof();
+        assert!(!decoder.is_close_delimited());
+        assert!(decoder.is_tunnel());
+        assert_eq!(decoder.take_remaining(), b"tunnel-data");
+    }
 }
 
 /// HTTP/1.0 リクエストで Transfer-Encoding が指定された場合のエラーテスト

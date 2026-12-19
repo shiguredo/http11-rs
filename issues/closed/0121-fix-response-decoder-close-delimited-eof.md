@@ -1,7 +1,7 @@
 # ResponseDecoder の close-delimited なボディで EOF 通知とバッファデータが欠落するのを修正する
 
 - Created: 2026-12-18
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-response-decoder-close-delimited-eof
 - Polished: 2026-12-18
 
@@ -50,3 +50,12 @@
 - `is_close_delimited()` の新しい契約に合わせて既存 PBT `prop_response_is_close_delimited` を更新し、`ResponseDecoder::mark_eof` / `ResponseDecoder::decode` の doc コメントと `src/lib.rs` の close-delimited サンプルを新しい契約に更新する
 - `make fmt && make clippy && make check && make test` がすべて成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
+
+## 解決方法
+
+- `src/decoder/response.rs` に `eof` と `completed_response` を追加し、close-delimited の完了判定を `ResponseDecoder` 側で行うようにした。`mark_eof()` 後も未消費データがある間は `BodyCloseDelimited` を維持し、部分消費・最終消費・`progress()` で完了する
+- ヘッダー完了前の `mark_eof()` や 1xx 完了後の最終応答へ EOF を引き継ぎ、非 1xx 応答の完了時はバッファが空ならクリア、後続の応答が残る場合は保持する。`reset()` と完了済み応答に紐づかない待機状態の EOF もクリアする
+- `decode()` の close-delimited 経路で、EOF 通知前に読み込んだ `decoded_body` を保持し、ヘッダーのみの応答も空ボディの `Response` を返すようにした
+- `take_remaining()` は EOF 済み close-delimited の残りデータ取得で完了し、`max_body_size` の検査対象外であることを doc に明記した。各公開メソッドの doc と README / SKILL.md のサンプルを新しい契約に合わせて更新した
+- `tests/test_decoder/decode_body.rs` に close-delimited の状態遷移テストを追加し、PBT `prop_response_is_close_delimited` と fuzz target を更新した
+- `CHANGES.md` の `## develop` に `[FIX]` エントリを追記した

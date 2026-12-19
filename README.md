@@ -210,9 +210,13 @@ let last = encode_chunk(b""); // 終端チャンク
   - Chunked のチャンクサイズ行パース等
 - `mark_eof()` - 接続終了を通知
   - close-delimited ボディ用
+  - EOF 後もバッファのボディデータは `peek_body()` / `consume_body()` で消費できる
+  - 非 1xx 応答の完了後に後続データがない待機状態で通知された EOF は、次の応答へ持ち越さない
+  - 完了済み応答の後に待機状態で残留バッファを破棄した場合も、EOF は次の応答へ持ち越さない
   - `ResponseDecoder` のみ
-- `is_tunnel()` / `take_remaining()` - CONNECT トンネル経路の判定と未消費バイト取得
-  - `RequestDecoder` / `ResponseDecoder` 両方で利用可能
+- `is_tunnel()` / `take_remaining()` - CONNECT トンネル経路の判定と未消費バイト取得 (`RequestDecoder` / `ResponseDecoder` 両方で利用可能)
+  - `ResponseDecoder` の close-delimited で EOF 通知済みの場合は、`take_remaining()` で残りデータを取得すると完了する。待機状態で残留バッファを破棄した場合は EOF をクリアする
+  - close-delimited はレスポンス専用で、`RequestDecoder` では発生しない。`take_remaining()` は `max_body_size` の検査対象外
 
 #### 直接書き込み API
 
@@ -247,7 +251,10 @@ loop {
     if n == 0 {
         decoder.advance_buf(0);
         decoder.mark_eof();
-        break;
+        if let Some(response) = decoder.decode()? {
+            return Ok(response);
+        }
+        return Err("Connection closed before response complete".into());
     }
     decoder.advance_buf(n);
 

@@ -1,12 +1,15 @@
 //! ResponseDecoder の close-delimited ボディと mark_eof の挙動を検証する
 //!
 //! `BodyKind::CloseDelimited` は RFC 9112 で「接続が閉じるまでがボディ」と
-//! 定義されており、`mark_eof()` 呼び出しで Complete に遷移する。
+//! 定義されており、`mark_eof()` は EOF を記録し、バッファが空なら Complete、
+//! データが残る場合は消費完了時に Complete に遷移する。
 //! 任意のバイト列で以下の経路がパニックしないことを確認する:
 //! - feed → decode_headers → ボディ消費 → mark_eof → 再度 peek_body
 //! - feed の途中で mark_eof を呼ぶ (close-delimited 以外の状態)
 //! - mark_eof 後にさらに feed を呼ぶ (pending=0 を満たす経路のみ)
 //! - is_close_delimited() の状態確認
+//! - close-delimited で未消費データが残る状態で mark_eof を呼び、EOF 後の
+//!   部分消費・残り消費・progress() を呼ぶ経路
 
 #![no_main]
 
@@ -46,7 +49,7 @@ fuzz_target!(|input: FuzzInput| {
         }
     };
 
-    // close-delimited 以外の状態でも mark_eof が no-op として安全であることを確認
+    // close-delimited 以外の状態でも mark_eof がパニックしないことを確認
     if !matches!(body_kind, BodyKind::CloseDelimited) {
         decoder.mark_eof();
     }
@@ -92,5 +95,29 @@ fuzz_target!(|input: FuzzInput| {
             }
         }
         BodyKind::None | BodyKind::Tunnel => {}
+    }
+
+    // パターン: close-delimited で未消費データが残る状態で mark_eof を呼び、
+    // EOF 後に部分消費・残り消費・progress() を呼んでもパニックしないことを確認
+    let mut decoder = ResponseDecoder::new();
+    if decoder.feed(b"HTTP/1.1 200 OK\r\n\r\n").is_ok()
+        && let Ok(Some((_, BodyKind::CloseDelimited))) = decoder.decode_headers()
+        && decoder.feed(body_bytes).is_ok()
+    {
+        decoder.mark_eof();
+        let _ = decoder.is_close_delimited();
+        if let Some(data) = decoder.peek_body() {
+            let len = data.len();
+            let half = len / 2;
+            if half > 0 {
+                let _ = decoder.consume_body(half);
+            }
+            if let Some(rest) = decoder.peek_body() {
+                let _ = decoder.consume_body(rest.len());
+            }
+        }
+        let _ = decoder.progress();
+        let _ = decoder.is_close_delimited();
+        let _ = decoder.peek_body();
     }
 });

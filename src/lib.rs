@@ -105,16 +105,15 @@
 //! let (_head, body_kind) = decoder.decode_headers().expect("結果は存在するはず (実装バグ)").expect("デコードは成功するはず (実装バグ)");
 //! assert_eq!(body_kind, BodyKind::CloseDelimited);
 //!
-//! // mark_eof() 前に peek_body() でバッファ内の全ボディデータを消費する
+//! // I/O レイヤーが接続切断を検知したら mark_eof() を呼ぶ。
+//! // EOF 後もバッファに残ったボディデータは peek_body() / consume_body() で取得できる。
+//! decoder.mark_eof();
 //! let mut body = Vec::new();
 //! while let Some(data) = decoder.peek_body() {
 //!     body.extend_from_slice(data);
 //!     let len = data.len();
 //!     decoder.consume_body(len).expect("デコードは成功するはず (実装バグ)");
 //! }
-//! // I/O レイヤーが接続切断を検知したら mark_eof() を呼ぶ。
-//! // mark_eof() 後は phase が Complete に遷移し peek_body() は None を返す。
-//! decoder.mark_eof();
 //! assert_eq!(body, b"hello world");
 //! ```
 //!

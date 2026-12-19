@@ -47,7 +47,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = decoder.available_buf();
         let _ = decoder.remaining();
         drain(&mut decoder, body_kind);
-        // close-delimited なら mark_eof で Complete に遷移させる
+        // close-delimited なら mark_eof で EOF を通知する
         decoder.mark_eof();
         let _ = decoder.is_close_delimited();
         let _ = decoder.take_remaining();
