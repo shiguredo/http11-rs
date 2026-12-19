@@ -2,10 +2,10 @@
 //!
 //! 使い方:
 //!   # HTTP サーバー (ポート 8080)
-//!   cargo run -p http11_server
+//!   cargo run -p examples --bin server
 //!
 //!   # HTTPS サーバー (ポート 8443)
-//!   cargo run -p http11_server -- --tls --cert cert.pem --key key.pem
+//!   cargo run -p examples --bin server -- --tls --cert cert.pem --key key.pem
 //!
 //! テスト用の自己署名証明書の作成:
 //!   openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -days 365 -nodes \
@@ -15,11 +15,19 @@
 //! Keep-Alive、リクエストボディのストリーミング、圧縮などの実装は
 //! `shiguredo_tokio_http11::server` を参照。
 
+use std::sync::Arc;
+
+use rustls::ServerConfig;
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use shiguredo_http11::{Request, Response, StatusCode};
 use shiguredo_tokio_http11::server::date::format_http_date;
-use shiguredo_tokio_http11::server::tls::load_tls_acceptor;
-use shiguredo_tokio_http11::server::{Handler, ServerConfig, serve_http, serve_https};
+use shiguredo_tokio_http11::server::{
+    Handler, ServerConfig as HttpServerConfig, serve_http, serve_https,
+};
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tracing::info;
 
 struct ServerOptions {
@@ -73,7 +81,7 @@ async fn main() -> Result<(), shiguredo_tokio_http11::Error> {
     let bind_addr = format!("0.0.0.0:{}", options.port);
     let listener = TcpListener::bind(&bind_addr).await?;
     let addr = listener.local_addr()?;
-    let config = ServerConfig::default();
+    let server_config = HttpServerConfig::default();
 
     if options.tls {
         let cert_path = options
@@ -84,13 +92,21 @@ async fn main() -> Result<(), shiguredo_tokio_http11::Error> {
             .key_path
             .as_deref()
             .ok_or("--key is required for TLS")?;
-        let acceptor = load_tls_acceptor(cert_path, key_path)?;
+        let tls_config = load_tls_config(cert_path, key_path)?;
+        let acceptor = TlsAcceptor::from(Arc::new(tls_config));
 
         info!(addr = %addr, "HTTPS server listening");
-        serve_https(listener, acceptor, AppHandler, shutdown_signal(), config).await?;
+        serve_https(
+            listener,
+            acceptor,
+            AppHandler,
+            shutdown_signal(),
+            server_config,
+        )
+        .await?;
     } else {
         info!(addr = %addr, "HTTP server listening");
-        serve_http(listener, AppHandler, shutdown_signal(), config).await?;
+        serve_http(listener, AppHandler, shutdown_signal(), server_config).await?;
     }
 
     Ok(())
@@ -122,7 +138,7 @@ async fn shutdown_signal() {
 
 fn parse_args() -> Result<ServerOptions, shiguredo_tokio_http11::Error> {
     let mut args = noargs::raw_args();
-    args.metadata_mut().app_name = "http11_server";
+    args.metadata_mut().app_name = "server";
 
     // --help フラグ
     noargs::HELP_FLAG.take_help(&mut args);
@@ -187,4 +203,27 @@ fn parse_args() -> Result<ServerOptions, shiguredo_tokio_http11::Error> {
         cert_path,
         key_path,
     })
+}
+
+/// PEM 形式の証明書と秘密鍵から rustls のサーバー設定を構築する
+fn load_tls_config(
+    cert_path: &str,
+    key_path: &str,
+) -> Result<ServerConfig, shiguredo_tokio_http11::Error> {
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
+
+    if certs.is_empty() {
+        return Err("No certificates found in cert file".into());
+    }
+
+    let key = PrivateKeyDer::from_pem_file(key_path)?;
+
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+
+    Ok(config)
 }

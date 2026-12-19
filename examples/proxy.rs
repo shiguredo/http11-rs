@@ -1,7 +1,7 @@
 //! HTTP/1.1 リバースプロキシの例（接続プール対応）
 //!
 //! 使い方:
-//!   cargo run -p http11_reverse_proxy -- --port 8888 --upstream https://example.com
+//!   cargo run -p examples --bin proxy -- --port 8888 --upstream https://example.com
 //!   curl http://localhost:8888/
 
 use shiguredo_tokio_http11::proxy::{ProxyConfig, serve_proxy};
@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 #[tokio::main]
 async fn main() -> Result<(), shiguredo_tokio_http11::Error> {
     let mut args = noargs::raw_args();
-    args.metadata_mut().app_name = "http11_reverse_proxy";
+    args.metadata_mut().app_name = "proxy";
 
     // --help フラグ
     noargs::HELP_FLAG.take_help(&mut args);

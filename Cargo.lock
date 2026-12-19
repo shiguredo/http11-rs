@@ -209,6 +209,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "examples"
+version = "0.0.0"
+dependencies = [
+ "noargs",
+ "rustls",
+ "shiguredo_http11 2026.7.0-canary.4",
+ "shiguredo_tokio_http11",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -252,41 +266,6 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi",
-]
-
-[[package]]
-name = "http11_client"
-version = "0.0.0"
-dependencies = [
- "noargs",
- "shiguredo_http11 2026.7.0-canary.4",
- "shiguredo_tokio_http11",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "http11_reverse_proxy"
-version = "0.0.0"
-dependencies = [
- "noargs",
- "shiguredo_tokio_http11",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "http11_server"
-version = "0.0.0"
-dependencies = [
- "noargs",
- "shiguredo_http11 2026.7.0-canary.4",
- "shiguredo_tokio_http11",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

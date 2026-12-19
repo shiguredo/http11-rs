@@ -1,10 +1,21 @@
 [package]
-# パッケージ名
-name = "http11_server"
+name = "examples"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
+
+[[bin]]
+name = "client"
+path = "client.rs"
+
+[[bin]]
+name = "server"
+path = "server.rs"
+
+[[bin]]
+name = "proxy"
+path = "proxy.rs"
 
 [dependencies]
 # 本ライブラリ (workspace で参照)
@@ -19,5 +30,9 @@ tracing = "0.1"
 # ログのフォーマットとサブスクライバ
 tracing-subscriber = "0.3"
 
+# TLS 実装
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # 非同期ランタイム
 tokio = { version = "1.54", features = ["macros", "net", "rt-multi-thread", "signal"] }
+# tokio 上で rustls を動作させるアダプタ
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }

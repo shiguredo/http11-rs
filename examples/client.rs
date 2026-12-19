@@ -1,8 +1,8 @@
 //! HTTP/HTTPS クライアントの例
 //!
 //! 使い方:
-//!   cargo run -p http11_client -- https://example.com/
-//!   cargo run -p http11_client -- http://httpbin.org/get
+//!   cargo run -p examples --bin client -- https://example.com/
+//!   cargo run -p examples --bin client -- http://httpbin.org/get
 //!
 //! 圧縮対応:
 //!   Accept-Encoding ヘッダーで gzip, deflate, zstd を要求し、
@@ -26,7 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt::init();
 
     let mut args = noargs::raw_args();
-    args.metadata_mut().app_name = "http11_client";
+    args.metadata_mut().app_name = "client";
 
     // --help フラグ
     noargs::HELP_FLAG.take_help(&mut args);
@@ -45,6 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // 位置引数: URL
     let url: String = noargs::arg("<URL>")
         .doc("URL to fetch (e.g., https://example.com/)")
+        .example("https://example.com/")
         .take(&mut args)
         .then(|a| Ok::<_, &str>(a.value().to_string()))
         .map_err(|e| format!("{:?}", e))?;
