@@ -300,7 +300,7 @@ dependencies = [
  "rustls",
  "rustls-platform-verifier",
  "shiguredo_container",
- "shiguredo_http11 2026.7.0-canary.3",
+ "shiguredo_http11 2026.7.0-canary.4",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -314,7 +314,7 @@ dependencies = [
  "noargs",
  "rustls",
  "rustls-platform-verifier",
- "shiguredo_http11 2026.7.0-canary.3",
+ "shiguredo_http11 2026.7.0-canary.4",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -331,7 +331,7 @@ dependencies = [
  "noflate",
  "rcgen",
  "rustls",
- "shiguredo_http11 2026.7.0-canary.3",
+ "shiguredo_http11 2026.7.0-canary.4",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -548,7 +548,7 @@ name = "pbt"
 version = "0.0.0"
 dependencies = [
  "noprop",
- "shiguredo_http11 2026.7.0-canary.3",
+ "shiguredo_http11 2026.7.0-canary.4",
 ]
 
 [[package]]
@@ -833,7 +833,7 @@ checksum = "521929c2893005420ccee04aada685000c967cbcae36cd46117b40bf5495e5ab"
 
 [[package]]
 name = "shiguredo_http11"
-version = "2026.7.0-canary.3"
+version = "2026.7.0-canary.4"
 
 [[package]]
 name = "shlex"
