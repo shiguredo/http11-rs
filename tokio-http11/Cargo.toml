@@ -3,9 +3,67 @@ name = "shiguredo_tokio_http11"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
-publish = false
 description = "Tokio integration for shiguredo_http11"
+publish = false
 
 [dependencies]
 # Sans I/O の HTTP/1.1 ライブラリ (workspace で参照)
 shiguredo_http11.workspace = true
+
+# プラットフォーム標準の証明書ストアを利用する
+rustls-platform-verifier = "0.7"
+
+# ログ出力
+tracing = "0.1"
+
+# Brotli 圧縮展開
+brotli = "9.1"
+# gzip / DEFLATE 圧縮展開
+noflate = "0.1"
+# Zstd 圧縮展開
+zstd = "0.14"
+
+# TLS 実装
+[dependencies.rustls]
+version = "0.23"
+default-features = false
+features = [
+  # 暗号ライブラリバックエンド
+  "aws_lc_rs",
+  # std 環境での動作に必要
+  "std",
+  # TLS 1.2 を有効化
+  "tls12",
+]
+
+# 非同期ランタイム
+[dependencies.tokio]
+version = "1.54"
+features = [
+  # 非同期入出力ユーティリティ
+  "io-util",
+  # TCP ソケット
+  "net",
+  # タイムアウト
+  "time",
+]
+
+# tokio 上で rustls を動作させるアダプタ
+[dependencies.tokio-rustls]
+version = "0.26"
+default-features = false
+features = [
+  # 暗号ライブラリバックエンド
+  "aws_lc_rs",
+]
+
+[dev-dependencies.tokio]
+version = "1.54"
+features = [
+  # tokio::test マクロ
+  "macros",
+  # 非同期テストのランタイム
+  "rt-multi-thread",
+  # テストのタイムアウト
+  "time",
+]

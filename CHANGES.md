@@ -29,7 +29,7 @@
 - [ADD] RequestHead / ResponseHead に所有権を消費してフィールドを取り出す into_xxx() メソッドと into_parts() メソッドを追加する
   - @voluntas
 - [ADD] Tokio 統合ライブラリ crate `shiguredo_tokio_http11` を追加する
-  - `examples/http11_client` の URL 解析 (`ParsedUrl` / `parse_url`) を移設する
+  - `examples/http11_client` の URL 解析 (`ParsedUrl` / `parse_url`)、transport、decompressor を移設し、Tokio ベースの `client` API を追加する
   - 当面は非公開 (`version = "0.0.0"`, `publish = false`) とする
   - @voluntas
 - [UPDATE] `skills/shiguredo-http11/SKILL.md` のバージョンと MSRV を更新する

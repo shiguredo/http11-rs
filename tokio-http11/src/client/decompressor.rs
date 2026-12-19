@@ -48,6 +48,7 @@ pub struct GzipDecompressor {
 const GZIP_FEED_CHUNK: usize = 4096;
 
 impl GzipDecompressor {
+    /// gzip 展開器を生成する
     pub fn new() -> Self {
         Self {
             decoder: noflate::gzip::Decoder::new(),
@@ -144,6 +145,7 @@ pub struct BrotliDecompressor {
 }
 
 impl BrotliDecompressor {
+    /// Brotli 展開器を生成する
     pub fn new() -> Self {
         Self {
             state: BrotliState::new(
@@ -232,6 +234,7 @@ pub struct ZstdDecompressor {
 }
 
 impl ZstdDecompressor {
+    /// Zstd 展開器を生成する
     pub fn new() -> Result<Self, CompressionError> {
         let decoder = zstd::stream::raw::Decoder::new()
             .map_err(|e| CompressionError::Internal(e.to_string()))?;
@@ -292,8 +295,11 @@ impl Decompressor for ZstdDecompressor {
 pub enum AnyDecompressor {
     /// 展開なし (identity / Content-Encoding ヘッダーなし)
     None(NoCompression),
+    /// gzip 展開
     Gzip(Box<GzipDecompressor>),
+    /// Brotli 展開
     Brotli(Box<BrotliDecompressor>),
+    /// Zstd 展開
     Zstd(Box<ZstdDecompressor>),
 }
 

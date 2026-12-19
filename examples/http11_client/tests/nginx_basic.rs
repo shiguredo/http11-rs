@@ -37,9 +37,8 @@ async fn fetch(
     let request_method = request.method().to_string();
     let request_bytes = request.encode().expect("encode に失敗");
 
-    tokio::task::spawn_blocking(move || http_request(&host, port, &request_method, &request_bytes))
+    http_request(&host, port, &request_method, &request_bytes)
         .await
-        .expect("spawn_blocking タスクが失敗")
         .expect("http_request が失敗")
 }
 

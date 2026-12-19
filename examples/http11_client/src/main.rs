@@ -7,7 +7,7 @@
 //! 圧縮対応:
 //!   Accept-Encoding ヘッダーで gzip, br, zstd を要求し、
 //!   Content-Encoding ヘッダーに基づいてレスポンスボディを **ストリーミング展開** する。
-//!   展開器の本体は `src/decompressor.rs` (Decompressor トレイト実装) で、
+//!   展開器の本体は `shiguredo_tokio_http11::client::decompressor` (Decompressor トレイト実装) で、
 //!   `src/transport.rs` で peek_body() / consume_body() と組み合わせて駆動する。
 //!
 //! ストリーミング API:
@@ -20,7 +20,8 @@ use http11_client::{http_request, https_request, parse_url};
 use shiguredo_http11::{HttpHead, Request, Response};
 use tracing::info;
 
-fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt::init();
 
     let mut args = noargs::raw_args();
@@ -76,10 +77,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let request_bytes = request.encode()?;
 
     if scheme == "https" {
-        let response = https_request(host, port, &request_method, &request_bytes)?;
+        let response = https_request(host, port, &request_method, &request_bytes).await?;
         print_response(&response);
     } else {
-        let response = http_request(host, port, &request_method, &request_bytes)?;
+        let response = http_request(host, port, &request_method, &request_bytes).await?;
         print_response(&response);
     }
 

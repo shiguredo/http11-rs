@@ -294,18 +294,13 @@ dependencies = [
 name = "http11_client"
 version = "0.0.0"
 dependencies = [
- "brotli",
  "noargs",
- "noflate",
- "rustls",
- "rustls-platform-verifier",
  "shiguredo_container",
  "shiguredo_http11 2026.7.0-canary.4",
  "shiguredo_tokio_http11",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "zstd",
 ]
 
 [[package]]
@@ -840,7 +835,15 @@ version = "2026.7.0-canary.4"
 name = "shiguredo_tokio_http11"
 version = "0.0.0"
 dependencies = [
+ "brotli",
+ "noflate",
+ "rustls",
+ "rustls-platform-verifier",
  "shiguredo_http11 2026.7.0-canary.4",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "zstd",
 ]
 
 [[package]]
