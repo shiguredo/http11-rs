@@ -7,8 +7,9 @@
 
 mod helpers;
 
-use http11_client::{http_request, parse_url};
 use shiguredo_http11::Request;
+use shiguredo_tokio_http11::client::http_request;
+use shiguredo_tokio_http11::parse_url;
 
 /// WebDAV PUT + 静的ファイル配信を有効にした nginx 設定
 ///

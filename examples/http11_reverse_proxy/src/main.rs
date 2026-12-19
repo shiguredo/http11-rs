@@ -4,11 +4,8 @@
 //!   cargo run -p http11_reverse_proxy -- --port 8888 --upstream https://example.com
 //!   curl http://localhost:8888/
 
-use std::io::Write as _;
-
 use shiguredo_tokio_http11::proxy::{ProxyConfig, serve_proxy};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 
 #[tokio::main]
 async fn main() -> Result<(), shiguredo_tokio_http11::Error> {
@@ -64,13 +61,6 @@ async fn main() -> Result<(), shiguredo_tokio_http11::Error> {
         .take(&mut args)
         .then(|o| o.value().parse())
         .map_err(|e| format!("{:?}", e))?;
-    if max_connections == 0 || max_connections > Semaphore::MAX_PERMITS {
-        return Err(format!(
-            "--max-connections must be between 1 and {}",
-            Semaphore::MAX_PERMITS
-        )
-        .into());
-    }
 
     // 未知の引数があればエラー、ヘルプが返されたら表示
     if let Some(help) = args.finish().map_err(|e| format!("{:?}", e))? {
@@ -78,9 +68,7 @@ async fn main() -> Result<(), shiguredo_tokio_http11::Error> {
         std::process::exit(0);
     }
 
-    // tracing の初期化
-    // tracing は stderr に出す。stdout はテストハーネスが parse する
-    // LISTENING_PORT=<port> 出力専用にしてログとの混在を避ける
+    // tracing の初期化 (ログは stderr に出力する)
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_max_level(if debug {
@@ -92,9 +80,6 @@ async fn main() -> Result<(), shiguredo_tokio_http11::Error> {
 
     let bind_addr = format!("0.0.0.0:{}", port);
     let listener = TcpListener::bind(&bind_addr).await?;
-    let local_addr = listener.local_addr()?;
-    println!("LISTENING_PORT={}", local_addr.port());
-    std::io::stdout().flush().expect("stdout flush failed");
 
     let config = ProxyConfig {
         upstream_url,

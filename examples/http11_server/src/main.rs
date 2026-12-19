@@ -1,4 +1,4 @@
-//! HTTP/HTTPS サーバーの例 (tokio + tokio-rustls)
+//! HTTP/HTTPS サーバーの最小デモ
 //!
 //! 使い方:
 //!   # HTTP サーバー (ポート 8080)
@@ -11,33 +11,15 @@
 //!   openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -days 365 -nodes \
 //!     -subj "/CN=localhost"
 //!
-//! 圧縮対応:
-//!   クライアントの Accept-Encoding ヘッダーに基づいて gzip, deflate, zstd で圧縮します。
-//!   優先順位: zstd > gzip > deflate
-//!
-//! ストリーミング API:
-//!   このサンプルは decode() 一括 API ではなく、
-//!   decode_headers() + peek_body() / consume_body() / progress() を
-//!   使用したストリーミング API の実装例です。
-//!   詳細は本ソースコードを参照してください。
+//! このサンプルはリクエストの URI を含む固定のテキストを返すだけの最小構成。
+//! Keep-Alive、リクエストボディのストリーミング、圧縮などの実装は
+//! `shiguredo_tokio_http11::server` を参照。
 
-mod compressor;
-
-use std::io::Write;
-use std::sync::Arc;
-
-use rustls::ServerConfig;
-use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use shiguredo_http11::{EncodeError, HttpHead, Request, Response, StatusCode};
-use shiguredo_tokio_http11::server::{
-    Handler, ServerConfig as HttpServerConfig, serve_http, serve_https,
-};
+use shiguredo_http11::{Request, Response, StatusCode};
+use shiguredo_tokio_http11::server::date::format_http_date;
+use shiguredo_tokio_http11::server::tls::load_tls_acceptor;
+use shiguredo_tokio_http11::server::{Handler, ServerConfig, serve_http, serve_https};
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
-
-use compressor::{EncodingChoice, compress_body, encoding_header, select_encoding};
 use tracing::info;
 
 struct ServerOptions {
@@ -48,12 +30,36 @@ struct ServerOptions {
     key_path: Option<String>,
 }
 
+/// リクエスト URI を本文に含めるだけの最小ハンドラー
+struct AppHandler;
+
+impl Handler for AppHandler {
+    async fn handle(&self, request: Request) -> Result<Response, shiguredo_tokio_http11::Error> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let body = format!("Hello, {}!\n", request.uri());
+        let response = Response::with_status(StatusCode::OK)
+            .header("Date", format_http_date(now))?
+            .header("Content-Length", body.len().to_string())?
+            .header("Content-Type", "text/plain; charset=utf-8")?
+            .header(
+                "Server",
+                concat!("shiguredo_http11/", env!("CARGO_PKG_VERSION")),
+            )?
+            .body(body)
+            .omit_body(request.method() == "HEAD");
+        Ok(response)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), shiguredo_tokio_http11::Error> {
     let options = parse_args()?;
 
-    // tracing は stderr に出す。stdout はテストハーネスが parse する
-    // `LISTENING_PORT=<port>` 出力専用にしてログとの混在を避ける
+    // tracing は stderr に出力する
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_max_level(if options.debug {
@@ -66,45 +72,25 @@ async fn main() -> Result<(), shiguredo_tokio_http11::Error> {
     // `--port 0` を指定すると OS にランダム割当させられる
     let bind_addr = format!("0.0.0.0:{}", options.port);
     let listener = TcpListener::bind(&bind_addr).await?;
-    let local_addr = listener.local_addr()?;
-    // テストハーネスが parse する machine-readable な行を stdout に出す
-    println!("LISTENING_PORT={}", local_addr.port());
-    // 子プロセス pipe 経由で確実に届けるため flush する。
-    // 失敗するとテスト側が LISTENING_PORT を読めずタイムアウトでハングするため expect で明示的に panic する
-    std::io::stdout().flush().expect("stdout flush failed");
-    let addr = local_addr.to_string();
+    let addr = listener.local_addr()?;
+    let config = ServerConfig::default();
 
     if options.tls {
         let cert_path = options
             .cert_path
-            .as_ref()
+            .as_deref()
             .ok_or("--cert is required for TLS")?;
         let key_path = options
             .key_path
-            .as_ref()
+            .as_deref()
             .ok_or("--key is required for TLS")?;
-
-        let config = load_tls_config(cert_path, key_path)?;
-        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let acceptor = load_tls_acceptor(cert_path, key_path)?;
 
         info!(addr = %addr, "HTTPS server listening");
-        serve_https(
-            listener,
-            acceptor,
-            AppHandler,
-            shutdown_signal(),
-            HttpServerConfig::default(),
-        )
-        .await?;
+        serve_https(listener, acceptor, AppHandler, shutdown_signal(), config).await?;
     } else {
         info!(addr = %addr, "HTTP server listening");
-        serve_http(
-            listener,
-            AppHandler,
-            shutdown_signal(),
-            HttpServerConfig::default(),
-        )
-        .await?;
+        serve_http(listener, AppHandler, shutdown_signal(), config).await?;
     }
 
     Ok(())
@@ -201,265 +187,4 @@ fn parse_args() -> Result<ServerOptions, shiguredo_tokio_http11::Error> {
         cert_path,
         key_path,
     })
-}
-
-fn load_tls_config(
-    cert_path: &str,
-    key_path: &str,
-) -> Result<ServerConfig, shiguredo_tokio_http11::Error> {
-    let certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
-
-    if certs.is_empty() {
-        return Err("No certificates found in cert file".into());
-    }
-
-    let key = PrivateKeyDer::from_pem_file(key_path)?;
-
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-
-    Ok(config)
-}
-
-/// サンプルアプリケーションのハンドラー
-struct AppHandler;
-
-impl Handler for AppHandler {
-    async fn handle(&self, request: Request) -> Result<Response, shiguredo_tokio_http11::Error> {
-        Ok(build_response(&request)?)
-    }
-}
-
-fn build_response(request: &Request) -> Result<Response, EncodeError> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    // RFC 9110 準拠の Date ヘッダー (IMF-fixdate 形式)
-    let date = format_http_date(now);
-
-    // RFC 9110 Section 9.3.2: HEAD レスポンスは GET と同じヘッダーを返すがボディは送信しない
-    // RFC 9110 Section 9.1: メソッドトークンは case-sensitive。
-    let is_head = request.method() == "HEAD";
-
-    // Accept-Encoding ヘッダーから圧縮方式を選択
-    let accept_encoding = HttpHead::headers(request)
-        .iter()
-        .find(|(name, _)| name == "Accept-Encoding")
-        .map(|(_, value)| value.as_str());
-
-    let encoding_choice = accept_encoding
-        .map(select_encoding)
-        .unwrap_or(EncodingChoice::Identity);
-    if matches!(encoding_choice, EncodingChoice::NotAcceptable) {
-        let response = Response::with_status(StatusCode::NOT_ACCEPTABLE)
-            .header("Date", &date)?
-            .header("Content-Length", "0")?
-            .header("Vary", "Accept-Encoding")?;
-        return Ok(response);
-    }
-    let encoding = match encoding_choice {
-        EncodingChoice::Encoding(encoding) => Some(encoding),
-        EncodingChoice::Identity | EncodingChoice::NotAcceptable => None,
-    };
-
-    let response = match request.uri() {
-        "/" => {
-            let body_content = r#"<!DOCTYPE html>
-<html>
-<head><title>shiguredo_http11 Server</title></head>
-<body>
-<h1>Welcome to shiguredo_http11 Server</h1>
-<p>This server is powered by shiguredo_http11 library.</p>
-<ul>
-<li><a href="/info">/info</a> - Server information</li>
-<li><a href="/echo">/echo</a> - Echo request details</li>
-</ul>
-</body>
-</html>
-"#;
-            build_compressed_response(
-                StatusCode::OK,
-                "text/html; charset=utf-8",
-                body_content.as_bytes(),
-                &date,
-                is_head,
-                encoding,
-            )?
-        }
-        "/info" => {
-            let body_content = format!(
-                r#"{{"server":"shiguredo_http11","version":"0.1.0","timestamp":{}}}"#,
-                now
-            );
-            build_compressed_response(
-                StatusCode::OK,
-                "application/json",
-                body_content.as_bytes(),
-                &date,
-                is_head,
-                encoding,
-            )?
-        }
-        "/echo" => {
-            // HEAD リクエストの /echo は空のボディで Content-Length: 0 を返す
-            // (実際の GET レスポンスはリクエストに依存するため)
-            if is_head {
-                let head_response = Response::with_status(StatusCode::OK)
-                    .header("Date", &date)?
-                    .header("Content-Type", "text/plain; charset=utf-8")?
-                    .header("Content-Length", "0")?
-                    .header("Server", "shiguredo_http11/0.1.0")?
-                    .omit_body(true);
-                return Ok(head_response);
-            }
-
-            let mut body = format!(
-                "Method: {}\nURI: {}\nVersion: {}\n\nHeaders:\n",
-                request.method(),
-                request.uri(),
-                request.version()
-            );
-
-            for (name, value) in HttpHead::headers(request) {
-                body.push_str(&format!("  {}: {}\n", name, value));
-            }
-
-            if let Some(req_body) = request.body_bytes()
-                && !req_body.is_empty()
-            {
-                body.push_str(&format!("\nBody ({} bytes):\n", req_body.len()));
-                if let Ok(text) = std::str::from_utf8(req_body) {
-                    body.push_str(text);
-                } else {
-                    body.push_str("[binary data]");
-                }
-            }
-
-            build_compressed_response(
-                StatusCode::OK,
-                "text/plain; charset=utf-8",
-                body.as_bytes(),
-                &date,
-                false,
-                encoding,
-            )?
-        }
-        _ => {
-            let body_content = "404 Not Found\n";
-            build_compressed_response(
-                StatusCode::NOT_FOUND,
-                "text/plain",
-                body_content.as_bytes(),
-                &date,
-                is_head,
-                encoding,
-            )?
-        }
-    };
-
-    Ok(response)
-}
-
-/// 圧縮対応のレスポンスを構築
-fn build_compressed_response(
-    status: StatusCode,
-    content_type: &str,
-    body: &[u8],
-    date: &str,
-    is_head: bool,
-    encoding: Option<&str>,
-) -> Result<Response, EncodeError> {
-    // 圧縮を試みる
-    let (final_body, content_encoding) = if let Some(enc) = encoding {
-        match compress_body(body, enc) {
-            Ok(compressed) => {
-                // 圧縮後のサイズが元より小さい場合のみ圧縮を使用
-                if compressed.len() < body.len() {
-                    (compressed, Some(encoding_header(enc)))
-                } else {
-                    (body.to_vec(), None)
-                }
-            }
-            Err(_) => (body.to_vec(), None),
-        }
-    } else {
-        (body.to_vec(), None)
-    };
-
-    let mut response = Response::with_status(status)
-        .header("Date", date)?
-        .header("Content-Type", content_type)?
-        .header("Content-Length", final_body.len().to_string())?
-        .header("Server", "shiguredo_http11/0.1.0")?
-        .header("Vary", "Accept-Encoding")?;
-
-    if let Some(enc) = content_encoding {
-        response = response.header("Content-Encoding", enc)?;
-    }
-
-    Ok(response.body(final_body).omit_body(is_head))
-}
-
-/// RFC 9110 準拠の IMF-fixdate 形式で日付を生成
-fn format_http_date(timestamp: u64) -> String {
-    // 日曜日始まりの曜日配列
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-
-    // Unix epoch (1970-01-01) は木曜日 (= 4)
-    let days_since_epoch = timestamp / 86400;
-    let day_of_week = ((days_since_epoch + 4) % 7) as usize;
-
-    // 年月日を計算
-    let mut remaining_days = days_since_epoch as i64;
-    let mut year = 1970i32;
-
-    loop {
-        let days_in_year = if is_leap_year(year) { 366 } else { 365 };
-        if remaining_days < days_in_year {
-            break;
-        }
-        remaining_days -= days_in_year;
-        year += 1;
-    }
-
-    let mut month = 0usize;
-    let days_in_months = if is_leap_year(year) {
-        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    } else {
-        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    };
-
-    for (i, &days) in days_in_months.iter().enumerate() {
-        if remaining_days < days as i64 {
-            month = i;
-            break;
-        }
-        remaining_days -= days as i64;
-    }
-
-    let day = remaining_days + 1;
-
-    // 時分秒を計算
-    let time_of_day = timestamp % 86400;
-    let hour = time_of_day / 3600;
-    let minute = (time_of_day % 3600) / 60;
-    let second = time_of_day % 60;
-
-    format!(
-        "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
-        DAYS[day_of_week], day, MONTHS[month], year, hour, minute, second
-    )
-}
-
-fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }

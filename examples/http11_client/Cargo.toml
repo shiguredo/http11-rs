@@ -19,27 +19,4 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 # 非同期ランタイム
-[dependencies.tokio]
-version = "1.54"
-features = [
-  # main 関数のマクロ
-  "macros",
-  # マルチスレッドランタイム
-  "rt-multi-thread",
-]
-
-[dev-dependencies]
-# コンテナ起動 (実 nginx 相手の integration test、Linux は Docker / macOS は Apple Container)
-shiguredo_container = "2026.1"
-
-# 非同期ランタイム + タイムアウト
-[dev-dependencies.tokio]
-version = "1.54"
-features = [
-  # tokio::test マクロ
-  "macros",
-  # マルチスレッドランタイム (testcontainers の非同期 API を駆動)
-  "rt-multi-thread",
-  # タイムアウト
-  "time",
-]
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }

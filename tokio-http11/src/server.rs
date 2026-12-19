@@ -21,6 +21,10 @@ use tracing::{debug, error, info};
 
 use crate::Error;
 
+pub mod compression;
+pub mod date;
+pub mod tls;
+
 /// Keep-Alive 接続で次のリクエストを待つタイムアウト
 const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 1 接続で処理する最大リクエスト数

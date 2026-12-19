@@ -8,16 +8,17 @@
 //!   Accept-Encoding ヘッダーで gzip, deflate, zstd を要求し、
 //!   Content-Encoding ヘッダーに基づいてレスポンスボディを **ストリーミング展開** する。
 //!   展開器の本体は `shiguredo_tokio_http11::client::decompressor` (Decompressor トレイト実装) で、
-//!   `src/transport.rs` で peek_body() / consume_body() と組み合わせて駆動する。
+//!   `shiguredo_tokio_http11::client` が peek_body() / consume_body() と組み合わせて駆動する。
 //!
 //! ストリーミング API:
 //!   このサンプルは decode() 一括 API ではなく、
 //!   decode_headers() + peek_body() / consume_body() / progress() を
-//!   使用したストリーミング API の実装例 (`src/transport.rs` を参照)。
+//!   使用する client API を利用している。
 
-use http11_client::decompressor::supported_encodings;
-use http11_client::{http_request, https_request, parse_url};
 use shiguredo_http11::{HttpHead, Request, Response};
+use shiguredo_tokio_http11::client::decompressor::supported_encodings;
+use shiguredo_tokio_http11::client::{http_request, https_request};
+use shiguredo_tokio_http11::parse_url;
 use tracing::info;
 
 #[tokio::main]

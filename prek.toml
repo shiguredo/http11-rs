@@ -90,8 +90,8 @@ hooks = [
     id = "cargo-test",
     name = "cargo test",
     # コミットのたびにテストを実行すると遅すぎるため pre-push のみで実行
-    # CI の ci job と同じ除外 (curl / Docker を要する e2e は cargo-test-e2e)
-    entry = "cargo test --workspace --exclude http11_client --exclude http11_server",
+    # CI の ci job と同じ除外 (nginx コンテナ / curl を要する e2e は cargo-test-e2e)
+    entry = "cargo test --workspace --exclude shiguredo_tokio_http11",
     language = "system",
     types = ["rust"],
     pass_filenames = false,
@@ -102,7 +102,7 @@ hooks = [
   {
     id = "cargo-test-e2e",
     name = "cargo test (e2e)",
-    entry = "cargo test -p http11_client -p http11_server",
+    entry = "cargo test -p shiguredo_tokio_http11",
     language = "system",
     types = ["rust"],
     pass_filenames = false,

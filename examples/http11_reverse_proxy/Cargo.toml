@@ -17,29 +17,4 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 # 非同期ランタイム
-[dependencies.tokio]
-version = "1.54"
-features = [
-  # 非同期入出力ユーティリティ
-  "io-util",
-  # main 関数のマクロ
-  "macros",
-  # TCP / UDP ソケット
-  "net",
-  # マルチスレッドランタイム
-  "rt-multi-thread",
-  # シグナルハンドリング (ctrl_c / SIGTERM)
-  "signal",
-  # 同期プリミティブ
-  "sync",
-  # タイマー
-  "time",
-]
-
-# 子プロセスの非同期管理 (結合テストでの reverse proxy 起動用)
-[dev-dependencies.tokio]
-version = "1.54"
-features = [
-  # 子プロセスの非同期管理
-  "process",
-]
+tokio = { version = "1.54", features = ["macros", "net", "rt-multi-thread", "signal"] }

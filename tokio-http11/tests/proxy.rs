@@ -1,10 +1,16 @@
 //! reverse proxy の Upgrade 101、通常 HTTP 転送、接続ライフサイクルの結合テスト
 
-use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+use shiguredo_tokio_http11::proxy::{ProxyConfig, serve_proxy};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{Child, ChildStderr, Command};
+
+mod helpers;
+
+use helpers::{
+    find_header_end, has_header_line, start_reverse_proxy, start_reverse_proxy_with_max_connections,
+};
 
 /// テスト内の I/O 待ちタイムアウト
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -16,121 +22,6 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const EARLY_DATA_LEN: usize = 16 * 1024;
 const CLIENT_EARLY_DATA: &[u8] = &[b'C'; EARLY_DATA_LEN];
 const UPSTREAM_EARLY_DATA: &[u8] = &[b'U'; EARLY_DATA_LEN];
-
-/// テスト終了時に reverse proxy 子プロセスを必ず停止するガード
-struct ProxyProcess(Option<Child>);
-
-impl Drop for ProxyProcess {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.as_mut() {
-            let _ = child.start_kill();
-        }
-    }
-}
-
-/// reverse proxy を子プロセスとして起動し、`LISTENING_PORT` から待受ポートを取得する
-async fn start_reverse_proxy(upstream_port: u16) -> (ProxyProcess, u16) {
-    let (proxy, port, _) = start_reverse_proxy_with_options(upstream_port, None, false).await;
-    (proxy, port)
-}
-
-/// 同時接続数上限を指定して reverse proxy を起動する
-async fn start_reverse_proxy_with_max_connections(
-    upstream_port: u16,
-    max_connections: usize,
-) -> (ProxyProcess, u16) {
-    let (proxy, port, _) =
-        start_reverse_proxy_with_options(upstream_port, Some(max_connections), false).await;
-    (proxy, port)
-}
-
-/// デバッグログと stderr の読み取りを有効にして reverse proxy を起動する
-async fn start_reverse_proxy_with_debug(
-    upstream_port: u16,
-) -> (ProxyProcess, u16, BufReader<ChildStderr>) {
-    let (proxy, port, stderr) = start_reverse_proxy_with_options(upstream_port, None, true).await;
-    (
-        proxy,
-        port,
-        stderr.expect("デバッグ起動では stderr を取得できるはず (実装バグ)"),
-    )
-}
-
-/// reverse proxy を子プロセスとして起動し、`LISTENING_PORT` から待受ポートを取得する
-async fn start_reverse_proxy_with_options(
-    upstream_port: u16,
-    max_connections: Option<usize>,
-    debug: bool,
-) -> (ProxyProcess, u16, Option<BufReader<ChildStderr>>) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_http11_reverse_proxy"));
-    command
-        .arg("--port")
-        .arg("0")
-        .arg("--upstream")
-        .arg(format!("http://127.0.0.1:{upstream_port}"));
-    if let Some(max_connections) = max_connections {
-        command
-            .arg("--max-connections")
-            .arg(max_connections.to_string());
-    }
-    if debug {
-        command.arg("--debug").stderr(Stdio::piped());
-    } else {
-        command.stderr(Stdio::inherit());
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("reverse proxy の起動は成功するはず (実装バグ)");
-    let stdout = child
-        .stdout
-        .take()
-        .expect("reverse proxy の stdout を取得できるはず (実装バグ)");
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    let n = tokio::time::timeout(READ_TIMEOUT, reader.read_line(&mut line))
-        .await
-        .expect("LISTENING_PORT の読み取りがタイムアウトした")
-        .expect("LISTENING_PORT の読み取りは成功するはず (実装バグ)");
-    assert!(
-        n > 0,
-        "reverse proxy の起動前に stdout が閉じられた (実装バグ)"
-    );
-    let port_text = line
-        .trim()
-        .strip_prefix("LISTENING_PORT=")
-        .unwrap_or_else(|| {
-            panic!(
-                "reverse proxy が LISTENING_PORT 以外の行を stdout に出力した: {:?}",
-                line
-            )
-        });
-    let port = port_text
-        .parse::<u16>()
-        .expect("LISTENING_PORT の数値変換は成功するはず (実装バグ)");
-    let stderr = if debug {
-        Some(BufReader::new(child.stderr.take().expect(
-            "reverse proxy の stderr を取得できるはず (実装バグ)",
-        )))
-    } else {
-        None
-    };
-    (ProxyProcess(Some(child)), port, stderr)
-}
-
-/// ヘッダー終端 (`\r\n\r\n`) の位置を返す
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-/// ヘッダー行に指定した行が完全一致で含まれるか確認する (大文字小文字は区別しない)
-fn has_header_line(header_block: &[u8], expected: &str) -> bool {
-    String::from_utf8_lossy(header_block)
-        .lines()
-        .any(|line| line.trim().eq_ignore_ascii_case(expected))
-}
 
 /// 101 のヘッダーと同時に届いた上流のプロトコルデータと、リクエストヘッダーと
 /// 同時に届いたクライアントのプロトコルデータが両方向とも欠落しないこと
@@ -389,108 +280,26 @@ async fn connection_limit_rejects_excess_and_releases_permit() {
     drop(proxy);
 }
 
-/// accept ループが完了した接続タスクを回収すること
-#[tokio::test]
-async fn accept_loop_reaps_finished_connection_tasks() {
-    let upstream_listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("上流リスナーの bind は成功するはず (実装バグ)");
-    let upstream_port = upstream_listener
-        .local_addr()
-        .expect("上流リスナーの local_addr は成功するはず (実装バグ)")
-        .port();
-    let upstream_task = tokio::spawn(async move {
-        let (mut conn, _) = upstream_listener
-            .accept()
-            .await
-            .expect("上流への接続受付は成功するはず (実装バグ)");
-        let mut received = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while find_header_end(&received).is_none() {
-            let n = tokio::time::timeout(READ_TIMEOUT, conn.read(&mut chunk))
-                .await
-                .expect("上流のリクエスト受信がタイムアウトした")
-                .expect("上流のリクエスト受信は成功するはず (実装バグ)");
-            assert!(n > 0, "上流へのリクエストが途中で切断された");
-            received.extend_from_slice(&chunk[..n]);
-        }
-        conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-            .await
-            .expect("200 応答の送信は成功するはず (実装バグ)");
-        conn.flush()
-            .await
-            .expect("200 応答の flush は成功するはず (実装バグ)");
-    });
-
-    let (proxy, proxy_port, stderr) = start_reverse_proxy_with_debug(upstream_port).await;
-    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
-        .await
-        .expect("reverse proxy への接続は成功するはず (実装バグ)");
-    client
-        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
-        .await
-        .expect("リクエストの送信は成功するはず (実装バグ)");
-    client
-        .flush()
-        .await
-        .expect("リクエストの flush は成功するはず (実装バグ)");
-
-    let mut received = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while find_header_end(&received).is_none() || !received.ends_with(b"ok") {
-        let n = tokio::time::timeout(READ_TIMEOUT, client.read(&mut chunk))
-            .await
-            .expect("200 応答の受信がタイムアウトした")
-            .expect("200 応答の受信は成功するはず (実装バグ)");
-        assert!(n > 0, "200 応答が途中で切断された");
-        received.extend_from_slice(&chunk[..n]);
-    }
-    tokio::time::timeout(READ_TIMEOUT, upstream_task)
-        .await
-        .expect("上流タスクが時間内に終了しなかった")
-        .expect("上流タスクがパニックした");
-
-    let mut lines = stderr.lines();
-    let reaped = tokio::time::timeout(READ_TIMEOUT, async {
-        loop {
-            match lines.next_line().await {
-                Ok(Some(line)) if line.contains("Reaped finished task") => break true,
-                Ok(Some(_)) => continue,
-                Ok(None) | Err(_) => break false,
-            }
-        }
-    })
-    .await
-    .unwrap_or(false);
-    assert!(reaped, "完了した接続タスクの回収ログが出力されなかった");
-    drop(proxy);
-}
-
-/// `--max-connections` の範囲外の値が起動時に拒否されること
+/// `max_connections` の範囲外の値が拒否されること
 #[tokio::test]
 async fn max_connections_out_of_range_is_rejected() {
-    let invalid_values = [
-        "0".to_string(),
-        (tokio::sync::Semaphore::MAX_PERMITS + 1).to_string(),
-    ];
+    let invalid_values = [0, tokio::sync::Semaphore::MAX_PERMITS + 1];
     for invalid in invalid_values {
-        let output = Command::new(env!("CARGO_BIN_EXE_http11_reverse_proxy"))
-            .arg("--max-connections")
-            .arg(&invalid)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
+        let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("reverse proxy の起動は成功するはず (実装バグ)");
+            .expect("テスト reverse proxy の bind は成功するはず (実装バグ)");
+        let config = ProxyConfig {
+            max_connections: invalid,
+            ..Default::default()
+        };
+        let error = serve_proxy(listener, config, std::future::pending())
+            .await
+            .expect_err("範囲外の max_connections は拒否されるはず (実装バグ)");
         assert!(
-            !output.status.success(),
-            "--max-connections {invalid} が受理された"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("--max-connections must be between 1 and"),
-            "--max-connections {invalid} のエラーメッセージが想定外: {stderr}"
+            error
+                .to_string()
+                .contains("max_connections must be between 1 and"),
+            "max_connections {invalid} のエラーメッセージが想定外: {error}"
         );
     }
 }

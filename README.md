@@ -457,19 +457,17 @@ loop {
 `tokio-http11/` に Tokio ベースの HTTP/1.1 クライアント / サーバー / リバースプロキシを実装するためのクレートがあります。package 名は `shiguredo_tokio_http11` で、現在は非公開 (`version = "0.0.0"`, `publish = false`) です。
 
 - `client`: Tokio の TCP / TLS ストリームで HTTP / HTTPS リクエストを送信する
-- `server`: accept ループ、Keep-Alive、同時接続数制限、graceful shutdown と `Handler` ベースのリクエスト処理を提供する
+- `server`: accept ループ、Keep-Alive、同時接続数制限、graceful shutdown と `Handler` ベースのリクエスト処理を提供する。Accept-Encoding に基づく圧縮、HTTP-date 整形、TLS 設定読み込みも提供する
 - `proxy`: 接続プール、Upgrade、absolute-form の request-target 変換、同時接続数制限を備えたリバースプロキシを提供する
 - `url`: 接続用ホストと Host ヘッダー値を 1 回の URL パース結果から組み立てる
 
-`examples/http11_client`、`examples/http11_server`、`examples/http11_reverse_proxy` はこのクレートを利用するサンプルです。
+`examples/http11_client`、`examples/http11_server`、`examples/http11_reverse_proxy` はこのクレートを利用する最小デモです。integration test は `tokio-http11/tests/` にあります。
 
 ## サンプル
 
 サンプルは [Tokio](https://github.com/tokio-rs/tokio) と [Rustls](https://github.com/rustls/rustls) を利用しています。引数のパースには [noargs](https://github.com/sile/noargs)、暗号バックエンドには [aws-lc-rs](https://github.com/aws/aws-lc-rs)を利用しています。
 
 また、圧縮実装には [noflate](https://crates.io/crates/noflate) (gzip / deflate) と [shiguredo_zstd](https://crates.io/crates/shiguredo_zstd) (zstd) を利用しています。
-
-各サンプルは `decode_headers()` + `peek_body()` / `consume_body()` / `progress()` を組み合わせた **ストリーミング API の実装例** になっています。一括 `decode()` API ではなく、断片入力に対応した経路で実装されています。
 
 サンプルはルートの `cargo` コマンドからそのまま実行できます。
 
@@ -491,7 +489,7 @@ cargo run -p http11_client -- http://httpbin.org/get
 
 ### http11_server
 
-HTTP/HTTPS サーバーの例です。
+HTTP/HTTPS サーバーの最小デモです。任意の URI に対して固定のテキストレスポンスを返します。
 
 ```bash
 cargo run -p http11_server -- --port 8080
@@ -514,20 +512,9 @@ cargo run -p http11_server -- --port 8443 --tls --cert cert.pem --key key.pem
 
 **機能:**
 
-- `--port 0` で OS にランダムポートを割当させ、bind 後に `LISTENING_PORT=<port>` を stdout に出力
-  - integration test ハーネス前提
-- HEAD リクエスト対応
-  - RFC 9110 Section 9.3.2
-- Keep-Alive 対応
-  - タイムアウト 60 秒
-  - 最大リクエスト数 1000
+- HTTP / HTTPS の切り替え
 - Graceful shutdown 対応
-- Accept-Encoding に基づく圧縮
-  - 優先度: `zstd` > `gzip` > `deflate`
-- エンドポイント
-  - `/` - HTML
-  - `/info` - JSON
-  - `/echo` - リクエスト詳細
+- Keep-Alive、同時接続数制限、リクエストボディのストリーミングは `shiguredo_tokio_http11::server` を参照
 
 ### http11_reverse_proxy
 
@@ -542,7 +529,6 @@ curl http://localhost:8888/
 
 - `-p, --port <PORT>`: リッスンポート
   - デフォルト: `8888`
-  - `0` を指定すると OS が空きポートを割り当て、`LISTENING_PORT=<port>` を stdout に出力します
 - `-u, --upstream <URL>`: アップストリーム URL
   - デフォルト: `https://example.com`
 - `--max-connections <N>`: downstream の同時接続数上限

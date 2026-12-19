@@ -259,7 +259,6 @@ name = "http11_client"
 version = "0.0.0"
 dependencies = [
  "noargs",
- "shiguredo_container",
  "shiguredo_http11 2026.7.0-canary.4",
  "shiguredo_tokio_http11",
  "tokio",
@@ -283,15 +282,9 @@ name = "http11_server"
 version = "0.0.0"
 dependencies = [
  "noargs",
- "noflate",
- "rcgen",
- "rustls",
  "shiguredo_http11 2026.7.0-canary.4",
  "shiguredo_tokio_http11",
- "shiguredo_zstd",
- "tempfile",
  "tokio",
- "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]
@@ -796,14 +789,18 @@ name = "shiguredo_tokio_http11"
 version = "0.0.0"
 dependencies = [
  "noflate",
+ "rcgen",
  "rustls",
  "rustls-platform-verifier",
+ "shiguredo_container",
  "shiguredo_http11 2026.7.0-canary.4",
  "shiguredo_zstd",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
