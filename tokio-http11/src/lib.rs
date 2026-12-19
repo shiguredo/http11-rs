@@ -11,6 +11,7 @@
 //! - 接続用ホストと Host ヘッダー値を 1 回の URL パース結果から組み立てる
 //! - Tokio の TCP / TLS ストリームで HTTP / HTTPS リクエストを送信する
 //! - accept ループ、Keep-Alive、同時接続数制限、graceful shutdown を備えたサーバーを構築する
+//! - 接続プールと Upgrade 対応のリバースプロキシを構築する
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -19,6 +20,7 @@
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub mod client;
+pub mod proxy;
 pub mod server;
 pub mod url;
 

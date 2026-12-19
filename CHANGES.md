@@ -31,6 +31,7 @@
 - [ADD] Tokio 統合ライブラリ crate `shiguredo_tokio_http11` を追加する
   - `examples/http11_client` の URL 解析 (`ParsedUrl` / `parse_url`)、transport、decompressor を移設し、Tokio ベースの `client` API を追加する
   - `examples/http11_server` の accept ループ、Keep-Alive、リクエスト処理を移設し、`Handler` ベースの `server` API を追加する
+  - `examples/http11_reverse_proxy` の接続プール、転送、Upgrade、接続数上限を移設し、`ProxyConfig` / `serve_proxy` を追加する
   - 当面は非公開 (`version = "0.0.0"`, `publish = false`) とする
   - @voluntas
 - [UPDATE] `skills/shiguredo-http11/SKILL.md` のバージョンと MSRV を更新する

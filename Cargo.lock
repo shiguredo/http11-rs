@@ -308,12 +308,8 @@ name = "http11_reverse_proxy"
 version = "0.0.0"
 dependencies = [
  "noargs",
- "rustls",
- "rustls-platform-verifier",
- "shiguredo_http11 2026.7.0-canary.4",
+ "shiguredo_tokio_http11",
  "tokio",
- "tokio-rustls",
- "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]
@@ -843,6 +839,7 @@ dependencies = [
  "shiguredo_http11 2026.7.0-canary.4",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tracing",
  "zstd",
 ]

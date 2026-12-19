@@ -23,6 +23,9 @@ noflate = "0.1"
 # Zstd 圧縮展開
 zstd = "0.14"
 
+# CancellationToken (graceful shutdown 用)
+tokio-util = "0.7"
+
 # TLS 実装
 [dependencies.rustls]
 version = "0.23"
