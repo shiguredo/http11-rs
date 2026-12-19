@@ -1,7 +1,16 @@
-minimum_prek_version = "0.4.0"
-fail_fast = true
+# Rust 製の Git フック管理ツール prek の設定
+# 詳細は https://prek.j178.dev を参照する
+#:schema https://www.schemastore.org/prek.json
 
-# 生成物・参照 RFC 資料はフック対象外
+# 最初に失敗したフックで残りをスキップする
+fail_fast = true
+# stages 未指定のフックは pre-commit でだけ実行される
+default_stages = ["pre-commit"]
+# prek install で pre-commit と pre-push の両方の Git フックを入れる
+default_install_hook_types = ["pre-commit", "pre-push"]
+minimum_prek_version = "0.4.0"
+
+# 生成物・参照 RFC 資料・fuzz 入力はフック対象外
 exclude = {
   glob = [
     "target/**",
@@ -12,31 +21,49 @@ exclude = {
   ]
 }
 
-default_install_hook_types = ["pre-commit", "pre-push"]
-
 # pre-commit: 静的チェックのみ
-# pre-push: ユニットテスト + e2e (curl / Docker が必要; CI e2e-test job と同等)
+# pre-push: ユニットテスト
+# nginx / curl を要する E2E テストは GitHub Actions でのみ実行する
 
+# prek 組み込みフック (オフラインで動作する Rust ネイティブ実装)
 [[repos]]
 repo = "builtin"
 hooks = [
+  # 行末の空白を取り除く
   { id = "trailing-whitespace", priority = 0 },
+  # ファイル末尾を改行 1 つで終わらせる
   { id = "end-of-file-fixer", priority = 0 },
-  { id = "check-merge-conflict", priority = 0 },
-  { id = "detect-private-key", priority = 0 },
-  { id = "mixed-line-ending", priority = 0 },
-  { id = "check-case-conflict", priority = 0 },
+  # ファイル先頭の UTF-8 BOM を取り除く
   { id = "fix-byte-order-marker", priority = 0 },
-  { id = "check-yaml", priority = 0 },
+  # TOML の構文エラーを検出する
   { id = "check-toml", priority = 0 },
-  { id = "check-added-large-files", priority = 0, args = ["--maxkb=500"] },
+  # YAML の構文エラーを検出する
+  { id = "check-yaml", priority = 0 },
+  # マージコンフリクトマーカーが残ったコミットを防ぐ
+  { id = "check-merge-conflict", priority = 0 },
+  # 大文字小文字だけが異なるファイル名の衝突を防ぐ
+  { id = "check-case-conflict", priority = 0 },
+  # Windows で使えないファイル名の混入を防ぐ
+  { id = "check-illegal-windows-names", priority = 0 },
+  # 大きなファイルの誤コミットを防ぐ
+  { id = "check-added-large-files", args = ["--maxkb=500"], priority = 0 },
+  # 秘密鍵の誤コミットを防ぐ
+  { id = "detect-private-key", priority = 0 },
+  # 改行コードの混在を防ぐ
+  { id = "mixed-line-ending", priority = 0 },
+  # シンボリックリンクだったファイルが実体ファイルとしてコミットされるのを検出する
+  { id = "destroyed-symlinks", priority = 0 },
+  # shebang 付きスクリプトに実行権限があるか確認する
+  # Rust の inner attribute #![...] が shebang と誤判定されるため Rust ファイルは除外する
+  { id = "check-shebang-scripts-are-executable", exclude_types = ["rust"], priority = 0 },
 ]
 
+# prek 設定自体の検査
 [[repos]]
 repo = "meta"
 hooks = [
-  { id = "check-hooks-apply", priority = 5, files = "prek\\.toml$" },
-  { id = "check-useless-excludes", priority = 5, files = "prek\\.toml$" },
+  { id = "check-hooks-apply", files = "prek\\.toml$", priority = 5 },
+  { id = "check-useless-excludes", files = "prek\\.toml$", priority = 5 },
 ]
 
 # tombi: TOML のフォーマッタ・リンタ
@@ -63,51 +90,63 @@ hooks = [
   { id = "markdownlint-cli2", priority = 7 },
 ]
 
+# プロジェクト固有のローカルフック
+# priority が小さいほど先に実行される。同じ priority なら並列実行される
 [[repos]]
 repo = "local"
-hooks = [
-  {
-    id = "cargo-fmt",
-    name = "cargo fmt",
-    entry = "cargo fmt --all -- --check",
-    language = "system",
-    types = ["rust"],
-    pass_filenames = false,
-    require_serial = true,
-    priority = 10,
-  },
-  {
-    id = "cargo-clippy",
-    name = "cargo clippy",
-    entry = "cargo clippy --workspace --all-targets -- -D warnings",
-    language = "system",
-    types = ["rust"],
-    pass_filenames = false,
-    require_serial = true,
-    priority = 20,
-  },
-  {
-    id = "cargo-test",
-    name = "cargo test",
-    # コミットのたびにテストを実行すると遅すぎるため pre-push のみで実行
-    # CI の ci job と同じ除外 (nginx コンテナ / curl を要する e2e は cargo-test-e2e)
-    entry = "cargo test --workspace --exclude shiguredo_tokio_http11",
-    language = "system",
-    types = ["rust"],
-    pass_filenames = false,
-    require_serial = true,
-    priority = 30,
-    stages = ["pre-push"],
-  },
-  {
-    id = "cargo-test-e2e",
-    name = "cargo test (e2e)",
-    entry = "cargo test -p shiguredo_tokio_http11",
-    language = "system",
-    types = ["rust"],
-    pass_filenames = false,
-    require_serial = true,
-    priority = 40,
-    stages = ["pre-push"],
-  },
-]
+
+# --all でワークスペース全体を対象にし、--check で書き換えずに未フォーマットを検出だけする
+[[repos.hooks]]
+id = "cargo-fmt"
+name = "cargo fmt"
+entry = "cargo fmt --all -- --check"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+priority = 10
+
+# fuzz は workspace から exclude されており cargo fmt --all の対象外のため個別に確認する
+# fuzz の check と clippy は libFuzzer をリンクするため CI の Linux ジョブで実行する
+[[repos.hooks]]
+id = "cargo-fmt-fuzz"
+name = "cargo fmt (fuzz)"
+entry = "cargo fmt --manifest-path fuzz/Cargo.toml -- --check"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+priority = 11
+
+# --all-targets でテスト・example・ベンチも lint し、-D warnings で警告をエラーに昇格する
+[[repos.hooks]]
+id = "cargo-clippy"
+name = "cargo clippy"
+entry = "cargo clippy --workspace --all-targets -- -D warnings"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+priority = 20
+
+# cargo test: コミットのたびにテストを実行すると遅すぎるため pre-push のみで実行
+# --workspace で pbt と examples も含める。CI の ci job と同じ除外
+# nginx / curl を要する E2E テストは GitHub Actions でのみ実行する
+[[repos.hooks]]
+id = "cargo-test"
+name = "cargo test"
+entry = "cargo test --workspace --exclude shiguredo_tokio_http11"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+stages = ["pre-push"]
+priority = 30
+
+# shiguredo_tokio_http11 のユニットテストは pre-push で実行する
+# 結合テストと nginx を使う E2E テストは GitHub Actions でのみ実行する
+[[repos.hooks]]
+id = "cargo-test-tokio"
+name = "cargo test (tokio-http11 unit)"
+entry = "cargo test -p shiguredo_tokio_http11 --lib"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+stages = ["pre-push"]
+priority = 40
