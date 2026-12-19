@@ -14,8 +14,8 @@ jobs:
     strategy:
       matrix:
         os:
-          - ubuntu-24.04
-          - ubuntu-24.04-arm
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
           # windows はテストに時間がかかりすぎるため一時的に除外する
           # - windows-2025
           - macos-26
@@ -23,10 +23,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout sources
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rust-toolchain.toml に固定した MSRV のツールチェーンを導入する
       - run: rustup show
-      - uses: shiguredo/github-actions/.github/actions/rust-cache@27c6a25432cf731e39887c8cd77b10f5465cb24c # main
+      - uses: shiguredo/github-actions/.github/actions/rust-cache@main
         with:
           os: ${{ matrix.os }}
           toolchain: "1.95"
@@ -37,13 +37,13 @@ jobs:
         working-directory: fuzz
       # fuzz は libFuzzer をリンクするため Linux でのみ check する
       - name: Check fuzz crate
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-26.04'
         run: cargo check --manifest-path fuzz/Cargo.toml
       - name: Clippy fuzz crate
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-26.04'
         run: cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings
       - name: Security audit
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-26.04'
         run: |
           cargo install cargo-audit --locked
           cargo audit
@@ -55,16 +55,16 @@ jobs:
   e2e-test:
     name: e2e-test
     # examples の integration test は curl / Docker daemon が揃っている Linux でのみ実行する
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - name: Checkout sources
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rust-toolchain.toml に固定した MSRV のツールチェーンを導入する
       - run: rustup show
-      - uses: shiguredo/github-actions/.github/actions/rust-cache@27c6a25432cf731e39887c8cd77b10f5465cb24c # main
+      - uses: shiguredo/github-actions/.github/actions/rust-cache@main
         with:
-          os: ubuntu-24.04
+          os: ubuntu-26.04
           toolchain: "1.95"
       - run: cargo test -p http11_client -p http11_server
 
@@ -77,7 +77,7 @@ jobs:
       actions: read
     steps:
       - name: Slack Notification
-        uses: shiguredo/github-actions/.github/actions/slack-notify@27c6a25432cf731e39887c8cd77b10f5465cb24c # main
+        uses: shiguredo/github-actions/.github/actions/slack-notify@main
         with:
           status: ${{ job.status }}
           slack_webhook: ${{ secrets.SLACK_WEBHOOK }}
