@@ -493,6 +493,7 @@ cargo run -p http11_server -- --port 8443 --tls --cert cert.pem --key key.pem
   - `--tls` なしで `8080`
   - `--tls` 付きで `8443`
 - `--tls`: HTTPS 有効化
+- `--debug`: デバッグログ有効化
 - `--cert <PATH>`: 証明書ファイル
   - PEM 形式
   - `--tls` 時必須
@@ -533,6 +534,9 @@ curl http://localhost:8888/
   - `0` を指定すると OS が空きポートを割り当て、`LISTENING_PORT=<port>` を stdout に出力します
 - `-u, --upstream <URL>`: アップストリーム URL
   - デフォルト: `https://example.com`
+- `--max-connections <N>`: downstream の同時接続数上限
+  - デフォルト: `1024`
+  - 上限超過時は接続を即座に拒否
 - `--debug`: デバッグログ有効化
 
 **機能:**

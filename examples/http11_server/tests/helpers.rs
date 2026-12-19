@@ -91,6 +91,45 @@ pub(crate) async fn spawn_http_server() -> ServerHandle {
     spawn_with_port_read(cmd).await
 }
 
+/// デバッグログを有効にした HTTP サーバーを起動し、待受ポートと stderr リーダーを返す
+pub(crate) async fn spawn_http_server_with_debug()
+-> (ServerHandle, BufReader<tokio::process::ChildStderr>) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_http11_server"));
+    cmd.arg("--port")
+        .arg("0")
+        .arg("--debug")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().expect("http11_server の起動に失敗");
+    let stdout = child
+        .stdout
+        .take()
+        .expect("http11_server の stdout をキャプチャできなかった");
+    let stderr = child
+        .stderr
+        .take()
+        .expect("http11_server の stderr をキャプチャできなかった");
+    let mut reader = BufReader::new(stdout).lines();
+
+    let port = match timeout(PORT_READ_TIMEOUT, reader.next_line()).await {
+        Ok(Ok(Some(line))) => parse_listening_port(&line)
+            .unwrap_or_else(|| panic!("サーバの最初の stdout 行が想定外: {line:?}")),
+        Ok(Ok(None)) => panic!("http11_server が LISTENING_PORT を出力する前に終了した"),
+        Ok(Err(e)) => panic!("http11_server の stdout 読み取りに失敗: {e}"),
+        Err(_) => panic!("http11_server からの LISTENING_PORT 待機がタイムアウト"),
+    };
+
+    (
+        ServerHandle {
+            child: Some(child),
+            port,
+        },
+        BufReader::new(stderr),
+    )
+}
+
 /// HTTPS サーバーを `--port 0 --tls --cert <p> --key <p>` で起動し、LISTENING_PORT を読むまで待機する
 pub(crate) async fn spawn_https_server(cert_path: &Path, key_path: &Path) -> ServerHandle {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_http11_server"));
@@ -106,6 +145,52 @@ pub(crate) async fn spawn_https_server(cert_path: &Path, key_path: &Path) -> Ser
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
     spawn_with_port_read(cmd).await
+}
+
+/// デバッグログを有効にした HTTPS サーバーを起動し、待受ポートと stderr リーダーを返す
+pub(crate) async fn spawn_https_server_with_debug(
+    cert_path: &Path,
+    key_path: &Path,
+) -> (ServerHandle, BufReader<tokio::process::ChildStderr>) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_http11_server"));
+    cmd.arg("--port")
+        .arg("0")
+        .arg("--tls")
+        .arg("--cert")
+        .arg(cert_path)
+        .arg("--key")
+        .arg(key_path)
+        .arg("--debug")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().expect("http11_server の起動に失敗");
+    let stdout = child
+        .stdout
+        .take()
+        .expect("http11_server の stdout をキャプチャできなかった");
+    let stderr = child
+        .stderr
+        .take()
+        .expect("http11_server の stderr をキャプチャできなかった");
+    let mut reader = BufReader::new(stdout).lines();
+
+    let port = match timeout(PORT_READ_TIMEOUT, reader.next_line()).await {
+        Ok(Ok(Some(line))) => parse_listening_port(&line)
+            .unwrap_or_else(|| panic!("サーバの最初の stdout 行が想定外: {line:?}")),
+        Ok(Ok(None)) => panic!("http11_server が LISTENING_PORT を出力する前に終了した"),
+        Ok(Err(e)) => panic!("http11_server の stdout 読み取りに失敗: {e}"),
+        Err(_) => panic!("http11_server からの LISTENING_PORT 待機がタイムアウト"),
+    };
+
+    (
+        ServerHandle {
+            child: Some(child),
+            port,
+        },
+        BufReader::new(stderr),
+    )
 }
 
 /// 子プロセスを spawn して stdout から `LISTENING_PORT=N` を読む
