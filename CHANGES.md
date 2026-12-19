@@ -11,8 +11,6 @@
 
 ## develop
 
-- [CHANGE] `examples/http11_server_io_uring` を削除する
-  - @voluntas
 - [CHANGE] 最小対応 Rust バージョン (MSRV) を 1.88 から 1.95 に引き上げる
   - @voluntas
 - [CHANGE] `ContentType::new` / `ContentType::with_parameter`、`Part::file`、`MultipartBuilder::file_field`、`SetCookie::with_domain` / `SetCookie::with_path` の戻り値を `Result` に変更する
@@ -30,13 +28,7 @@
   - @voluntas
 - [ADD] RequestHead / ResponseHead に所有権を消費してフィールドを取り出す into_xxx() メソッドと into_parts() メソッドを追加する
   - @voluntas
-- [UPDATE] examples の 1xx / 100-continue / タイムアウト / 展開後サイズ上限 / URL パース / trailer / Via / 接続数上限 / Accept-Encoding の扱いを改善する
-  - @voluntas
 - [UPDATE] `skills/shiguredo-http11/SKILL.md` のバージョンと MSRV を更新する
-  - @voluntas
-- [UPDATE] GitHub Actions の外部 action と prek の外部 hook をコミットハッシュで固定し、fuzz の clippy と cargo audit を CI に追加する
-  - @voluntas
-- [UPDATE] rustls 0.23.46、rustls-webpki 0.103.16、webpki-root-certs 1.0.11、zstd 0.13.4 に更新し cargo audit の脆弱性指摘を解消する
   - @voluntas
 - [FIX] `ResponseDecoder` が 1xx の後に `request_method` をクリアし、HEAD / CONNECT の最終応答を誤判定する問題を修正する
   - 1xx の直後はメソッドを保持し、最終応答の完了時のみクリアする
@@ -68,6 +60,10 @@
 
 ### misc
 
+- [CHANGE] `examples/http11_server_io_uring` を削除する
+  - @voluntas
+- [UPDATE] examples の 1xx / 100-continue / タイムアウト / 展開後サイズ上限 / URL パース / trailer / Via / 接続数上限 / Accept-Encoding の扱いを改善する
+  - @voluntas
 - [UPDATE] examples の rustls 非推奨 API を `builder_with_provider` に置き換える
   - @voluntas
 - [UPDATE] 公開 API のフィールドと variant の doc を補い、`missing_docs` lint を有効化する
@@ -93,7 +89,7 @@
   - @voluntas
 - [UPDATE] リバースプロキシの例で接続プールを `Mutex` 保護から単一タスク所有 + mpsc チャネル構成に置き換える
   - @voluntas
-- [UPDATE] pre-commit フックから `cargo test` を外し、pre-push でのみ実行するようにする
+- [UPDATE] GitHub Actions の外部 action をコミットハッシュで固定し、fuzz の clippy と cargo audit を CI に追加する
   - @voluntas
 - [UPDATE] examples/http11_client の integration test のコンテナ管理を testcontainers から shiguredo_container に移行する
   - shiguredo_container (Linux は Docker / macOS は Apple Container) で実 nginx を起動する
