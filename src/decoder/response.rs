@@ -56,6 +56,12 @@ pub struct ResponseDecoder<D: Decompressor = NoCompression> {
     start_line: Option<String>,
     headers: Vec<(HeaderName, String)>,
     body_decoder: BodyDecoder,
+    /// EOF 通知を受け取ったか (close-delimited の完了判定用)
+    eof: bool,
+    /// 直前の応答が非 1xx で完了し、次の応答のステータス行をまだ解析していないか
+    ///
+    /// 完了済み応答に紐づかない EOF を次の応答へ持ち越さない判定に使う。
+    completed_response: bool,
     limits: DecoderLimits,
     /// decode() 用: デコード済みヘッダー
     decoded_head: Option<ResponseHead>,
@@ -69,9 +75,9 @@ pub struct ResponseDecoder<D: Decompressor = NoCompression> {
     request_method: Option<String>,
     /// 直前の応答のステータスコード
     ///
-    /// 1xx の後に最終応答をデコードする場合、`request_method` を保持する
-    /// 必要がある。`Complete` 遷移時に直前の応答が 1xx かどうかを判定する
-    /// ために保持する。
+    /// 1xx の後に最終応答をデコードする場合、`request_method` と `eof` を
+    /// 保持する必要がある。`Complete` 遷移時に直前の応答が 1xx かどうかを
+    /// 判定するために保持する。
     last_status_code: Option<u16>,
     /// 行探索の再開位置 (絶対オフセット)
     line_scan_offset: usize,
@@ -94,6 +100,8 @@ impl ResponseDecoder<NoCompression> {
             start_line: None,
             headers: Vec::new(),
             body_decoder: BodyDecoder::new(),
+            eof: false,
+            completed_response: false,
             limits: DecoderLimits::default(),
             decoded_head: None,
             decoded_body_kind: None,
@@ -114,6 +122,8 @@ impl ResponseDecoder<NoCompression> {
             start_line: None,
             headers: Vec::new(),
             body_decoder: BodyDecoder::new(),
+            eof: false,
+            completed_response: false,
             limits,
             decoded_head: None,
             decoded_body_kind: None,
@@ -136,6 +146,8 @@ impl<D: Decompressor> ResponseDecoder<D> {
             start_line: None,
             headers: Vec::new(),
             body_decoder: BodyDecoder::new(),
+            eof: false,
+            completed_response: false,
             limits: DecoderLimits::default(),
             decoded_head: None,
             decoded_body_kind: None,
@@ -156,6 +168,8 @@ impl<D: Decompressor> ResponseDecoder<D> {
             start_line: None,
             headers: Vec::new(),
             body_decoder: BodyDecoder::new(),
+            eof: false,
+            completed_response: false,
             limits,
             decoded_head: None,
             decoded_body_kind: None,
@@ -183,12 +197,18 @@ impl<D: Decompressor> ResponseDecoder<D> {
         self.request_method = Some(method.to_string());
     }
 
-    /// バッファの残りデータを取り出す (トンネルモード用)
+    /// バッファの残りデータを取り出す (トンネルモード / close-delimited の EOF 完了用)
     ///
     /// CONNECT 2xx レスポンス後にトンネルモードに切り替わった場合、
     /// このメソッドでヘッダー後のデータを取り出してトンネルに転送する。
     ///
     /// 呼び出し後、バッファは空になる。
+    /// close-delimited ボディで EOF 通知済みの場合は、残りデータの取得で
+    /// `Complete` に遷移する。
+    /// 完了済み応答の後に待機状態で残留バッファを破棄した場合は、次の応答へ
+    /// EOF を持ち越さないようクリアする。
+    /// 本メソッドは `consume_body()` と異なり `max_body_size` の検査や
+    /// 消費バイト数の更新を行わない。
     pub fn take_remaining(&mut self) -> Vec<u8> {
         debug_assert!(
             self.pending == 0,
@@ -199,7 +219,21 @@ impl<D: Decompressor> ResponseDecoder<D> {
         // 呼ばれた場合) でも、内部状態の整合性を保つために明示的にリセットする。
         self.pending = 0;
         self.line_scan_offset = 0;
-        core::mem::take(&mut self.buf)
+        let remaining = core::mem::take(&mut self.buf);
+        if matches!(self.phase, DecodePhase::BodyCloseDelimited) && self.close_delimited_eof_ready()
+        {
+            self.phase = DecodePhase::Complete;
+            self.record_response_completion();
+        } else if self.completed_response
+            && self.buf.is_empty()
+            && matches!(
+                self.phase,
+                DecodePhase::StartLine | DecodePhase::Headers | DecodePhase::Complete
+            )
+        {
+            self.record_response_completion();
+        }
+        remaining
     }
 
     /// トンネルモードかどうかを判定
@@ -318,22 +352,80 @@ impl<D: Decompressor> ResponseDecoder<D> {
         self.last_status_code = None;
         self.line_scan_offset = 0;
         self.pending = 0;
+        self.eof = false;
+        self.completed_response = false;
     }
 
     /// 接続終了を通知 (close-delimited ボディ用)
     ///
-    /// close-delimited ボディを読み取り中に接続が閉じられた場合に呼び出す。
-    /// これにより、バッファ内の残りデータがボディとして確定し、Complete に遷移する。
+    /// 接続が閉じられたことをデコーダーに通知する。EOF は close-delimited ボディの
+    /// 完了判定にのみ使用し、Content-Length / Chunked / None / Tunnel の挙動には
+    /// 影響しない。
     ///
-    /// close-delimited 以外の状態で呼び出した場合は何もしない。
+    /// close-delimited ボディのバッファに未消費データが残っている場合は
+    /// `BodyCloseDelimited` の状態を維持し、`peek_body()` / `consume_body()` で
+    /// データを消費できる。close-delimited ボディを読み取り中の状態でバッファが
+    /// 空の場合は即座に `Complete` に遷移する。
+    /// EOF は、非 1xx 応答が完了した後に後続の応答データがバッファに無い待機状態で
+    /// 通知された場合は保持せず、次の応答へ持ち越さない。それ以外の場合は保持し、
+    /// 後続のデコードで反映する (新規のデコーダー、1xx の完了後、処理中の応答が
+    /// ある状態、パイプラインで後続の応答がバッファに残っている状態)。
+    /// 1xx の完了では EOF を保持して最終応答へ引き継ぎ、最終応答 (非 1xx) の
+    /// 完了時はバッファが空ならクリアし、後続の応答データが残る場合は保持する。
+    /// `reset()` では無条件にクリアする。
+    ///
+    /// RFC 9112 Section 6.3 item 4 / item 8: chunked 以外の Transfer-Encoding または
+    /// Transfer-Encoding / Content-Length なしのレスポンスボディは、接続が閉じられる
+    /// までがボディとなる。本実装は本リリース時点の RFC 9112 に基づく。将来の RFC
+    /// 改訂や erratum で close-delimited の扱いが変更される可能性がある。
     pub fn mark_eof(&mut self) {
         debug_assert!(self.pending == 0, "mark_eof called with pending mut_buf");
-        if matches!(self.phase, DecodePhase::BodyCloseDelimited) {
+        self.eof = true;
+        // 未消費のボディデータが残る間は BodyCloseDelimited を維持し、
+        // peek_body() / consume_body() でデータを取得できるようにする。
+        if matches!(self.phase, DecodePhase::BodyCloseDelimited) && self.close_delimited_eof_ready()
+        {
             self.phase = DecodePhase::Complete;
+            self.record_response_completion();
+        } else if self.completed_response
+            && self.buf.is_empty()
+            && matches!(
+                self.phase,
+                DecodePhase::StartLine | DecodePhase::Headers | DecodePhase::Complete
+            )
+        {
+            // 完了済み応答に紐づかない EOF は、次に feed される応答へ持ち越さない。
+            // 1xx の直後は completed_response が false のため保持される。
+            self.record_response_completion();
+        }
+    }
+
+    /// EOF 通知済みで未消費データがない close-delimited の完了条件を満たすか
+    fn close_delimited_eof_ready(&self) -> bool {
+        self.eof && self.buf.is_empty()
+    }
+
+    /// 応答完了を記録し、後続の応答がバッファに残っていない場合に EOF をクリアする
+    ///
+    /// 1xx の完了では `completed_response` を false にして EOF を保持する。
+    fn record_response_completion(&mut self) {
+        let is_informational = self
+            .last_status_code
+            .is_some_and(|code| (100..200).contains(&code));
+        if is_informational {
+            self.completed_response = false;
+            return;
+        }
+        self.completed_response = true;
+        if self.buf.is_empty() {
+            self.eof = false;
         }
     }
 
     /// close-delimited ボディを読み取り中かどうかを判定
+    ///
+    /// EOF 通知後も未消費のバッファデータが残っている間は `true` を維持し、
+    /// すべて消費して `Complete` に遷移すると `false` になる。
     pub fn is_close_delimited(&self) -> bool {
         matches!(self.phase, DecodePhase::BodyCloseDelimited)
     }
@@ -451,8 +543,8 @@ impl<D: Decompressor> ResponseDecoder<D> {
     /// 既にヘッダーデコード済みの場合はエラー
     ///
     /// 1xx (Informational) を返した場合、`set_request_method` で設定した
-    /// メソッドは保持される。呼び出し側は再度 `decode_headers` を呼び、
-    /// 最終応答 (2xx 以降) を取得すること。
+    /// メソッドと EOF 通知は保持される。呼び出し側は再度 `decode_headers` を
+    /// 呼び、最終応答 (2xx 以降) を取得すること。
     pub fn decode_headers(&mut self) -> Result<Option<(ResponseHead, BodyKind)>, Error> {
         debug_assert!(
             self.pending == 0,
@@ -538,6 +630,8 @@ impl<D: Decompressor> ResponseDecoder<D> {
 
                         self.start_line = Some(line);
                         self.phase = DecodePhase::Headers;
+                        // 次の応答の処理を開始したため、直前の完了状態を解除する。
+                        self.completed_response = false;
                     } else {
                         return Ok(None);
                     }
@@ -579,7 +673,13 @@ impl<D: Decompressor> ResponseDecoder<D> {
                                     self.phase = DecodePhase::BodyChunkedSize;
                                 }
                                 BodyKind::CloseDelimited => {
-                                    self.phase = DecodePhase::BodyCloseDelimited;
+                                    // ヘッダー完了時点で未消費データが無く、かつ EOF 通知済みの
+                                    // 場合はヘッダーのみの close-delimited 応答として完了する。
+                                    if self.close_delimited_eof_ready() {
+                                        self.phase = DecodePhase::Complete;
+                                    } else {
+                                        self.phase = DecodePhase::BodyCloseDelimited;
+                                    }
                                 }
                                 BodyKind::None => {
                                     self.phase = DecodePhase::Complete;
@@ -595,6 +695,12 @@ impl<D: Decompressor> ResponseDecoder<D> {
                             // 来ないが、BodyDecoder は body kind を問わず参照する。
                             let declared_trailers = collect_declared_trailers(&self.headers);
                             self.body_decoder.set_declared_trailers(declared_trailers);
+
+                            // ボディが即座に完了した応答では、後続の応答が残っていなければ
+                            // EOF をクリアする。1xx の場合はクリアせず最終応答へ引き継ぐ。
+                            if matches!(self.phase, DecodePhase::Complete) {
+                                self.record_response_completion();
+                            }
 
                             // ResponseHead を構築
                             let start_line = self
@@ -654,12 +760,15 @@ impl<D: Decompressor> ResponseDecoder<D> {
                     // 通常はここでクリアする。ただし 1xx の直後は同じリクエストの
                     // 最終応答が続くため、HEAD / CONNECT の判定を維持する必要がある。
                     // 1xx 以外の完了時のみクリアする。
-                    let preserve_request_method = self
+                    let preserve_informational_state = self
                         .last_status_code
                         .is_some_and(|code| (100..200).contains(&code));
-                    if !preserve_request_method {
+                    if !preserve_informational_state {
                         self.request_method = None;
                     }
+                    // 最終応答の完了時は EOF をクリアする。ただしパイプラインで
+                    // 後続の応答がバッファに残っている場合は保持する。
+                    self.record_response_completion();
                     self.last_status_code = None;
                     self.line_scan_offset = 0;
                     continue;
@@ -759,6 +868,8 @@ impl<D: Decompressor> ResponseDecoder<D> {
     ///
     /// `peek_body()` で取得したデータを処理した後に呼ぶ
     /// `len` は消費するバイト数 (1 以上)
+    /// EOF 通知済みの close-delimited で最後のデータを消費すると
+    /// `BodyProgress::Complete` (trailers は空) を返す。
     pub fn consume_body(&mut self, len: usize) -> Result<BodyProgress, Error> {
         debug_assert!(
             self.pending == 0,
@@ -769,8 +880,26 @@ impl<D: Decompressor> ResponseDecoder<D> {
                 "consume_body(0) is not allowed, use progress() instead".to_string(),
             ));
         }
-        self.body_decoder
-            .consume_body(&mut self.buf, &mut self.phase, len, &self.limits)
+        let progress =
+            self.body_decoder
+                .consume_body(&mut self.buf, &mut self.phase, len, &self.limits)?;
+        Ok(self.finalize_body_progress(progress))
+    }
+
+    /// ボディ消費後の close-delimited の完了と EOF のクリアを反映する
+    fn finalize_body_progress(&mut self, progress: BodyProgress) -> BodyProgress {
+        if matches!(self.phase, DecodePhase::BodyCloseDelimited) && self.close_delimited_eof_ready()
+        {
+            self.phase = DecodePhase::Complete;
+            self.record_response_completion();
+            return BodyProgress::Complete {
+                trailers: Vec::new(),
+            };
+        }
+        if matches!(self.phase, DecodePhase::Complete) {
+            self.record_response_completion();
+        }
+        progress
     }
 
     /// 状態機械を進める (ボディデータは消費しない)
@@ -785,10 +914,14 @@ impl<D: Decompressor> ResponseDecoder<D> {
     /// 完了判定には戻り値だけでなく `self.phase` (内部状態) も併せて確認すること。
     /// ストリーミング API の実装例では `matches!(self.phase, DecodePhase::Complete)`
     /// で直接 phase を確認している。
+    /// EOF 通知済みの close-delimited でバッファが空の場合は
+    /// `BodyProgress::Complete` (trailers は空) を返す。
     pub fn progress(&mut self) -> Result<BodyProgress, Error> {
         debug_assert!(self.pending == 0, "progress called with pending mut_buf");
-        self.body_decoder
-            .consume_body(&mut self.buf, &mut self.phase, 0, &self.limits)
+        let progress =
+            self.body_decoder
+                .consume_body(&mut self.buf, &mut self.phase, 0, &self.limits)?;
+        Ok(self.finalize_body_progress(progress))
     }
 
     /// レスポンス全体を一括でデコード
@@ -802,8 +935,14 @@ impl<D: Decompressor> ResponseDecoder<D> {
     /// ## close-delimited ボディの場合
     ///
     /// `BodyKind::CloseDelimited` の場合、接続が閉じられるまでがボディとなる。
-    /// `decode()` を使う場合は、接続終了後に `mark_eof()` を呼んでから
-    /// 再度 `decode()` を呼ぶ必要がある。
+    /// `decode()` は EOF 通知前にバッファ済みデータを読み込んで `None` を返すことが
+    /// ある。接続終了を検知したら `mark_eof()` を呼び、再度 `decode()` を呼ぶと
+    /// バッファ済みデータを保持したまま `Response` を返す。ヘッダー完了前に
+    /// `mark_eof()` を呼んでも、処理中の応答であれば EOF は保持され、後続の
+    /// `decode()` で反映される。完了済みの応答に紐づかない EOF は次の応答へ
+    /// 持ち越さない。
+    /// バッファにボディデータがない close-delimited 応答も、EOF 通知後に
+    /// `body: Some(vec![])` の `Response` を返す。
     pub fn decode(&mut self) -> Result<Option<Response>, Error> {
         debug_assert!(self.pending == 0, "decode called with pending mut_buf");
         // ヘッダーがまだデコードされていない場合はデコード
@@ -861,7 +1000,7 @@ impl<D: Decompressor> ResponseDecoder<D> {
                 }
             },
             BodyKind::CloseDelimited => {
-                // close-delimited: バッファにあるデータを読み込み、mark_eof() を待つ。
+                // close-delimited: バッファにあるデータを読み込み、EOF 通知後に完了する。
                 // max_body_size チェックは consume_body 内でも行うが、ここでは
                 // decoded_body に書き込む前にも事前チェックする (既存コードと同様)。
                 if let Some(data) = self.body_decoder.peek_body(&self.buf, &self.phase) {
@@ -884,7 +1023,7 @@ impl<D: Decompressor> ResponseDecoder<D> {
                     self.consume_body(len)?;
                 }
 
-                // mark_eof() が呼ばれて Complete になったか確認
+                // EOF 通知済みで Complete になったか確認
                 if !matches!(self.phase, DecodePhase::Complete) {
                     // まだ EOF でないのでデータ不足
                     return Ok(None);

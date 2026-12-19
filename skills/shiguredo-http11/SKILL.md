@@ -76,6 +76,8 @@ builder 用途では `"GET"` / `"Host"` 等の `'static str` リテラルを直�
 | `HttpHead` | ヘッダー操作トレイト (`Request` / `Response` / `RequestHead` / `ResponseHead` が実装) | `version()`, `headers()`, `get_header()`, `is_keep_alive()`, `is_chunked()` |
 | `request_target::RequestTargetForm` | request-target 形式 (encoder/decoder で共通) | `Origin`, `Absolute`, `Authority`, `Asterisk` |
 
+`take_remaining()` はトンネル用に加え、`ResponseDecoder` の close-delimited で EOF 済みの残りデータ取得にも使える (ボディサイズ上限の検査対象外。上限を適用する場合は `consume_body()` を使う)。待機状態で残留バッファを破棄した場合は EOF をクリアする。close-delimited はレスポンス専用で、`RequestDecoder` では発生しない。
+
 ### HttpHead トレイト
 
 `Request` / `Response` / `RequestHead` / `ResponseHead` が実装する共通トレイト。エンコーダー側とデコーダー側でヘッダー操作の一貫性を保証する。
@@ -188,7 +190,11 @@ loop {
     if n == 0 {
         decoder.advance_buf(0);
         decoder.mark_eof();
-        break;
+        if let Some(response) = decoder.decode()? {
+            println!("Status: {}", response.status_code());
+            break;
+        }
+        return Err("Connection closed before response complete".into());
     }
     decoder.advance_buf(n);
     if let Some(response) = decoder.decode()? {
@@ -259,6 +265,21 @@ let bytes = response.encode()?;
 let mut decoder = ResponseDecoder::new();
 decoder.set_request_method("HEAD");
 ```
+
+### close-delimited ボディ
+
+`ResponseDecoder` で次のレスポンスは `BodyKind::CloseDelimited` になる (RFC 9112 Section 6.3 item 4, item 8)。
+
+- Content-Length も Transfer-Encoding もない
+- Transfer-Encoding の最終エンコーディングが chunked でない
+
+ただし HEAD 応答、1xx、204、304 は `BodyKind::None`、CONNECT 2xx は `BodyKind::Tunnel` が優先される (items 1-2)。CONNECT + 204 は item 1 により `BodyKind::None` になる。リクエストは close-delimited にならない。
+
+`mark_eof()` は接続終了 (EOF) を通知し、EOF 後もバッファに残るボディデータは `peek_body()` / `consume_body()` で消費できる。`decode()` は EOF 通知後の再呼び出しで、バッファ済みデータを含む `Response` を返す。
+
+EOF は、非 1xx 応答が完了した後に後続の応答データがバッファに無い待機状態で通知された場合は保持せず、次の応答へ持ち越さない。新規のデコーダー、1xx の完了後、処理中の応答がある状態、パイプラインで後続の応答がバッファに残る状態では保持される。
+
+EOF 通知は 1xx の完了を経て最終応答へ引き継がれ、最終応答の完了時にバッファが空ならクリアされる。後続の応答データがバッファに残る場合は保持され、`reset()` でクリアされる。
 
 ### CONNECT トンネルの処理
 

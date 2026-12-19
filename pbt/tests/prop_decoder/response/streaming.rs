@@ -3,7 +3,7 @@
 //! Keep-Alive / パイプライン / close-delimited ストリーミング / mark_eof / reset /
 //! `feed` と `mut_buf` + `advance_buf` の等価性などを対象にする。
 
-use shiguredo_http11::{BodyKind, HttpHead, Response, ResponseDecoder};
+use shiguredo_http11::{BodyKind, BodyProgress, HttpHead, Response, ResponseDecoder};
 
 use crate::{body, status_code};
 
@@ -544,7 +544,7 @@ fn prop_response_decode_close_delimited_returns_none_before_eof() -> noprop::Tes
     Ok(())
 }
 
-/// is_close_delimited() の状態確認
+/// is_close_delimited() と EOF 後のバッファ消費・完了遷移の状態確認
 #[test]
 fn prop_response_is_close_delimited() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("HTTP11_PBT_SEED")?;
@@ -568,9 +568,27 @@ fn prop_response_is_close_delimited() -> noprop::TestResult {
         assert_eq!(body_kind, BodyKind::CloseDelimited);
         assert!(decoder.is_close_delimited());
 
-        // mark_eof() 後は false
+        // EOF 通知後も未消費データが残る間は true を維持する
         decoder.mark_eof();
-        assert!(!decoder.is_close_delimited());
+        if body_data.is_empty() {
+            assert!(!decoder.is_close_delimited());
+        } else {
+            assert!(decoder.is_close_delimited());
+            let data = decoder
+                .peek_body()
+                .expect("未消費のボディデータがあるはず (実装バグ)")
+                .to_vec();
+            assert_eq!(data, body_data);
+            let progress = decoder
+                .consume_body(data.len())
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+            assert!(
+                matches!(progress, BodyProgress::Complete { .. }),
+                "EOF 通知済みの最後のデータ消費は Complete を返すべき"
+            );
+            assert!(!decoder.is_close_delimited());
+            assert!(decoder.peek_body().is_none());
+        }
         Ok(())
     })?;
 
@@ -682,7 +700,7 @@ fn prop_response_decode_close_delimited_incremental() -> noprop::TestResult {
     Ok(())
 }
 
-/// close-delimited 以外で mark_eof は無視
+/// close-delimited 以外で mark_eof は完了判定に影響しない
 #[test]
 fn prop_response_mark_eof_non_close_delimited() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("HTTP11_PBT_SEED")?;

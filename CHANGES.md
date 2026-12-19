@@ -63,6 +63,13 @@
   - @voluntas
 - [FIX] Content-Disposition の filename* のパーセントデコードが不正な 16 進表記を受理するのを修正する
   - @voluntas
+- [FIX] ResponseDecoder の close-delimited なボディで EOF 通知とバッファデータが欠落するのを修正する
+  - EOF 通知後も未消費のバッファデータを `peek_body()` / `consume_body()` で取得できるようにする
+  - EOF 通知をヘッダー完了前と 1xx 完了後の最終応答へ引き継ぎ、完了時にバッファが空ならクリアする。後続の応答データが残る場合は保持し、`reset()` でクリアする
+  - 非 1xx 応答の完了後に後続データがない待機状態で通知された EOF は次の応答へ持ち越さない
+  - `take_remaining()` で待機状態の残留バッファを破棄した場合は EOF をクリアする
+  - `is_close_delimited()` は未消費データが残る間 `true` を維持する
+  - @voluntas
 
 ### misc
 

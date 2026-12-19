@@ -322,7 +322,7 @@ impl BodyDecoder {
             }
             DecodePhase::BodyCloseDelimited => {
                 // close-delimited: バッファにあるデータをすべて消費可能
-                // Complete への遷移は mark_eof() で行う
+                // Complete への遷移は ResponseDecoder 側の EOF 判定で行う
                 if len > buf.len() {
                     return Err(Error::InvalidData(
                         "consume_body: len exceeds buffer".to_string(),
@@ -331,7 +331,6 @@ impl BodyDecoder {
 
                 if len == 0 {
                     // progress() 経路: このフェーズでは何も進まない
-                    // Complete への遷移は mark_eof() でのみ発生する
                     return Ok(BodyProgress::NeedData);
                 }
 
@@ -353,7 +352,7 @@ impl BodyDecoder {
                 buf.drain(..len);
                 self.body_consumed = new_size;
 
-                // close-delimited は mark_eof() が呼ばれるまで Advanced/NeedData を返す
+                // BodyDecoder は EOF を関知しないため Advanced を返す
                 Ok(BodyProgress::Advanced)
             }
             DecodePhase::Complete => Ok(BodyProgress::Complete {
