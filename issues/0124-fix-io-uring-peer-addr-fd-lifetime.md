@@ -1,7 +1,7 @@
 # io_uring サーバーの peer_addr 取得失敗時に fd を閉じないようにする
 
 - Created: 2026-12-18
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-io-uring-peer-addr-fd-lifetime
 - Polished: 2026-12-18
 
@@ -30,3 +30,7 @@
 - `examples/http11_server_io_uring` は workspace の `exclude` 対象なので、Linux 環境で `cargo fmt --check` (`examples/http11_server_io_uring` ディレクトリ) と `cargo clippy --manifest-path examples/http11_server_io_uring/Cargo.toml -- -D warnings` が成功する
 - 追加した単体テストが Linux 環境で `cargo test --manifest-path examples/http11_server_io_uring/Cargo.toml` で成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
+
+## 解決方法
+
+`examples/http11_server_io_uring` を削除したため、対象コードがなくなり本 issue は不要になった。
