@@ -1,576 +1,290 @@
 ---
 name: shiguredo-http11
-description: 時雨堂の Sans I/O HTTP/1.1 ライブラリ shiguredo_http11 の機能・API リファレンス。リクエスト/レスポンスのエンコード・デコード、ストリーミング処理、ヘッダーパース、圧縮トレイト、RFC 準拠に関する質問時に使用。
+description: |
+    Rust ライブラリ shiguredo_http11 を利用または変更するためのリポジトリ固有ガイド。
+    HTTP/1.1 のリクエストとレスポンスのエンコード・デコード、ストリーミング処理、ヘッダーパース、圧縮トレイト、DecoderLimits、RFC 準拠と制限を扱う。
+    shiguredo_http11、http11-rs、HTTP/1.1 の実装や利用に関する質問・変更時に使用する。
+license: Apache-2.0
+compatibility: Rust 1.95 以降と Cargo が必要。
+metadata:
+    github-repo: https://github.com/shiguredo/http11-rs
+    github-path: skills/shiguredo-http11
 ---
 
 # shiguredo_http11
 
-Sans I/O 設計に基づく HTTP/1.1 パーサー/シリアライザーライブラリ。
+`shiguredo_http11` の実際の API とリポジトリ構造に基づいて作業する。
+一般的な HTTP/1.1 ライブラリの知識から API や挙動を推測しない。
 
-## 特徴
+## ライブラリの前提
 
-- **依存なし**: 外部依存ゼロ (`core` / `alloc` のみ)
-- **`no_std` 完全対応**: `std` 非依存 (`alloc` クレートは必要)
-- **Sans I/O**: I/O を完全に分離した設計 (Tokio, async-std, 同期 I/O など任意の環境で使用可能)
-- **柔軟性**: HTTP/1.1 のほか RTSP/1.0, RTSP/2.0 等のテキストプロトコルにも応用可能
-- **ストリーミング対応**: 大容量ボディをメモリ効率的に処理
-- **圧縮トレイト**: `Compressor` / `Decompressor` で任意の実装を組み込み可能 (本体は実装を含まない)
-- **RFC 準拠**: RFC 9110, 9111, 9112 等の最新仕様に対応
-- **セキュリティ**: Request Smuggling, Response Splitting 対策
+- ルートクレートは `#![no_std]` で、ヒープ割り当てに `alloc` を使用する
+- 通常依存は 0 で、`#![forbid(unsafe_code)]` により unsafe 0
+- MSRV は Rust 1.95、エディションは Rust 2024
+- Sans I/O。ソケットなどの I/O は扱わず、バイト列の供給と取り出しは呼び出し側が行う
+- HTTP/1.1 を主対象とし、RTSP/1.0 / RTSP/2.0 などのテキストプロトコルにも利用できる
+- 公開 enum に `#[non_exhaustive]` は付いていない
+- バージョンは 2026.7.0-canary.4
 
-## バージョン情報
+## API の選択
 
-- crate 名: `shiguredo_http11`
-- バージョン: 2026.7.0-canary.2
-- Rust Edition: 2024
-- 最小 Rust バージョン: 1.95
-- ライセンス: Apache-2.0
+- メッセージ全体をエンコードする: `Request` / `Response` の builder と `encode()` / `encode_headers()`
+- 全体をまとめてエンコードする関数は `encode_request()` / `encode_response()` で、ヘッダーだけなら `encode_request_headers()` / `encode_response_headers()`、チャンクなら `encode_chunk()` / `encode_chunks()` を使う
+- 受信データをまとめてデコードする: `RequestDecoder` / `ResponseDecoder` の `feed()` と `decode()`
+- 大きなボディを逐次処理する: `decode_headers()` 後の `peek_body()` / `consume_body()` / `progress()`
+- デコーダーの内部バッファへ直接読み込む: `mut_buf()` / `advance_buf()` / `available_buf()`
+- 個別のヘッダー値を解析する: 各ヘッダーモジュールの型
+- 圧縮・展開を組み込む: `compression` の `Compressor` / `Decompressor` 実装
 
-公開 enum (全 `Error` 系・`StatusClass` / `BodyKind` / `CompressionStatus` / `Authorization` / `AuthChallenge` 等) には `#[non_exhaustive]` が付与されている。利用側の `match` には `_` アームを置くこと。
-
-## コア API
-
-### 構築型 (コンパイル時検査)
-
-| 型 | 説明 | 主要 API |
-| ---- | ------ | --------- |
-| `HeaderName` | HTTP ヘッダー名 (RFC 9110 Section 5.1, field-name = token)。Eq/Hash は case-insensitive | `from_static(b"Name")` (const, コンパイル時検査), `new(impl AsRef<[u8]>)` (Result, ランタイム検査), `as_str()`, `as_bytes()`, `TryFrom<&'static str>` / `TryFrom<&'static [u8]>` (builder 用) |
-| `HeaderNameError` | `HeaderName` の構築エラー | `Empty { input }`, `InvalidByte { byte, position, input }`, `input()`, `into_input()` |
-| `Method` | HTTP メソッド (RFC 9110 Section 9.1, method = token)。Eq/Hash は case-sensitive | `from_static(b"METHOD")` (const, コンパイル時検査), `new(impl AsRef<[u8]>)` (Result, ランタイム検査), `as_str()`, `as_bytes()`, `TryFrom<&'static str>` / `TryFrom<&'static [u8]>` (builder 用) |
-| `MethodError` | `Method` の構築エラー | `Empty { input }`, `InvalidByte { byte, position, input }`, `input()`, `into_input()` |
-| `Scheme` | URI スキーム (RFC 3986 Section 3.1)。Eq/Hash は case-insensitive | `from_static(b"scheme")` (const, コンパイル時検査), `new(impl AsRef<[u8]>)` (Result, ランタイム検査), `as_str()`, `as_bytes()` |
-| `SchemeError` | `Scheme` の構築エラー | `Empty`, `InvalidByte { byte, position }` |
-
-**Method の標準定数**: `Method::GET`, `Method::POST`, `Method::PUT`, `Method::DELETE`, `Method::HEAD`, `Method::OPTIONS`, `Method::CONNECT`, `Method::TRACE`, `Method::PATCH`, `Method::QUERY`
-
-**Scheme の標準定数**: `Scheme::HTTP`, `Scheme::HTTPS`, `Scheme::WS`, `Scheme::WSS`, `Scheme::RTSP`
-
-`from_static` はバイトリテラル (`b"..."`) を受け取る `const fn` であり、不正な入力はコンパイル時に panic する。ランタイムで動的に構築する場合は `new()` を使い `Result` をハンドリングする。
-
-builder 用途では `"GET"` / `"Host"` 等の `'static str` リテラルを直接渡せる (`TryFrom<&'static str>` による)。非 `'static` な `&str` はコンパイルエラーになるため、動的入力は `new()` で構築した値を渡す。
-
-### エンコード用 (送信側)
-
-| 型 | 説明 | 主要メソッド |
-| ---- | ------ | ------------- |
-| `Request` | HTTP リクエスト | `new(Method, uri)` (Result), `with_version(Method, uri, version)` (Result), `header(HeaderName, value)` (Result, builder), `add_header(HeaderName, value)` (Result, mutator, チェイン可), `set_header(HeaderName, value)` (Result, mutator, チェイン可), `body()` (builder), `set_body()` (mutator), `clear_body()` (mutator), `without_body()` (builder), `body_bytes()` (getter), `method()`, `uri()`, `version()`, `encode()` (Result), `encode_headers()` (Result), `is_keep_alive()`, `is_chunked()` |
-| `Response` | HTTP レスポンス | `new(status_code, reason_phrase)` (Result), `with_version(version, status_code, reason_phrase)` (Result), `with_status(StatusCode)` (infallible), `header(HeaderName, value)` (Result, builder), `add_header(HeaderName, value)` (Result, mutator, チェイン可), `set_header(HeaderName, value)` (Result, mutator, チェイン可), `body()` (builder), `set_body()` (mutator), `clear_body()` (mutator), `without_body()` (builder), `body_bytes()` (getter), `omit_body()` (builder), `set_omit_body()` (mutator), `is_body_omitted()`, `status_code()`, `reason_phrase()`, `encode()` (Result), `encode_headers()` (Result), `status_class()`, `is_keep_alive()` |
-| `StatusCode` | IANA 登録済み HTTP ステータスコード (const 値) | `OK`, `CREATED`, `NO_CONTENT`, `NOT_MODIFIED`, `BAD_REQUEST`, `NOT_FOUND`, `INTERNAL_SERVER_ERROR` 等の const 定数, `code()`, `canonical_reason()`, `class()`, `from_code(u16)` (未登録コードは `None`) |
-| `StatusClass` | RFC 9110 Section 15 のクラス分類 enum | `Informational`, `Successful`, `Redirection`, `ClientError`, `ServerError`, `from_status_code(u16)` (範囲外は `None`) |
-| `RequestEncoder<C>` | 圧縮対応リクエストエンコーダー | `new()`, `with_compressor()`, `compress_body()`, `finish()`, `reset()` |
-| `ResponseEncoder<C>` | 圧縮対応レスポンスエンコーダー | `new()`, `with_compressor()`, `compress_body()`, `finish()`, `reset()` |
-
-`encode()` / `encode_headers()` は意味論違反 (Host 欠落、Content-Length 不一致、Transfer-Encoding と Content-Length の競合、1xx/204/205 へのボディ等) を `Result<Vec<u8>, EncodeError>` で返す。構築時バリデーションを通過した値でも encode 時に検出されるため、呼び出し側は `?` 等で伝播する。
-
-`Request` / `Response` のヘッダー名引数は `"Host"` 等の `'static str` リテラル、`HeaderName` 型、のいずれかを渡せる (`impl TryInto<HeaderName>`)。メソッド引数は `"GET"` 等のリテラル、`Method` 定数 (`Method::GET`) のいずれかを渡せる (`impl TryInto<Method>`)。値引数 (`value` / `uri` / `version` / `reason_phrase` / `body`) は `impl Into<String>` /
-`impl Into<Vec<u8>>` を受け、`String` や `Vec<u8>` をムーブで渡せる。`&str` / `&[u8]` も従来どおり利用可能。
-
-### デコード用 (受信側)
-
-| 型 | 説明 | 主要メソッド |
-| ---- | ------ | ------------- |
-| `RequestDecoder<D>` | リクエストデコーダー | `new()`, `with_limits()`, `with_decompressor()`, `with_decompressor_and_limits()`, `feed()`, `feed_unchecked()`, `mut_buf()`, `advance_buf()`, `available_buf()`, `decode()`, `decode_headers()`, `peek_body()`, `peek_body_decompressed()`, `consume_body()`, `progress()`, `remaining()`, `limits()`, `reset()`, `is_tunnel()`, `take_remaining()` (CONNECT 用) |
-| `ResponseDecoder<D>` | レスポンスデコーダー | 同上 + `mark_eof()`, `is_close_delimited()`, `set_request_method()` (HEAD/CONNECT 判定用のリクエストメソッドを設定) |
-| `RequestHead` | デコード済みリクエストヘッダー | `new(Method, uri)` (Result), `with_version(Method, uri, version)` (Result), `header(HeaderName, value)` (Result, builder), `add_header(HeaderName, value)` (Result, mutator), `method()` / `uri()` / `version()` / `headers()` (参照 getter), `into_method()` / `into_uri()` / `into_version()` / `into_headers()` / `into_parts()` (消費メソッド) |
-| `ResponseHead` | デコード済みレスポンスヘッダー | `new(status_code, reason_phrase)` (Result), `with_version(version, status_code, reason_phrase)` (Result), `header(HeaderName, value)` (Result, builder), `add_header(HeaderName, value)` (Result, mutator), `status_code()` / `reason_phrase()` / `version()` / `headers()` / `status_class()` (参照 getter), `into_version()` / `into_reason_phrase()` / `into_headers()` / `into_parts()` (消費メソッド) |
-| `HttpHead` | ヘッダー操作トレイト (`Request` / `Response` / `RequestHead` / `ResponseHead` が実装) | `version()`, `headers()`, `get_header()`, `is_keep_alive()`, `is_chunked()` |
-| `request_target::RequestTargetForm` | request-target 形式 (encoder/decoder で共通) | `Origin`, `Absolute`, `Authority`, `Asterisk` |
-
-`take_remaining()` はトンネル用に加え、`ResponseDecoder` の close-delimited で EOF 済みの残りデータ取得にも使える (ボディサイズ上限の検査対象外。上限を適用する場合は `consume_body()` を使う)。待機状態で残留バッファを破棄した場合は EOF をクリアする。close-delimited はレスポンス専用で、`RequestDecoder` では発生しない。
-
-### HttpHead トレイト
-
-`Request` / `Response` / `RequestHead` / `ResponseHead` が実装する共通トレイト。エンコーダー側とデコーダー側でヘッダー操作の一貫性を保証する。
-
-| メソッド | 説明 |
-| ---------- | ------ |
-| `version()` | HTTP バージョンを取得 |
-| `headers()` | ヘッダーリストを取得 (`&[(HeaderName, String)]`) |
-| `get_header(name)` | ヘッダーを取得 (大文字小文字を区別しない) |
-| `get_headers(name)` | 同名ヘッダーをすべて取得 |
-| `has_header(name)` | ヘッダーの存在確認 |
-| `connection()` | Connection ヘッダーを取得 |
-| `is_keep_alive()` | キープアライブ接続か判定 |
-| `content_length()` | Content-Length を取得 (`Result<Option<u64>, Error>`、複数値・不正値を検出) |
-| `is_chunked()` | Transfer-Encoding の最後が chunked か判定 |
-
-### ボディ処理
-
-| 型 | 説明 |
-| ---- | ------ |
-| `BodyKind::ContentLength(u64)` | Content-Length による固定長 |
-| `BodyKind::Chunked` | Transfer-Encoding: chunked |
-| `BodyKind::CloseDelimited` | 接続終了まで (レスポンスのみ) |
-| `BodyKind::Tunnel` | CONNECT 2xx レスポンス後のトンネルモード (Transfer-Encoding/Content-Length は無視) |
-| `BodyKind::None` | ボディなし |
-| `BodyProgress::Advanced` | 状態機械が前進し、続けて呼び出すことで処理を進められる |
-| `BodyProgress::NeedData` | 追加データが必要。呼び出し側はループを抜けて I/O に戻る |
-| `BodyProgress::Complete { trailers }` | 完了 (トレーラーヘッダー含む) |
-
-### エンコーダー関数
-
-| 関数 | 戻り値 | 説明 |
-| ------ | -------- | ------ |
-| `encode_request(&Request)` | `Result<Vec<u8>, EncodeError>` | リクエスト全体をエンコード |
-| `encode_response(&Response)` | `Result<Vec<u8>, EncodeError>` | レスポンス全体をエンコード |
-| `encode_request_headers(&Request)` | `Result<Vec<u8>, EncodeError>` | ヘッダーのみエンコード |
-| `encode_response_headers(&Response)` | `Result<Vec<u8>, EncodeError>` | ヘッダーのみエンコード |
-| `encode_chunk(&[u8])` | `Vec<u8>` | 単一チャンクをエンコード (空入力は終端チャンク) |
-| `encode_chunks(&[&[u8]])` | `Vec<u8>` | 複数チャンクをエンコード (終端含む) |
-
-## 圧縮トレイト
-
-| 型/トレイト | 説明 |
-| ------------ | ------ |
-| `Compressor` | 圧縮トレイト: `compress()`, `finish()`, `reset()` |
-| `Decompressor` | 展開トレイト: `decompress()`, `reset()` |
-| `NoCompression` | デフォルト実装 (圧縮なし) |
-| `CompressionStatus` | `Continue { consumed, produced }`, `Complete { consumed, produced }`, `OutputFull { consumed, produced }` |
-| `CompressionError` | `BufferTooSmall { required, available }`, `InvalidData(String)`, `Internal(String)`, `UnexpectedEof`, `AlreadyFinished` |
-
-`CompressionStatus` には `consumed()`, `produced()`, `is_complete()`, `is_output_full()` ヘルパーがある。
-
-ライブラリ本体は圧縮実装を含まないため、利用者が `noflate` / `flate2` (gzip), `brotli`, `zstd` などを使って実装する。サンプル (`examples/`) は `noflate` ベースで実装されている。
-
-`RequestDecoder` / `ResponseDecoder` は Keep-Alive 接続におけるメッセージ境界 (`decode()` 完了時および `decode_headers()` Complete→StartLine 遷移時) で `Decompressor::reset()` を自動的に呼び出すため、前メッセージの内部状態が次メッセージに漏れない。
-
-## ヘッダーパースモジュール
-
-| モジュール | 主要型 | RFC |
-| ----------- | -------- | ----- |
-| `accept` | `Accept`, `AcceptCharset`, `AcceptEncoding`, `AcceptLanguage`, `QValue` | RFC 9110 |
-| `accept_query` | `AcceptQuery`, `MediaRangeItem`, `AcceptQueryError` | RFC 10008, RFC 9651 |
-| `auth` | `BasicAuth`, `DigestAuth`, `DigestChallenge`, `BearerToken`, `BearerChallenge`, `WwwAuthenticate`, `Authorization`, `AuthChallenge`, `ProxyAuthorization`, `ProxyAuthenticate`, `AuthError` | RFC 7617, 7616, 6750 |
-| `cache` | `CacheControl`, `Age`, `Expires` | RFC 9111 |
-| `conditional` | `IfMatch`, `IfNoneMatch`, `IfModifiedSince`, `IfUnmodifiedSince`, `IfRange` | RFC 9110 |
-| `content_disposition` | `ContentDisposition`, `DispositionType` | RFC 6266 |
-| `content_encoding` | `ContentEncoding` | RFC 9110 |
-| `content_language` | `ContentLanguage` | RFC 9110 |
-| `content_location` | `ContentLocation` | RFC 9110 |
-| `content_type` | `ContentType` | RFC 9110 |
-| `cookie` | `Cookie`, `SetCookie`, `SameSite` | RFC 6265 |
-| `date` | `HttpDate` (IMF-fixdate / asctime は `parse`、rfc850-date は `parse_rfc850(input, reference_year)`), `DateError` | RFC 9110 |
-| `digest_fields` | `ContentDigest`, `ReprDigest`, `WantContentDigest`, `WantReprDigest` | RFC 9530 |
-| `etag` | `EntityTag`, `ETagList` | RFC 9110 |
-| `expect` | `Expect` | RFC 9110 |
-| `host` | `Host` (IPv4, IPv6, IPv-future 対応) | RFC 9110 |
-| `multipart` | `MultipartParser` (`new(boundary) -> Result`, `with_max_buffer_size`, `feed -> Result<(), MultipartError>`), `MultipartBuilder` (`with_boundary(boundary) -> Result`), `Part`, `MultipartError` | RFC 7578 |
-| `range` | `Range`, `RangeSpec`, `ContentRange`, `AcceptRanges` | RFC 9110 |
-| `trailer` | `Trailer` (禁止フィールド検証) | RFC 9110, 9112 |
-| `upgrade` | `Upgrade` | RFC 9110 |
-| `uri` | `Uri`, `UriError`, `percent_encode()`, `percent_encode_path()`, `percent_encode_query()`, `percent_decode()`, `percent_decode_bytes()`, `resolve()`, `normalize()` | RFC 3986 |
-| `vary` | `Vary` | RFC 9110 |
-
-## コード例
-
-### クライアント実装
+## エンコード
 
 ```rust
-use shiguredo_http11::{Method, Request, ResponseDecoder};
-use std::io::Read;
+use shiguredo_http11::{Method, Request, Response, StatusCode};
 
-// リクエスト作成
-// 構築時バリデーション (CRLF/NUL 拒否) を行い Result<_, EncodeError> を返す
+// リクエストを構築して送信バイト列に変換する
 let request = Request::new(Method::GET, "/")?
     .header("Host", "example.com")?
     .header("Connection", "close")?;
 let bytes = request.encode()?;
-// bytes をネットワークに送信...
 
-// レスポンスデコード: 内部バッファに直接 read してコピーを排除
-let mut decoder = ResponseDecoder::new();
-const READ_CHUNK: usize = 8192;
-loop {
-    let want = decoder.available_buf().min(READ_CHUNK);
-    if want == 0 {
-        return Err("decoder buffer full".into());
-    }
-    let buf = decoder.mut_buf(want)?;
-    let n = stream.read(buf)?;
-    if n == 0 {
-        decoder.advance_buf(0);
-        decoder.mark_eof();
-        if let Some(response) = decoder.decode()? {
-            println!("Status: {}", response.status_code());
-            break;
-        }
-        return Err("Connection closed before response complete".into());
-    }
-    decoder.advance_buf(n);
-    if let Some(response) = decoder.decode()? {
-        println!("Status: {}", response.status_code());
-        break;
-    }
-}
-```
-
-### サーバー実装
-
-```rust
-use shiguredo_http11::{RequestDecoder, Response, StatusCode};
-use std::io::Read;
-
-// リクエストデコード: 内部バッファに直接 read してコピーを排除
-let mut decoder = RequestDecoder::new();
-const READ_CHUNK: usize = 8192;
-let request = loop {
-    let want = decoder.available_buf().min(READ_CHUNK);
-    if want == 0 {
-        return Err("decoder buffer full".into());
-    }
-    let buf = decoder.mut_buf(want)?;
-    let n = stream.read(buf)?;
-    if n == 0 {
-        decoder.advance_buf(0);
-        return Err("client disconnected".into());
-    }
-    decoder.advance_buf(n);
-    if let Some(req) = decoder.decode()? {
-        break req;
-    }
-};
-
-// レスポンス作成
-// IANA 登録済みステータスコードは `Response::with_status(StatusCode::OK)` で
-// infallible に構築できる (canonical reason phrase が自動付与される)。
-// カスタムバージョンや任意の reason phrase が必要な場合は
-// `Response::new` / `with_version` を使う (Result<_, EncodeError> を返す)。
+// レスポンスを構築して送信バイト列に変換する
 let response = Response::with_status(StatusCode::OK)
     .header("Content-Type", "text/plain")?
     .body(b"Hello, World!".to_vec());
 let bytes = response.encode()?;
-// bytes をネットワークに送信...
 ```
 
-### HEAD リクエストの処理
+- メソッドは `Method` の定数、ヘッダー名は `HeaderName` を渡す。リテラルは `'static str` / `'static [u8]` から `Method` / `HeaderName` へ変換できる
+- 動的なメソッド名・ヘッダー名は `Method::new` / `HeaderName::new` で構築し、`Result` を処理する。`from_static` は `const fn` で、不正な入力は panic するためランタイム入力には使わない
+- HTTP/1.1 リクエストには Host ヘッダーが必要。HTTP/1.0 では Host は任意だが、存在する場合の重複と不正値は拒否する
+- absolute-form の authority と Host の不一致、CONNECT の authority と Host の不一致、http/https URI の userinfo、空 host はエラーになる
+- `Transfer-Encoding` と `Content-Length` の同時指定は拒否する
+- リクエストでは chunked 以外の Transfer-Encoding を拒否する。chunked 指定時は body の有無に関係なく chunked フレーミングと終端チャンクを生成する
+- レスポンスでは chunked 以外の Transfer-Encoding を close-delimited として扱い、body を生のまま送る。1xx / 204 は Transfer-Encoding と Content-Length を拒否し、205 は非空ボディと Transfer-Encoding を拒否する
+- 空の reason phrase は `Response::new` / `Response::with_version` で許容する
+- HEAD 応答で body を送らない場合は `omit_body(true)` を使う。1xx / 204 / 304 の body はエンコーダーが自動的に抑止する
 
-HEAD リクエストへのレスポンスは GET と同じヘッダーを返すがボディは送信しない (RFC 9110 Section 9.3.2)。
+### 共通の型
+
+- `HeaderName` / `Method` / `Scheme` は構築時に検証する型。`from_static()` は `const fn`、`new()` は `Result` を返す
+- `Method` は `GET`、`POST`、`PUT`、`DELETE`、`HEAD`、`OPTIONS`、`CONNECT`、`TRACE`、`PATCH`、`QUERY` の定数を持つ
+- `StatusCode` は IANA 登録済みのステータスコードを定数で提供する。`StatusClass` は 1xx から 5xx のクラス分類を扱う
+- `Scheme` は `HTTP`、`HTTPS`、`WS`、`WSS`、`RTSP` の定数を持つ
+
+## デコード
 
 ```rust
-use shiguredo_http11::{Method, Request, Response, ResponseDecoder, StatusCode};
+use shiguredo_http11::{RequestDecoder, ResponseDecoder};
 
-// サーバー側: Response::omit_body() でボディ送信を抑止
-let is_head = request.method() == &Method::HEAD;
-let body = b"Hello, World!";
-let mut response = Response::with_status(StatusCode::OK)
-    .header("Content-Type", "text/plain")?
-    .header("Content-Length", &body.len().to_string())?
-    .omit_body(is_head);
-if !is_head {
-    response = response.body(body.to_vec());
-}
-let bytes = response.encode()?;
+// リクエストをまとめてデコードする
+let request_bytes = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+let mut decoder = RequestDecoder::new();
+decoder.feed(request_bytes)?;
+let request = decoder.decode()?.expect("リクエストが揃っている");
 
-// クライアント側: ResponseDecoder::set_request_method("HEAD") でボディなしを通知
+// レスポンスをまとめてデコードする
+let response_bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
 let mut decoder = ResponseDecoder::new();
-decoder.set_request_method("HEAD");
+decoder.feed(response_bytes)?;
+let response = decoder.decode()?.expect("レスポンスが揃っている");
+assert_eq!(response.status_code(), 200);
 ```
+
+- `decode()` はメッセージが揃うまで `Ok(None)` を返す。ストリーミング API と混在使用するとエラーになる
+- `RequestDecoder` / `ResponseDecoder` は `NoCompression` をデフォルトの展開器として持つ。展開器を差し替える場合は `with_decompressor()` を使う
+- `decode_headers()` はヘッダーのみをデコードし、`(RequestHead または ResponseHead, BodyKind)` を返す
+- `BodyKind` は `ContentLength(u64)` / `Chunked` / `CloseDelimited` / `Tunnel` / `None`
+- `BodyProgress` は `Advanced` / `NeedData` / `Complete { trailers }`。`Advanced` の直後は `peek_body()` / `consume_body()` / `progress()` を続けて呼び、`NeedData` なら追加の `feed()` が必要になる
+- `RequestHead` はメソッド・URI・バージョン、`ResponseHead` はステータスコード・reason phrase・バージョンとヘッダーを保持する。`HttpHead` トレイトはヘッダー参照と接続判定を共通化する
+- `RequestHead` は `into_method()` / `into_uri()` / `into_version()` / `into_headers()` / `into_parts()`、`ResponseHead` は `into_version()` / `into_reason_phrase()` / `into_headers()` / `into_parts()` を持つ。大きなヘッダーを保持したくない場合はこれらで所有権を取り出す
+
+### ストリーミング
+
+```rust
+use shiguredo_http11::ResponseDecoder;
+
+// 受信データをデコーダーの内部バッファへ直接読み込む
+// 受信とデコードは完了するまで繰り返す
+let mut decoder = ResponseDecoder::new();
+let want = decoder.available_buf().min(8192);
+let buf = decoder.mut_buf(want)?;
+let n = stream.read(buf)?;
+decoder.advance_buf(n);
+
+// ヘッダーをデコードしてから、ボディを取得できた分だけ処理する
+if let Some((_head, _body_kind)) = decoder.decode_headers()? {
+    while let Some(data) = decoder.peek_body() {
+        let len = data.len();
+        // ここで data を処理する
+        decoder.consume_body(len)?;
+    }
+}
+
+```
+
+- ソケットから直接 read する場合は `mut_buf()` / `advance_buf()` を使う。既にメモリ上にある `&[u8]` を投入する場合は `feed()` を使う
+- `feed_unchecked()` は `max_buffer_size` の検査をスキップする。信頼済み入力かテスト用途にだけ使う
+- `decode()` でまとめてデコードする場合は、`Ok(Some(...))` が返るまで `feed()` または `mut_buf()` / `advance_buf()` でデータを追加する
+- `decode_headers()` 後に `decode()` を呼ぶとエラーになる。まとめてデコードするかストリーミング API のどちらか一方に統一する
+
+### HEAD と CONNECT
+
+- HEAD 応答をデコードする場合は、`ResponseDecoder::set_request_method("HEAD")` を設定する。Content-Length や Transfer-Encoding に関係なく `BodyKind::None` になる
+- CONNECT の 2xx 応答では `set_request_method("CONNECT")` を設定する。Transfer-Encoding と Content-Length を無視して `BodyKind::Tunnel` になる
+- トンネルモードでは `decode()` を使えない。`is_tunnel()` を確認し、`take_remaining()` でバッファの残りデータを取り出してトンネルへ転送する
 
 ### close-delimited ボディ
 
-`ResponseDecoder` で次のレスポンスは `BodyKind::CloseDelimited` になる (RFC 9112 Section 6.3 item 4, item 8)。
+`ResponseDecoder` で Content-Length がなく、Transfer-Encoding がないか chunked で終わらないレスポンスは `BodyKind::CloseDelimited` になる。
 
-- Content-Length も Transfer-Encoding もない
-- Transfer-Encoding の最終エンコーディングが chunked でない
+- 接続が閉じたら `mark_eof()` を呼ぶ。EOF 後も未消費のバッファデータは `peek_body()` / `consume_body()` で取得でき、すべて消費すると完了する
+- `decode()` で close-delimited 応答を処理している途中で接続が閉じた場合は `mark_eof()` を呼び、再度 `decode()` を呼ぶ
+- EOF は 1xx の完了を経て最終応答へ引き継がれる。完了済みの非 1xx 応答の後に後続データがない待機状態で通知された EOF は、次の応答へ持ち越さない
+- 未消費データが残る間は `is_close_delimited()` が true を維持する。`reset()` で EOF をクリアする
+- `take_remaining()` で待機状態の残留バッファを破棄した場合は EOF もクリアされる
 
-ただし HEAD 応答、1xx、204、304 は `BodyKind::None`、CONNECT 2xx は `BodyKind::Tunnel` が優先される (items 1-2)。CONNECT + 204 は item 1 により `BodyKind::None` になる。リクエストは close-delimited にならない。
+## ヘッダーパース
 
-`mark_eof()` は接続終了 (EOF) を通知し、EOF 後もバッファに残るボディデータは `peek_body()` / `consume_body()` で消費できる。`decode()` は EOF 通知後の再呼び出しで、バッファ済みデータを含む `Response` を返す。
+各ヘッダー値は専用の型でパースできる。
 
-EOF は、非 1xx 応答が完了した後に後続の応答データがバッファに無い待機状態で通知された場合は保持せず、次の応答へ持ち越さない。新規のデコーダー、1xx の完了後、処理中の応答がある状態、パイプラインで後続の応答がバッファに残る状態では保持される。
+| モジュール | 主な型 | RFC |
+| --- | --- | --- |
+| `accept` | `Accept`, `AcceptCharset`, `AcceptEncoding`, `AcceptLanguage`, `QValue` | RFC 9110 |
+| `accept_query` | `AcceptQuery`, `MediaRangeItem`, `AcceptQueryError` | RFC 10008, RFC 9651 |
+| `auth` | `BasicAuth`, `DigestAuth`, `DigestChallenge`, `BearerToken`, `BearerChallenge`, `WwwAuthenticate`, `Authorization`, `AuthChallenge`, `ProxyAuthorization`, `ProxyAuthenticate` | RFC 7617, 7616, 6750 |
+| `cache` | `CacheControl`, `Age`, `Expires` | RFC 9111 |
+| `conditional` | `IfMatch`, `IfNoneMatch`, `IfModifiedSince`, `IfUnmodifiedSince`, `IfRange` | RFC 9110 |
+| `content_disposition` | `ContentDisposition`, `DispositionType` | RFC 6266 |
+| `content_encoding` | `ContentEncoding`, `ContentCoding` | RFC 9110 |
+| `content_language` | `ContentLanguage` | RFC 9110 |
+| `content_location` | `ContentLocation` | RFC 9110 |
+| `content_type` | `ContentType` | RFC 9110 |
+| `cookie` | `Cookie`, `SetCookie`, `SameSite` | RFC 6265 |
+| `date` | `HttpDate`, `DateError` | RFC 9110 |
+| `digest_fields` | `ContentDigest`, `ReprDigest`, `WantContentDigest`, `WantReprDigest` | RFC 9530 |
+| `etag` | `EntityTag`, `ETagList` | RFC 9110 |
+| `expect` | `Expect`, `Expectation` | RFC 9110 |
+| `host` | `Host` | RFC 9110 |
+| `multipart` | `MultipartParser`, `MultipartBuilder`, `Part` | RFC 7578 |
+| `range` | `Range`, `RangeSpec`, `ContentRange`, `AcceptRanges` | RFC 9110 |
+| `request_target` | `RequestTargetForm` | RFC 9112 |
+| `trailer` | `Trailer` | RFC 9110, 9112 |
+| `upgrade` | `Upgrade`, `Protocol` | RFC 9110 |
+| `uri` | `Uri`, `UriError`, `percent_encode()`, `percent_decode()`, `resolve()`, `normalize()` | RFC 3986 |
+| `vary` | `Vary` | RFC 9110 |
 
-EOF 通知は 1xx の完了を経て最終応答へ引き継がれ、最終応答の完了時にバッファが空ならクリアされる。後続の応答データがバッファに残る場合は保持され、`reset()` でクリアされる。
+- `ContentType::new` / `ContentType::with_parameter`、`Part::file`、`MultipartBuilder::file_field`、`SetCookie::with_domain` / `SetCookie::with_path` は入力を検証して `Result` を返す
+- rfc850-date を扱う `HttpDate::parse_rfc850`、`SetCookie::parse`、`Expires::parse`、`IfModifiedSince::parse`、`IfUnmodifiedSince::parse`、`IfRange::parse` は `reference_year: u16` を受け取る。現在年は呼び出し側が渡す
+- `SetCookie::parse` などの日付を含むヘッダーは、内部で `HttpDate::parse` が返す `DateError::Rfc850Date` を検知して `parse_rfc850` にフォールバックする
+- `UriError::InvalidCharacter` は存在しない。URI の文字種ごとのエラーは `InvalidPathCharacter` / `InvalidQueryCharacter` / `InvalidFragmentCharacter` などになる
 
-### CONNECT トンネルの処理
+## 圧縮トレイト
 
-CONNECT リクエストへの 2xx レスポンスはトンネルモードに切り替わり、Transfer-Encoding と Content-Length は無視される (`BodyKind::Tunnel`)。
+`shiguredo_http11` 本体は圧縮実装を含まない。`compression` モジュールの `Compressor` / `Decompressor` トレイトを実装して組み込む。
 
-```rust
-use shiguredo_http11::ResponseDecoder;
+- `Compressor` は `compress()`、`finish()`、`reset()` を持つ
+- `Decompressor` は `decompress()`、`reset()` を持つ。空入力でもエラーを返してはならず、内部バッファの出力や終端通知に使われる
+- `CompressionStatus` は `Continue` / `Complete` / `OutputFull` と `consumed` / `produced` を持ち、`consumed()` / `produced()` / `is_complete()` / `is_output_full()` を提供する
+- `CompressionError` は `BufferTooSmall { required, available }` / `InvalidData(String)` / `Internal(String)` / `UnexpectedEof` / `AlreadyFinished`
+- デコーダーは Keep-Alive のメッセージ境界で `Decompressor::reset()` を自動的に呼ぶ
+- `RequestEncoder` / `ResponseEncoder` は `Compressor` を保持し、`compress_body()` / `finish()` / `reset()` を提供する。圧縮器なしの `RequestEncoder::new()` / `ResponseEncoder::new()` は `NoCompression` を使う
+- リポジトリ内では `shiguredo_tokio_http11` が `noflate` (gzip / deflate) と `shiguredo_zstd` (zstd) の実装を持つ。`examples` は最小の HTTP/HTTPS デモに縮小しており、圧縮実装を持たない
+- 圧縮付きデコードでは `peek_body_decompressed()` を使い、返された `CompressionStatus::consumed()` の分だけ `consume_body()` で消費する
 
-let mut decoder = ResponseDecoder::new();
-decoder.set_request_method("CONNECT");
-// CONNECT 2xx 応答後のボディは Tunnel として扱われる。
-// CONNECT 2xx を検出した時点で ResponseHead.headers からは
-// Transfer-Encoding / Content-Length が除去される (RFC 9110 §9.3.6 / §7.8)。
-```
+## 制限
 
-サーバー側 (`RequestDecoder`) も CONNECT メソッド受信時に `BodyKind::Tunnel` を返し、`is_tunnel()` / `take_remaining()` でトンネル接続を引き継げる。
-
-### 直接書き込み API (`mut_buf` / `advance_buf` / `available_buf`)
-
-OS の `read` 等にデコーダーの内部バッファを直接渡せる API。
-
-- `mut_buf(len) -> Result<&mut [u8], Error>`: 内部バッファ末尾に `len` バイトの書き込み枠 (ゼロ初期化済み) を確保。`max_buffer_size` を超える場合は `BufferOverflow` を返し、バッファ状態は不変。
-- `advance_buf(n)`: 直前の `mut_buf` で確保した枠のうち、実際に書き込まれた `n` バイトを確定する。`n = 0` で枠全体を破棄 (EOF や read 失敗時のリセット用)。
-- `available_buf() -> usize`: 書き込み可能な残り容量 (`max_buffer_size - 現在のバッファ長`)。`pending` を含めて差し引いた値。
-
-#### `feed` / `feed_unchecked` との使い分け
-
-両者は入力経路の違う別の最適解として共存する。用途で使い分ける:
-
-- **これから書き込む先のバッファが必要なケース** (OS の `read` でソケットから受信する等) は `mut_buf` / `advance_buf`。OS が内部バッファに直接書き込めるので、スタックバッファ → 内部 `Vec<u8>` のコピーが発生しない。
-- **既にバイト列が `&[u8]` として手元にあるケース** (io_uring 等の完了通知型 I/O、テスト用バイトリテラル、別経路から受け取ったバイト列の中継等) は `feed` / `feed_unchecked`。`mut_buf` 経由だと「ゼロ初期化 + memcpy」の二段になるが、`feed` は素直に 1 memcpy で済む。
-
-```rust
-use shiguredo_http11::ResponseDecoder;
-
-let mut decoder = ResponseDecoder::new();
-const READ_CHUNK: usize = 8192;
-
-loop {
-    let want = decoder.available_buf().min(READ_CHUNK);
-    if want == 0 {
-        return Err("decoder buffer full".into());
-    }
-    let buf = decoder.mut_buf(want)?;
-    let n = stream.read(buf)?;
-    if n == 0 {
-        decoder.advance_buf(0);
-        decoder.mark_eof();
-        if let Some(response) = decoder.decode()? {
-            return Ok(response);
-        }
-        return Err("Connection closed before response complete".into());
-    }
-    decoder.advance_buf(n);
-
-    if let Some(response) = decoder.decode()? {
-        return Ok(response);
-    }
-}
-```
-
-`mut_buf` 後 `advance_buf` を呼ばずに `feed` / `decode_headers` / `peek_body` / `consume_body` 等を呼ぶと debug ビルドで panic する (誤用検出)。
-
-### ストリーミングボディ処理
-
-```rust
-use shiguredo_http11::{RequestDecoder, BodyKind, BodyProgress};
-use std::io::Read;
-
-let mut decoder = RequestDecoder::new();
-const READ_CHUNK: usize = 8192;
-
-// ヘッダーがそろうまで mut_buf 経由で受信
-let (head, body_kind) = loop {
-    let want = decoder.available_buf().min(READ_CHUNK);
-    let buf = decoder.mut_buf(want)?;
-    let n = stream.read(buf)?;
-    if n == 0 {
-        decoder.advance_buf(0);
-        return Err("client disconnected before headers".into());
-    }
-    decoder.advance_buf(n);
-    if let Some(result) = decoder.decode_headers()? {
-        break result;
-    }
-};
-
-// ボディをストリーミングで読み取り
-let mut body = Vec::new();
-if let BodyKind::ContentLength(_) | BodyKind::Chunked = body_kind {
-    'outer: loop {
-        loop {
-            if let Some(data) = decoder.peek_body() {
-                body.extend_from_slice(data);
-                let len = data.len();
-                match decoder.consume_body(len)? {
-                    BodyProgress::Complete { .. } => break 'outer,
-                    // NeedData (chunked CRLF 不足) でも内側ループ継続。
-                    // 直後の peek_body() は None を返すため progress 分岐に進む。
-                    BodyProgress::Advanced | BodyProgress::NeedData => continue,
-                }
-            }
-            // peek_body() が None → 状態機械を進める
-            match decoder.progress()? {
-                BodyProgress::Complete { .. } => break 'outer,
-                BodyProgress::Advanced => continue,
-                // バッファ不足: 内側ループを抜けて I/O 読み取りに戻る
-                BodyProgress::NeedData => break,
-            }
-        }
-
-        // 追加データを内部バッファに直接 read
-        let want = decoder.available_buf().min(READ_CHUNK);
-        let buf = decoder.mut_buf(want)?;
-        let n = stream.read(buf)?;
-        if n == 0 {
-            decoder.advance_buf(0);
-            return Err("client disconnected during body".into());
-        }
-        decoder.advance_buf(n);
-    }
-}
-```
-
-### Chunked Transfer Encoding
-
-```rust
-use shiguredo_http11::{Response, StatusCode, encode_chunk};
-
-let response = Response::with_status(StatusCode::OK)
-    .header("Transfer-Encoding", "chunked")?;
-
-// ヘッダーを送信
-let headers = response.encode_headers()?;
-send(&headers);
-
-// チャンクを順次送信
-send(&encode_chunk(b"Hello, "));
-send(&encode_chunk(b"World!"));
-send(&encode_chunk(b"")); // 終端チャンク
-```
-
-### エンコード時のエラー処理
-
-`encode()` / `encode_headers()` は構築時バリデーション後の意味論違反 (Host 欠落、Content-Length 不一致、Transfer-Encoding と Content-Length の競合等) を `Result<Vec<u8>, EncodeError>` で返す。
-
-```rust
-use shiguredo_http11::{EncodeError, Method, Request};
-
-let request = Request::new(Method::GET, "/")?;  // Host ヘッダーなし
-match request.encode() {
-    Ok(bytes) => { /* 送信 */ }
-    Err(EncodeError::MissingHostHeader) => {
-        // Host ヘッダーがない (HTTP/1.1 必須)
-    }
-    Err(e) => eprintln!("encode error: {}", e),
-}
-```
-
-### rfc850-date のパース
-
-`HttpDate::parse` は IMF-fixdate と asctime のみ受理し、rfc850-date を検出した場合は `DateError::Rfc850Date` を返す。rfc850-date の 2 桁年を解決するには `parse_rfc850(input, reference_year)` を使う (RFC 9110 §5.6.7 の 50 年ルール)。
-
-```rust
-use shiguredo_http11::date::{HttpDate, DateError};
-
-let input = "Sunday, 06-Nov-94 08:49:37 GMT";
-let date = match HttpDate::parse(input) {
-    Ok(d) => d,
-    Err(DateError::Rfc850Date) => HttpDate::parse_rfc850(input, 2026)?,
-    Err(e) => return Err(e),
-};
-```
-
-`SetCookie::parse` / `Expires::parse` / `IfModifiedSince::parse` / `IfUnmodifiedSince::parse` / `IfRange::parse` は内部でこのフォールバックを行うため、シグネチャに `reference_year: u16` 引数を取る。
-
-### 圧縮トレイトの実装
-
-```rust
-use shiguredo_http11::compression::{Compressor, Decompressor, CompressionStatus, CompressionError};
-use shiguredo_http11::{ResponseDecoder, ResponseEncoder};
-
-// 展開器を組み込んだデコーダー
-let decoder = ResponseDecoder::with_decompressor(MyGzipDecompressor::new());
-
-// 圧縮器を組み込んだエンコーダー
-let mut encoder = ResponseEncoder::with_compressor(MyGzipCompressor::new());
-
-// 展開器と制限を同時に指定
-let decoder = RequestDecoder::with_decompressor_and_limits(
-    MyGzipDecompressor::new(),
-    DecoderLimits::default(),
-);
-```
-
-## DecoderLimits
+`DecoderLimits` のデフォルト値は次のとおり。
 
 | フィールド | デフォルト値 | 説明 |
-| ----------- | ------------- | ------ |
-| `max_buffer_size` | 64KB | 最大バッファサイズ |
+| --- | --- | --- |
+| `max_buffer_size` | 64 KB | デコーダーの内部バッファ上限 |
 | `max_headers_count` | 100 | 最大ヘッダー数 |
-| `max_header_line_size` | 8KB | 最大ヘッダー行長 |
-| `max_body_size` | 10MB | 最大ボディサイズ |
-| `max_chunk_line_size` | 64B | 最大チャンクサイズ行長 (16 進数) |
+| `max_header_line_size` | 8 KB | 最大ヘッダー行長 |
+| `max_start_line_size` | 8 KB | 最大 start-line 長 |
+| `max_body_size` | 10 MB | 最大ボディサイズ |
+| `max_chunk_line_size` | 64 bytes | 最大チャンクサイズ行長 |
 
 ```rust
-use shiguredo_http11::{RequestDecoder, DecoderLimits};
+use shiguredo_http11::{DecoderLimits, RequestDecoder};
 
-// カスタム制限
+// ボディサイズの上限だけを変更する
 let limits = DecoderLimits {
-    max_body_size: 100 * 1024 * 1024, // 100MB
+    max_body_size: 100 * 1024 * 1024,
     ..DecoderLimits::default()
 };
 let mut decoder = RequestDecoder::with_limits(limits);
 
-// 制限なし (信頼済み入力やテスト用途のみ。OOM に注意)
+// 上限なしは信頼済み入力かテスト用途にだけ使う
 let decoder = RequestDecoder::with_limits(DecoderLimits::unlimited());
 ```
 
-## エラー型
+- 上限超過は `Error::BufferOverflow`、`TooManyHeaders`、`HeaderLineTooLong`、`StartLineTooLong`、`BodyTooLarge`、`ChunkLineTooLong` になる
+- `DecoderLimits::unlimited()` はボディ上限を `u64::MAX`、それ以外を `usize::MAX` に設定する。未信頼入力ではメモリ使用量を制限できず OOM の原因になる
 
-### `Error` (デコード/ランタイムエラー)
+## エラー
 
-| バリアント | 説明 |
-| ----------- | ------ |
-| `Error::InvalidData(String)` | 不正なデータ |
-| `Error::BufferOverflow { size, limit }` | バッファサイズ超過 |
-| `Error::TooManyHeaders { count, limit }` | ヘッダー数超過 |
-| `Error::HeaderLineTooLong { size, limit }` | ヘッダー行長超過 |
-| `Error::BodyTooLarge { size, limit }` | ボディサイズ超過 |
-| `Error::ChunkLineTooLong { size, limit }` | チャンクサイズ行長超過 |
-| `Error::Compression(CompressionError)` | 圧縮/展開エラー |
+`Error` はデコードと実行時のエラー、`EncodeError` はエンコード時の検証エラーを表す。
 
-### `EncodeError` (エンコード時のバリデーションエラー)
+- `Error`: `InvalidData(String)` / `BufferOverflow { size, limit }` / `TooManyHeaders { count, limit }` / `HeaderLineTooLong { size, limit }` / `StartLineTooLong { size, limit }` / `BodyTooLarge { size, limit }` / `ChunkLineTooLong { size, limit }` / `Compression(CompressionError)`
+- `EncodeError` は次の検証エラーを持つ
+  - メソッド・バージョン・request-target: `InvalidMethod { method }` / `InvalidRequestTarget { uri }` / `InvalidVersion { version }` / `InvalidRequestTargetForm { method, uri }`
+  - ヘッダー: `InvalidHeaderName { name }` / `InvalidHeaderValue { name, value }` / `InvalidContentLengthValue { value }` / `DuplicateContentLength`
+  - Host: `MissingHostHeader` / `DuplicateHostHeader` / `InvalidHostHeader { value }` / `HostAuthorityMismatch { host, authority }` / `NonEmptyHostWithoutAuthority { host, uri }` / `EmptyHostInHttpUri { uri }` / `UserinfoInHttpUri { uri }`
+  - ステータスとボディ: `InvalidStatusCode { code }` / `InvalidReasonPhrase { phrase }` / `ForbiddenBodyFor205` / `ForbiddenContentLength { status_code }` / `ForbiddenTransferEncoding { status_code }` / `ContentLengthMismatch { header_value, body_length }`
+  - フレーミング: `ConflictingTransferEncodingAndContentLength`
 
-主なバリアント:
+`encode_request()` / `encode_response()` は Host の有無、Transfer-Encoding と Content-Length の競合、Content-Length とボディ長の一致、request-target とメソッドの組み合わせ、1xx / 204 / 205 の制約を検証する。エラー種別を追加・変更した場合は、この一覧と `src/error.rs` を同時に更新する。
 
-| バリアント | 説明 |
-| ----------- | ------ |
-| `MissingHostHeader` | HTTP/1.1 リクエストに Host ヘッダーがない (RFC 9112 §3.2) |
-| `ConflictingTransferEncodingAndContentLength` | Transfer-Encoding と Content-Length 同時指定 (RFC 9112 §6.2) |
-| `ForbiddenTransferEncoding { status_code }` | 1xx/204/205 で Transfer-Encoding 指定 (RFC 9112 §6.1, RFC 9110 §15.3.6) |
-| `ForbiddenContentLength { status_code }` | 1xx/204 で Content-Length 指定 (RFC 9110 §8.6) |
-| `ForbiddenBodyFor205` | 205 Reset Content にボディあり (RFC 9110 §15.3.6) |
-| `ContentLengthMismatch { header_value, body_length }` | Content-Length とボディ長が不一致 |
-| `DuplicateContentLength` | Content-Length が複数で値が不一致 (RFC 9110 §8.6) |
-| `InvalidContentLengthValue { value }` | Content-Length が `1*DIGIT` ABNF 違反 |
-| `InvalidMethod { method }` | 不正なメソッド名 |
-| `InvalidRequestTarget { uri }` | 不正な request-target |
-| `InvalidRequestTargetForm { method, uri }` | メソッドと request-target 形式の不整合 (RFC 9112 §3.2) |
-| `InvalidVersion { version }` | 不正な HTTP バージョン |
-| `InvalidHeaderName { name }` | 不正なヘッダー名 |
-| `InvalidHeaderValue { name, value }` | 不正なヘッダー値 |
-| `InvalidStatusCode { code }` | 不正なステータスコード |
-| `InvalidReasonPhrase { phrase }` | 不正な reason-phrase |
-| `DuplicateHostHeader` | Host ヘッダーが重複 |
-| `InvalidHostHeader { value }` | 不正な Host ヘッダー値 |
-| `HostAuthorityMismatch { host, authority }` | Host と request-target authority が不一致 |
-| `UserinfoInHttpUri { uri }` | http/https URI に userinfo (RFC 9110 §4.2.4) |
-| `NonEmptyHostWithoutAuthority { host, uri }` | authority のない URI で Host が非空 (RFC 9112 §3.2) |
-| `EmptyHostInHttpUri { uri }` | http/https URI の host が空 (RFC 9110 §4.2) |
+## 実装時に維持する不変条件
 
-## セキュリティ
+- `#![no_std]`、通常依存 0、`#![forbid(unsafe_code)]` を維持する
+- 公開 API のうち enum は `#[non_exhaustive]` を付けず、利用側が網羅的な `match` を書ける状態を保つ
+- ヘッダー値は CR/LF/NUL を拒否する。RFC 9112 の UTF-8 以外のバイト列 (obs-text を含む) は `String` として扱えないため拒否する
+- 受信側で先頭に空行がある request-line は受理しない。RFC 9112 Section 2.2 の SHOULD に対する意図的な制限である
+- request-target は origin-form / absolute-form / authority-form / asterisk-form を区別し、CONNECT は authority-form、OPTIONS の `*` は asterisk-form に限定する
+- Host ヘッダーの検証は HTTP/1.0 にも適用する。HTTP/1.0 で Host がないこと自体は許可する
+- 1xx / 204 / 304 は body なし、CONNECT の 2xx はトンネルモードを優先する。HEAD 応答では `set_request_method("HEAD")` が body の解釈を決める
+- デコーダーの `decode()` とストリーミング API は混在使用させない
+- エンコーダーとデコーダーで request-target 形式、Host、Transfer-Encoding、Content-Length の判定が食い違わないようにする
 
-- **Response Splitting 対策**: ヘッダー行の CR/LF と obs-fold を拒否
-- **Request Smuggling 対策**: Transfer-Encoding と Content-Length の同時指定を拒否
-- **Request Smuggling 対策**: Content-Length の不一致検出
-- **DoS 対策**: `DecoderLimits` による各種制限
-- **CONNECT の扱い**: RFC 9110 §9.3.6 に準拠
+## ソースコードの対応関係
 
-## RFC 準拠
+- `src/request.rs` / `src/response.rs`: `Request` / `Response` の構築、ヘッダーとボディの参照・変更
+- `src/encoder.rs`: `encode_request()` / `encode_response()`、ヘッダーだけのエンコード、chunked エンコード、バリデーション
+- `src/decoder/request.rs` / `src/decoder/response.rs`: リクエスト・レスポンスデコーダーとストリーミング API
+- `src/decoder/body.rs`: `BodyKind`、`BodyProgress`、チャンク・Content-Length・close-delimited のボディ処理
+- `src/decoder/head.rs`: `RequestHead` / `ResponseHead`、`HttpHead`
+- `src/header_name.rs` / `src/method.rs` / `src/uri.rs`: 構築型と URI パース
+- `src/accept.rs` から `src/vary.rs` までの各ファイル: ヘッダー値のパース
+- `src/compression.rs`: 圧縮・展開トレイト
+- `src/limits.rs` / `src/error.rs`: 制限とエラー型
+- `tests/`: コアのユニットテストと統合テスト
+- `pbt/`: プロパティベーステスト、`fuzz/`: fuzz ターゲット
+- `refs/`: RFC と draft の一次資料
+- `tokio-http11/`: Tokio 統合ライブラリ。詳細は `skills/shiguredo-tokio-http11/SKILL.md` を参照する
+- `examples/`: HTTP/HTTPS クライアント、サーバー、リバースプロキシの CLI サンプル
 
-| RFC | 名称 | 対応機能 |
-| ----- | ------ | --------- |
-| RFC 3986 | URI: Generic Syntax | URI パース、パーセントエンコーディング、resolve, normalize |
-| RFC 6265 | HTTP State Management | Cookie, Set-Cookie |
-| RFC 6266 | Content-Disposition | ファイル添付 |
-| RFC 6750 | Bearer Token | Bearer 認証 |
-| RFC 7578 | multipart/form-data | フォームデータ |
-| RFC 7616 | Digest Auth | Digest 認証 |
-| RFC 7617 | Basic Auth | Basic 認証 |
-| RFC 8187 | Encoded HTTP Header Parameters | filename* 等のエンコード |
-| RFC 9110 | HTTP Semantics | メソッド、ステータス、ヘッダー、条件付きリクエスト、Range |
-| RFC 9111 | HTTP Caching | Cache-Control, Age, Expires |
-| RFC 9112 | HTTP/1.1 | Transfer-Encoding, Content-Length, 接続管理, request-target 形式 |
-| RFC 9530 | Digest Fields | Content-Digest, Repr-Digest, Want-Content-Digest, Want-Repr-Digest |
-| RFC 9651 | Structured Field Values for HTTP | Accept-Query の List パース |
-| RFC 10008 | The HTTP QUERY Method | QUERY メソッド, Accept-Query |
+## テストの選択
 
-## 既知の制限事項
+変更箇所に対応するテストを先に実行する。
 
-- **UTF-8 強制**: RFC 9112 §2.2 ではメッセージをオクテット列として解析すべき (SHOULD) としているが、本実装はチャンクサイズ行・トレーラー・ヘッダー値などを Rust の `String` として扱うため、非 UTF-8 バイト列 (obs-text 0x80-0xFF を含む) を拒否する。
-- **request-line 前の空行**: RFC 9112 §2.2 では先頭の空行を少なくとも 1 行は無視すべき (SHOULD) としているが、本実装は厳格にパースする。アプリケーション層で除去すること。
-- **rfc850-date の reference_year**: グローバル可変状態を持たないため、rfc850-date を含む可能性があるヘッダーをパースする API (`SetCookie::parse` 等) は `reference_year: u16` 引数を要求する。アプリケーション側で現在年を渡す責務を負う。
+- コア全体: `cargo test -p shiguredo_http11`
+- ヘッダーパース: 対応する `tests/test_*.rs`
+- エンコーダー / デコーダー: `tests/test_encoder/`、`tests/test_decoder/`、`tests/test_request.rs`、`tests/test_response.rs`
+- 制限と close-delimited の境界: `tests/test_limits.rs` と該当するデコーダーのテスト
+- プロパティベーステスト: `cargo test -p pbt`
+- Tokio 統合と nginx を使う結合テスト: `cargo test -p shiguredo_tokio_http11`
+  - nginx を使うテストには Docker (macOS では Apple Container) と curl が必要
+- 変更全体の確認: `prek run --all-files`
+
+公開 API や挙動を変更した場合は、`CHANGES.md` の `develop` に変更種別を記載する。ドキュメントだけの変更は記載しない。
+
+## 完了前の確認
+
+Rust コードを変更した場合は、リポジトリの `AGENTS.md` と `shiguredo-rust` スキルにも従う。
+
+```bash
+cargo fmt --all --check
+cargo test --workspace --exclude shiguredo_tokio_http11
+prek run --all-files
+```
