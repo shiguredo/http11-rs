@@ -31,12 +31,10 @@ jobs:
           os: ${{ matrix.os }}
           toolchain: "1.95"
       - run: cargo fmt --all --check
-      # fuzz と io_uring example は workspace から exclude されており
+      # fuzz は workspace から exclude されており
       # `cargo fmt --all` の対象外のため個別に確認する
       - run: cargo fmt --check
         working-directory: fuzz
-      - run: cargo fmt --check
-        working-directory: examples/http11_server_io_uring
       # fuzz は libFuzzer をリンクするため Linux でのみ check する
       - name: Check fuzz crate
         if: matrix.os == 'ubuntu-24.04'
@@ -44,9 +42,6 @@ jobs:
       - name: Clippy fuzz crate
         if: matrix.os == 'ubuntu-24.04'
         run: cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings
-      - name: Clippy io_uring example
-        if: matrix.os == 'ubuntu-24.04'
-        run: cargo clippy --manifest-path examples/http11_server_io_uring/Cargo.toml -- -D warnings
       - name: Security audit
         if: matrix.os == 'ubuntu-24.04'
         run: |
