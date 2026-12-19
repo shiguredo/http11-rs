@@ -11,6 +11,7 @@ use crate::host::Host;
 use crate::request::Request;
 use crate::request_target::{RequestTargetForm, detect_scheme};
 use crate::response::Response;
+use crate::uri::Uri;
 use crate::validate::{
     is_valid_field_value, is_valid_reason_phrase, is_valid_request_target, is_valid_status_code,
     trim_ows,
@@ -236,17 +237,18 @@ fn validate_request_fields(request: &Request) -> Result<(), EncodeError> {
 /// - authority-form: uri-host ":" port (例: host:port)
 /// - asterisk-form: "*" のみ
 ///
-/// authority-form と "://" なし absolute-form は文法的に曖昧なため、
-/// デコーダー (decoder/body.rs) と同じ順序で判定する:
-/// 1. port が数値の host:port → authority-form
-/// 2. 有効なスキームが検出 → absolute-form
+/// origin-form は path / query に "://" を含み得るため、デコーダー
+/// (decoder/body.rs) と同じ順序で判定する: asterisk-form、origin-form、
+/// absolute-form ("://" あり)、authority-form、absolute-form ("://" なし) の順。
+/// 本実装は本リリース時点の RFC 9112 Section 3.2 に基づく。将来の RFC 改訂や
+/// erratum で request-target の形式が変更される可能性がある。
 fn detect_request_target_form(uri: &str) -> Result<RequestTargetForm, EncodeError> {
     if uri == "*" {
         Ok(RequestTargetForm::Asterisk)
-    } else if uri.contains("://") {
-        Ok(RequestTargetForm::Absolute)
     } else if uri.starts_with('/') {
         Ok(RequestTargetForm::Origin)
+    } else if uri.contains("://") && detect_scheme(uri).is_some() {
+        Ok(RequestTargetForm::Absolute)
     } else if looks_like_authority_form(uri) {
         Ok(RequestTargetForm::Authority)
     } else if detect_scheme(uri).is_some() {
@@ -462,16 +464,33 @@ fn validate_host_header(request: &Request) -> Result<(), EncodeError> {
     }
 
     // RFC 9112 Section 3.2: absolute-form の場合、Host は authority と同一でなければならない (MUST)
-    // authority が非空なら Host も非空かつ一致していなければならない
-    if request.uri().contains("://")
-        && let Some(authority) = extract_authority_from_uri(request.uri())
-        && !authority.is_empty()
-        && !authority.eq_ignore_ascii_case(host_value)
-    {
-        return Err(EncodeError::HostAuthorityMismatch {
-            host: host_value.to_string(),
-            authority: authority.to_string(),
-        });
+    // RFC 3986 Section 3.2: authority は scheme 直後の "//" がある場合だけ存在する。
+    let is_absolute = matches!(
+        detect_request_target_form(request.uri()),
+        Ok(RequestTargetForm::Absolute)
+    );
+    let parsed_uri = if is_absolute {
+        Uri::parse(request.uri()).ok()
+    } else {
+        None
+    };
+    let authority = parsed_uri
+        .as_ref()
+        .and_then(Uri::authority)
+        .filter(|authority| !authority.is_empty());
+
+    if let Some(authority) = authority {
+        let host_port = if let Some(at_pos) = authority.rfind('@') {
+            &authority[at_pos + 1..]
+        } else {
+            authority
+        };
+        if !host_port.eq_ignore_ascii_case(host_value) {
+            return Err(EncodeError::HostAuthorityMismatch {
+                host: host_value.to_string(),
+                authority: host_port.to_string(),
+            });
+        }
     }
 
     // RFC 9112 Section 3.2: CONNECT (authority-form) の場合、
@@ -517,11 +536,8 @@ fn validate_host_header(request: &Request) -> Result<(), EncodeError> {
     }
 
     // RFC 9112 Section 3.2: authority がない target URI では Host を空にしなければならない (MUST)
-    // "://" を含まない absolute-form (例: urn:isbn:xxx) が該当する
-    if let Ok(RequestTargetForm::Absolute) = detect_request_target_form(request.uri())
-        && !request.uri().contains("://")
-        && !host_value.is_empty()
-    {
+    // urn:isbn:xxx や、scheme 直後が "//" でない absolute-URI が該当する
+    if is_absolute && authority.is_none() && !host_value.is_empty() {
         return Err(EncodeError::NonEmptyHostWithoutAuthority {
             host: host_value.to_string(),
             uri: request.uri().to_string(),
@@ -642,24 +658,6 @@ fn validate_content_length_headers(
     }
 
     Ok(result)
-}
-
-/// URI から authority 部分を抽出 (userinfo を除外)
-///
-/// scheme "://" authority ["/" path]
-/// RFC 9112 Section 3.2: Host ヘッダーとの比較では userinfo を除外する
-fn extract_authority_from_uri(uri: &str) -> Option<String> {
-    let after_scheme = uri.find("://").map(|i| &uri[i + 3..])?;
-    // authority は次の "/" または "?" または末尾まで
-    let end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..end];
-    // userinfo を除外して host:port のみを返す
-    let host_port = if let Some(at_pos) = authority.rfind('@') {
-        &authority[at_pos + 1..]
-    } else {
-        authority
-    };
-    Some(host_port.to_string())
 }
 
 /// リクエストをエンコード

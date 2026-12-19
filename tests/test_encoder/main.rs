@@ -462,6 +462,54 @@ fn test_encode_request_host_authority_match_ok() {
 }
 
 #[test]
+fn test_encode_request_origin_form_query_containing_scheme_separator_ok() {
+    // origin-form の query に "://" を含んでも absolute-form と誤判定しない
+    let req = Request::new(Method::GET, "/path?next=https://example.org/")
+        .expect("エンコードは成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Host"), "example.com")
+        .expect("エンコードは成功するはず (実装バグ)");
+    let encoded = encode_request(&req).expect("エンコードは成功するはず (実装バグ)");
+    assert!(
+        encoded.starts_with(b"GET /path?next=https://example.org/ HTTP/1.1\r\n"),
+        "request-target が origin-form として出力されていない: {:?}",
+        String::from_utf8_lossy(&encoded)
+    );
+}
+
+#[test]
+fn test_encode_request_origin_form_path_containing_scheme_separator_ok() {
+    // origin-form の path に "://" を含んでも absolute-form と誤判定しない
+    let req = Request::new(Method::GET, "/path/https://example.org/next")
+        .expect("エンコードは成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Host"), "example.com")
+        .expect("エンコードは成功するはず (実装バグ)");
+    let encoded = encode_request(&req).expect("エンコードは成功するはず (実装バグ)");
+    assert!(
+        encoded.starts_with(b"GET /path/https://example.org/next HTTP/1.1\r\n"),
+        "request-target が origin-form として出力されていない: {:?}",
+        String::from_utf8_lossy(&encoded)
+    );
+}
+
+#[test]
+fn test_encode_request_absolute_form_query_containing_scheme_separator_ok() {
+    // absolute-form の query に "://" を含む場合も Host と authority が一致すれば受理する
+    let req = Request::new(
+        Method::GET,
+        "http://example.com/path?next=https://example.org/",
+    )
+    .expect("エンコードは成功するはず (実装バグ)")
+    .header(HeaderName::from_static(b"Host"), "example.com")
+    .expect("エンコードは成功するはず (実装バグ)");
+    let result = encode_request(&req);
+    assert!(
+        result.is_ok(),
+        "absolute-form の query に :// を含むリクエストが受理されない: {:?}",
+        result
+    );
+}
+
+#[test]
 fn test_encode_request_empty_host_ok() {
     // 空の Host ヘッダーは許可 (RFC 9112 Section 3.2)
     let req = Request::new(Method::GET, "/")
@@ -1081,6 +1129,106 @@ fn test_encode_request_authority_less_uri_empty_host_ok() {
         .expect("エンコードは成功するはず (実装バグ)");
     let result = encode_request(&req);
     assert!(result.is_ok());
+}
+
+#[test]
+fn test_encode_request_authority_less_uri_with_scheme_separator_in_path_error() {
+    // authority を持たない absolute-URI の path 内の "://" は authority ではない
+    let req = Request::new(Method::GET, "urn:example://foo")
+        .expect("エンコードは成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Host"), "example.com")
+        .expect("エンコードは成功するはず (実装バグ)");
+    let result = encode_request(&req);
+    assert!(
+        matches!(
+            result,
+            Err(EncodeError::NonEmptyHostWithoutAuthority { .. })
+        ),
+        "authority がない absolute-URI に非空 Host が受理された: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_encode_request_authority_less_uri_with_scheme_separator_in_path_empty_host_ok() {
+    // authority を持たない absolute-URI の path 内の "://" は authority ではない
+    let req = Request::new(Method::GET, "urn:example://foo")
+        .expect("エンコードは成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Host"), "")
+        .expect("エンコードは成功するはず (実装バグ)");
+    let result = encode_request(&req);
+    assert!(
+        result.is_ok(),
+        "authority がない absolute-URI に空 Host が受理されない: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_encode_request_empty_authority_uri_non_empty_host_error() {
+    // scheme 直後が "//" でも authority が空なら Host は空でなければならない
+    let req = Request::new(Method::GET, "foo:///path")
+        .expect("エンコードは成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Host"), "example.com")
+        .expect("エンコードは成功するはず (実装バグ)");
+    let result = encode_request(&req);
+    assert!(
+        matches!(
+            result,
+            Err(EncodeError::NonEmptyHostWithoutAuthority { .. })
+        ),
+        "空 authority の absolute-URI に非空 Host が受理された: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_encode_request_scheme_less_double_slash_error() {
+    // scheme を持たない "://" を含む request-target は absolute-form ではない
+    let req = Request::new(Method::GET, "foo/bar://baz")
+        .expect("エンコードは成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Host"), "")
+        .expect("エンコードは成功するはず (実装バグ)");
+    let result = encode_request(&req);
+    assert!(
+        matches!(
+            result,
+            Err(EncodeError::InvalidRequestTarget { .. })
+                | Err(EncodeError::InvalidRequestTargetForm { .. })
+        ),
+        "scheme を持たない :// 付き request-target が受理された: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_encode_request_userinfo_only_authority_non_empty_host_error() {
+    // userinfo のみの authority では Host は空でなければならない
+    let req = Request::new(Method::GET, "foo://user@/path")
+        .expect("エンコードは成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Host"), "example.com")
+        .expect("エンコードは成功するはず (実装バグ)");
+    let result = encode_request(&req);
+    assert!(
+        matches!(result, Err(EncodeError::HostAuthorityMismatch { .. })),
+        "userinfo のみの authority に非空 Host が受理された: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_encode_request_userinfo_only_authority_empty_host_ok() {
+    // userinfo のみの authority では Host が空なら受理する
+    let req = Request::new(Method::GET, "foo://user@/path")
+        .expect("エンコードは成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Host"), "")
+        .expect("エンコードは成功するはず (実装バグ)");
+    let result = encode_request(&req);
+    assert!(
+        result.is_ok(),
+        "userinfo のみの authority に空 Host が受理されない: {:?}",
+        result
+    );
 }
 
 // ========================================

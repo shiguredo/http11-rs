@@ -17,6 +17,7 @@ use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use rustls_platform_verifier::ConfigVerifierExt;
 use shiguredo_http11::upgrade::Upgrade;
+use shiguredo_http11::uri::Uri;
 use shiguredo_http11::{
     BodyKind, BodyProgress, DecoderLimits, HeaderName, HttpHead, Request, RequestDecoder, Response,
     ResponseDecoder, ResponseHead, StatusCode, encode_chunk, encode_request_headers,
@@ -73,7 +74,8 @@ type UpstreamKey = (Scheme, String, u16);
 /// - `https://host[:port][/path][?query]`
 /// - IPv6 リテラルは `[host]` 形式 (例: `https://[::1]:8443/`)
 ///
-/// path / query 部は無視する (本サンプルではクライアントの URL をそのまま転送する)。
+/// path / query 部は upstream への接続に使用しない (クライアントの request-target は
+/// リクエストごとに上流へ転送する)。
 fn parse_upstream_url(url: &str) -> Result<UpstreamUrl, Box<dyn std::error::Error>> {
     let uri = shiguredo_http11::uri::Uri::parse(url)?;
     let scheme = match uri.scheme().map(|s| s.to_ascii_lowercase()).as_deref() {
@@ -441,6 +443,37 @@ fn is_upgrade_request(version: &str, headers: &[(HeaderName, String)]) -> bool {
     has_upgrade_token && has_upgrade_header
 }
 
+/// 上流へ送る request-target の形式を変換する
+///
+/// http/https の absolute-form は origin-form に変換する (RFC 9112 Section 3.2.1 / 3.2.2)。
+/// OPTIONS の absolute-form で path が空かつ query がない場合は `*` に変換する
+/// (RFC 9112 Section 3.2.4)。origin-form、asterisk-form、その他のスキーム、
+/// authority または host を持たない absolute-form、`Uri::parse` できない入力、fragment を含む
+/// 入力はそのまま返す。RFC 9110 Section 9.1: メソッドトークンは case-sensitive のため
+/// OPTIONS は完全一致で判定する。
+/// 将来 RFC が改訂されて request-target の扱いが変更される可能性がある。
+fn upstream_request_target(method: &str, target: &str) -> String {
+    if target.starts_with('/') || target == "*" {
+        return target.to_string();
+    }
+    let Ok(uri) = Uri::parse(target) else {
+        return target.to_string();
+    };
+    let Some(scheme) = uri.scheme() else {
+        return target.to_string();
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return target.to_string();
+    }
+    if uri.host().is_none_or(|host| host.is_empty()) || uri.fragment().is_some() {
+        return target.to_string();
+    }
+    if method == "OPTIONS" && uri.path().is_empty() && uri.query().is_none() {
+        return "*".to_string();
+    }
+    uri.origin_form()
+}
+
 /// CTRL+C (SIGINT) または SIGTERM (Unix) を待ち受ける
 ///
 /// RFC 9112 Section 9.5: graceful close を意図する server はシグナルを監視し
@@ -786,7 +819,12 @@ async fn handle_client(
     // 全フィールドを消費して取り出す
     // version は転送せず HTTP/1.1 固定 (RFC 9112 Section 2.3: 仲介者は自身の HTTP-version を送信 MUST)
     let (method, uri, _version, headers) = req_head.into_parts();
-    let mut upstream_request = Request::new(method, uri)?;
+    // RFC 9112 Section 3.2.2: Host は request-target の authority と一致させる必要がある。
+    // 本プロキシは gateway として upstream の Host へ差し替える (RFC 9110 Section 3.7) ため、
+    // absolute-form の request-target は origin-form に変換して HostAuthorityMismatch を
+    // 防ぐ。OPTIONS で path が空かつ query がない場合は `*` にする。
+    let upstream_target = upstream_request_target(method.as_str(), &uri);
+    let mut upstream_request = Request::new(method, upstream_target)?;
 
     // ヘッダーをコピー (hop-by-hop ヘッダー、Host、Content-Length は除外)
     // Content-Length は Transfer-Encoding 除外後に不整合が生じる可能性があるため除外し、
@@ -1400,5 +1438,109 @@ mod tests {
             (HeaderName::from_static(b"Upgrade"), String::new()),
         ];
         assert!(!is_upgrade_request("HTTP/1.1", &empty_upgrade));
+    }
+
+    /// http/https の absolute-form を origin-form へ変換する
+    #[test]
+    fn test_upstream_request_target_converts_absolute_form() {
+        // query 付きの http absolute-form は path + query の origin-form になる
+        assert_eq!(
+            upstream_request_target("GET", "http://example.com/path?query=1"),
+            "/path?query=1"
+        );
+        // https の absolute-form も origin-form になる
+        assert_eq!(
+            upstream_request_target("GET", "https://example.com/a/b"),
+            "/a/b"
+        );
+        // scheme が大文字でも case-insensitive に判定する
+        assert_eq!(
+            upstream_request_target("GET", "HTTP://EXAMPLE.COM/path"),
+            "/path"
+        );
+        // path がない absolute-form は origin-form の "/" になる
+        assert_eq!(upstream_request_target("GET", "http://example.com"), "/");
+    }
+
+    /// OPTIONS の absolute-form を asterisk-form または origin-form へ変換する
+    #[test]
+    fn test_upstream_request_target_converts_options_asterisk() {
+        // path が空かつ query がない場合は asterisk-form の "*" になる
+        assert_eq!(
+            upstream_request_target("OPTIONS", "http://example.com"),
+            "*"
+        );
+        // query がある場合は "*" にせず origin-form の query 付き "/" にする
+        assert_eq!(
+            upstream_request_target("OPTIONS", "http://example.com?query=1"),
+            "/?query=1"
+        );
+        // path がある場合は通常の origin-form になる
+        assert_eq!(
+            upstream_request_target("OPTIONS", "http://example.com/path"),
+            "/path"
+        );
+    }
+
+    /// origin-form と asterisk-form はそのまま維持する
+    #[test]
+    fn test_upstream_request_target_keeps_origin_and_asterisk_form() {
+        // origin-form の path と query は変換しない
+        assert_eq!(
+            upstream_request_target("GET", "/path?query=1"),
+            "/path?query=1"
+        );
+        // asterisk-form は変換しない
+        assert_eq!(upstream_request_target("OPTIONS", "*"), "*");
+    }
+
+    /// 変換対象外の absolute-form と不正な入力はそのまま返す
+    #[test]
+    fn test_upstream_request_target_keeps_unsupported_absolute_form() {
+        // http/https 以外のスキームは変換しない
+        assert_eq!(
+            upstream_request_target("GET", "urn:isbn:9784873119038"),
+            "urn:isbn:9784873119038"
+        );
+        // authority がない absolute-form は変換しない
+        assert_eq!(
+            upstream_request_target("GET", "http:/missing-authority"),
+            "http:/missing-authority"
+        );
+        // authority が空の absolute-form は変換しない
+        assert_eq!(
+            upstream_request_target("GET", "http:///empty-authority"),
+            "http:///empty-authority"
+        );
+        // fragment を含む入力は変換しない
+        assert_eq!(
+            upstream_request_target("GET", "http://example.com/path#frag"),
+            "http://example.com/path#frag"
+        );
+    }
+
+    /// absolute-form の変換結果が upstream の Host ヘッダーでエンコードできる
+    #[test]
+    fn test_normalized_absolute_form_encodes_with_upstream_host() {
+        let target = upstream_request_target("GET", "http://example.com/path");
+        let request = Request::new("GET", target)
+            .expect("リクエストの構築は成功するはず (実装バグ)")
+            .header("Host", "upstream.example:8080")
+            .expect("Host ヘッダーの設定は成功するはず (実装バグ)");
+        let bytes = request
+            .encode()
+            .expect("リクエストのエンコードは成功するはず (実装バグ)");
+        assert!(
+            bytes.starts_with(b"GET /path HTTP/1.1\r\n"),
+            "absolute-form が origin-form に変換されていない: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            bytes
+                .windows(b"Host: upstream.example:8080\r\n".len())
+                .any(|w| w == b"Host: upstream.example:8080\r\n"),
+            "upstream の Host ヘッダーが出力されていない: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
     }
 }

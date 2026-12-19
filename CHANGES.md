@@ -70,6 +70,9 @@
   - `take_remaining()` で待機状態の残留バッファを破棄した場合は EOF をクリアする
   - `is_close_delimited()` は未消費データが残る間 `true` を維持する
   - @voluntas
+- [FIX] origin-form の path / query に `://` を含む request-target が absolute-form と誤判定されるのを修正する
+  - authority を持たない absolute-form の Host 検証も URI の authority の有無で判定する
+  - @voluntas
 
 ### misc
 
@@ -127,6 +130,9 @@
   - 101 のヘッダーと同時に受信した上流のデータは、101 ヘッダー送信後に下流へ転送する
   - HTTP/1.0 の Upgrade ヘッダーと有効な protocol を含まない Upgrade ヘッダーは Upgrade 要求として扱わない
   - 結合テスト用に待受ポートを `LISTENING_PORT=<port>` として stdout に出力し、tracing を stderr に出力する
+  - @voluntas
+- [FIX] `examples/http11_reverse_proxy` が absolute-form のリクエストを上流へ転送できるようにする
+  - http/https の absolute-form を origin-form に変換し、OPTIONS で path が空かつ query がない absolute-form は `*` にする
   - @voluntas
 
 ## 2026.6.1
