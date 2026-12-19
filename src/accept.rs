@@ -36,7 +36,7 @@ pub enum AcceptError {
     InvalidMediaRange,
     /// 不正なトークン
     InvalidToken,
-    /// 不正なパラメータ (qdtext / quoted-pair の文字種違反を含む)
+    /// 不正なパラメータ (パラメータ名の token 違反や qdtext / quoted-pair の文字種違反を含む)
     InvalidParameter,
     /// quoted-string の閉じ DQUOTE が見つからない (RFC 9110 Section 5.6.4)
     UnterminatedQuote,
@@ -436,7 +436,19 @@ fn parse_media_range_item(input: &str) -> Result<MediaRange, AcceptError> {
             continue;
         }
         let (name, value) = param.split_once('=').ok_or(AcceptError::InvalidParameter)?;
-        let name = trim_ows(name).to_ascii_lowercase();
+        let name = trim_ows(name);
+        // RFC 9110 Section 12.5.1 の media-range が参照する parameters
+        // (RFC 9110 Section 5.6.6) では parameter-name = token
+        // (RFC 9110 Section 5.6.2) であり、空文字列も不正になる。
+        // 本検証は本リリース時点の RFC 9110 に基づく。
+        // 将来の RFC 改訂や erratum で token の ABNF が変更される可能性がある。
+        // 検証しないまま parameters へ格納すると Display が名前をそのまま出力するため、
+        // CR/LF はヘッダー注入 (CWE-113)、DQUOTE は引用符構造を壊し、HTAB が
+        // tchar 外の OWS としてパラメータ名に混入すると解釈差を生む経路になる。
+        if !is_valid_token(name) {
+            return Err(AcceptError::InvalidParameter);
+        }
+        let name = name.to_ascii_lowercase();
         let value = parse_param_value(value)?;
 
         if name == "q" {
