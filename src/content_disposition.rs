@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::validate::{
-    escape_quotes, is_qdtext_char, is_quoted_pair_char, is_valid_token, trim_ows,
+    escape_quotes, from_hex_char, is_qdtext_char, is_quoted_pair_char, is_valid_token, trim_ows,
 };
 
 /// Content-Disposition パースエラー
@@ -474,23 +474,30 @@ fn parse_ext_value(value: &str) -> Result<String, ContentDispositionError> {
 /// パーセントデコード
 fn percent_decode(s: &str) -> Result<String, ContentDispositionError> {
     let mut bytes = Vec::new();
-    let mut chars = s.chars();
+    let mut iter = s.bytes();
 
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            if hex.len() != 2 {
-                return Err(ContentDispositionError::InvalidExtValue);
-            }
-            let byte = u8::from_str_radix(&hex, 16)
-                .map_err(|_| ContentDispositionError::InvalidExtValue)?;
+    while let Some(byte) = iter.next() {
+        if byte == b'%' {
+            // RFC 8187 Section 3.2.1: pct-encoded = "%" HEXDIG HEXDIG (RFC 3986 Section 2.1)。
+            // 本検証は本リリース時点の RFC 8187 / RFC 3986 に基づく。
+            // 将来の RFC 改訂や erratum で HEXDIG や ABNF が変更される可能性がある。
+            // u8::from_str_radix は先頭の "+" を受理するため使わない。
+            let high = iter
+                .next()
+                .ok_or(ContentDispositionError::InvalidExtValue)?;
+            let low = iter
+                .next()
+                .ok_or(ContentDispositionError::InvalidExtValue)?;
+            let high = from_hex_char(high).ok_or(ContentDispositionError::InvalidExtValue)?;
+            let low = from_hex_char(low).ok_or(ContentDispositionError::InvalidExtValue)?;
+            let byte = (high << 4) | low;
             bytes.push(byte);
         } else {
-            // RFC 8187 Section 3.2: パーセントエンコード以外は attr-char のみ許可
-            if !c.is_ascii() || !is_attr_char(c as u8) {
+            // RFC 8187 Section 3.2.1: パーセントエンコード以外は attr-char のみ許可
+            if !is_attr_char(byte) {
                 return Err(ContentDispositionError::InvalidExtValue);
             }
-            bytes.push(c as u8);
+            bytes.push(byte);
         }
     }
 
@@ -511,7 +518,10 @@ fn encode_ext_value(s: &str) -> String {
     result
 }
 
-/// RFC 8187 attr-char
+/// RFC 8187 Section 3.2.1 の attr-char
+///
+/// 本実装は本リリース時点の RFC 8187 に基づく。将来の RFC 改訂や erratum で
+/// attr-char の ABNF が変更される可能性がある。
 fn is_attr_char(b: u8) -> bool {
     matches!(b,
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' |
