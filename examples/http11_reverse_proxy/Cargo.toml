@@ -61,3 +61,11 @@ features = [
   # 暗号ライブラリバックエンド
   "aws_lc_rs",
 ]
+
+# 子プロセスの非同期管理 (結合テストでの reverse proxy 起動用)
+[dev-dependencies.tokio]
+version = "1.54"
+features = [
+  # 子プロセスの非同期管理
+  "process",
+]

@@ -5,6 +5,7 @@
 //!   curl http://localhost:8888/
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -15,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use rustls_platform_verifier::ConfigVerifierExt;
+use shiguredo_http11::upgrade::Upgrade;
 use shiguredo_http11::{
     BodyKind, BodyProgress, DecoderLimits, HeaderName, HttpHead, Request, RequestDecoder, Response,
     ResponseDecoder, ResponseHead, StatusCode, encode_chunk, encode_request_headers,
@@ -417,7 +419,12 @@ fn has_expect_100_continue(headers: &[(HeaderName, String)]) -> bool {
 /// Upgrade リクエストか判定する。
 ///
 /// RFC 9110 Section 7.8: `Connection: upgrade` と `Upgrade` の両方が必要。
-fn is_upgrade_request(headers: &[(HeaderName, String)]) -> bool {
+/// HTTP/1.0 リクエストの Upgrade ヘッダーは MUST ignore する。
+/// Upgrade ヘッダーの値に有効な protocol が 1 つ以上含まれることも必要。
+fn is_upgrade_request(version: &str, headers: &[(HeaderName, String)]) -> bool {
+    if version != "HTTP/1.1" {
+        return false;
+    }
     let has_upgrade_token =
         headers
             .iter()
@@ -427,7 +434,10 @@ fn is_upgrade_request(headers: &[(HeaderName, String)]) -> bool {
                     .split(',')
                     .any(|token| trim_ows(token).eq_ignore_ascii_case("upgrade"))
             });
-    let has_upgrade_header = headers.iter().any(|(name, _)| name == "Upgrade");
+    let has_upgrade_header = headers.iter().any(|(name, value)| {
+        name == "Upgrade"
+            && Upgrade::parse(value).is_ok_and(|upgrade| !upgrade.protocols().is_empty())
+    });
     has_upgrade_token && has_upgrade_header
 }
 
@@ -509,7 +519,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // tracing の初期化
+    // tracing は stderr に出す。stdout はテストハーネスが parse する
+    // LISTENING_PORT=<port> 出力専用にしてログとの混在を避ける
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_max_level(if debug {
             tracing::Level::DEBUG
         } else {
@@ -553,8 +566,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         debug!("Cleanup task stopped");
     });
 
-    let addr = format!("0.0.0.0:{}", port);
-    let listener = TcpListener::bind(&addr).await?;
+    let bind_addr = format!("0.0.0.0:{}", port);
+    let listener = TcpListener::bind(&bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    println!("LISTENING_PORT={}", local_addr.port());
+    std::io::stdout().flush().expect("stdout flush failed");
+    let addr = local_addr.to_string();
 
     info!(addr = %addr, upstream = %upstream_url, "Reverse proxy listening");
     info!(
@@ -753,7 +770,18 @@ async fn handle_client(
         })
         .collect();
 
-    let is_upgrade = is_upgrade_request(req_head.headers());
+    let is_upgrade = is_upgrade_request(req_head.version(), req_head.headers());
+
+    // RFC 9110 Section 7.8 / RFC 9931 Section 4.1: Upgrade の早期プロトコルデータは
+    // 101 を受信するまで上流へ送らない。上流が Upgrade を拒否した場合に早期データが
+    // 次の HTTP リクエストとして解釈される Request Smuggling を防ぐ本プロキシの
+    // 防御設計である。101 を受信した場合のみ、101 ヘッダー転送後に上流へ送る。
+    // 将来 RFC が改訂されて Upgrade の早期データの扱いが変更される可能性がある。
+    let client_early_data = if is_upgrade {
+        decoder.take_remaining()
+    } else {
+        Vec::new()
+    };
 
     // 全フィールドを消費して取り出す
     // version は転送せず HTTP/1.1 固定 (RFC 9112 Section 2.3: 仲介者は自身の HTTP-version を送信 MUST)
@@ -839,6 +867,7 @@ async fn handle_client(
     let result = stream_upstream_response_pooled(
         &mut socket,
         &request_bytes,
+        &client_early_data,
         &request_method,
         upstream,
         pool.clone(),
@@ -857,6 +886,7 @@ async fn handle_client(
 async fn stream_upstream_response_pooled(
     downstream: &mut TcpStream,
     request_bytes: &[u8],
+    client_early_data: &[u8],
     request_method: &str,
     upstream: &UpstreamUrl,
     pool: SharedPool,
@@ -903,9 +933,14 @@ async fn stream_upstream_response_pooled(
     );
 
     // リクエスト送信とレスポンス受信
-    let result =
-        stream_response_on_connection(downstream, request_bytes, request_method, &mut conn.stream)
-            .await;
+    let result = stream_response_on_connection(
+        downstream,
+        request_bytes,
+        client_early_data,
+        request_method,
+        &mut conn.stream,
+    )
+    .await;
 
     // 接続を再利用するかどうかを判定
     let should_reuse = match &result {
@@ -963,6 +998,7 @@ async fn forward_informational_response(
 async fn stream_response_on_connection(
     downstream: &mut TcpStream,
     request_bytes: &[u8],
+    client_early_data: &[u8],
     method: &str,
     upstream: &mut UpstreamStream,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
@@ -997,9 +1033,28 @@ async fn stream_response_on_connection(
                 let is_101 = head.status_code() == 101;
                 forward_informational_response(&mut downstream, &head, is_101).await?;
                 if is_101 {
-                    // 101 Switching Protocols の後は HTTP ではなくトンネル。
-                    // 残りのバイトを双方向に転送し、HTTP 接続としては再利用しない。
+                    // RFC 9110 Section 7.8: 101 Switching Protocols の後は HTTP ではなく
+                    // トンネルになる。101 ヘッダーと同時に受信したバッファ済みデータを
+                    // ダウンストリームへ転送し、101 受信まで保持したクライアントの早期
+                    // データを上流へ転送してから、残りのバイトを双方向に転送する。
+                    // 将来 RFC が改訂されて Upgrade の取り扱いが変更される可能性がある。
+                    let leftover = decoder.take_remaining();
+                    if !leftover.is_empty() {
+                        debug!(
+                            bytes = leftover.len(),
+                            "Drained response decoder leftover bytes"
+                        );
+                        downstream.write_all(&leftover).await?;
+                    }
                     downstream.flush().await?;
+                    if !client_early_data.is_empty() {
+                        debug!(
+                            bytes = client_early_data.len(),
+                            "Forwarding client early data to upstream"
+                        );
+                        upstream.write_all(client_early_data).await?;
+                        upstream.flush().await?;
+                    }
                     tokio::io::copy_bidirectional(downstream.get_mut(), upstream).await?;
                     return Ok(false);
                 }
@@ -1334,6 +1389,16 @@ mod tests {
             (HeaderName::from_static(b"Upgrade"), "websocket".to_string()),
         ];
         assert!(has_expect_100_continue(&headers));
-        assert!(is_upgrade_request(&headers));
+        assert!(is_upgrade_request("HTTP/1.1", &headers));
+        assert!(!is_upgrade_request("HTTP/1.0", &headers));
+
+        let empty_upgrade = vec![
+            (
+                HeaderName::from_static(b"Connection"),
+                "Upgrade".to_string(),
+            ),
+            (HeaderName::from_static(b"Upgrade"), String::new()),
+        ];
+        assert!(!is_upgrade_request("HTTP/1.1", &empty_upgrade));
     }
 }

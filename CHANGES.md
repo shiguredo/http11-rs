@@ -122,6 +122,12 @@
   - `encode_response` 側と同じ条件 (ボディが空のときのみ検証スキップ) に統一する
   - リバースプロキシの例で発生していた Content-Length 不一致エラーを解消する
   - @voluntas
+- [FIX] `examples/http11_reverse_proxy` の Upgrade 101 で早期プロトコルデータが欠落するのを修正する
+  - クライアントの早期データは 101 を受信するまで保持し、101 ヘッダー転送後に上流へ送る
+  - 101 のヘッダーと同時に受信した上流のデータは、101 ヘッダー送信後に下流へ転送する
+  - HTTP/1.0 の Upgrade ヘッダーと有効な protocol を含まない Upgrade ヘッダーは Upgrade 要求として扱わない
+  - 結合テスト用に待受ポートを `LISTENING_PORT=<port>` として stdout に出力し、tracing を stderr に出力する
+  - @voluntas
 
 ## 2026.6.1
 
