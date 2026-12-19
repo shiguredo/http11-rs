@@ -33,6 +33,8 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 
+use crate::validate::from_hex_char;
+
 /// URI パースエラー
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UriError {
@@ -292,15 +294,6 @@ pub fn percent_decode_bytes(input: &str) -> Result<Vec<u8>, UriError> {
     }
 
     Ok(result)
-}
-
-fn from_hex_char(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    }
 }
 
 /// パース済み URI

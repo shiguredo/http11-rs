@@ -120,6 +120,66 @@ fn test_content_disposition_invalid_utf8_sequence() {
     ));
 }
 
+#[test]
+fn test_content_disposition_ext_value_rejects_non_hex_percent_encoding() {
+    // RFC 8187 Section 3.2.1: pct-encoded は "%" HEXDIG HEXDIG のみ
+    // from_str_radix が受理する先頭の "+" を拒否する
+    let result = ContentDisposition::parse("attachment; filename*=UTF-8''%+A");
+    assert!(
+        matches!(result, Err(ContentDispositionError::InvalidExtValue)),
+        "%+A は InvalidExtValue であるべき: {:?}",
+        result
+    );
+
+    // "+" や "-" を含むパーセント表記を拒否する
+    let result = ContentDisposition::parse("attachment; filename*=UTF-8''%+1");
+    assert!(
+        matches!(result, Err(ContentDispositionError::InvalidExtValue)),
+        "%+1 は InvalidExtValue であるべき: {:?}",
+        result
+    );
+    let result = ContentDisposition::parse("attachment; filename*=UTF-8''%-A");
+    assert!(
+        matches!(result, Err(ContentDispositionError::InvalidExtValue)),
+        "%-A は InvalidExtValue であるべき: {:?}",
+        result
+    );
+
+    // high / low の各ニブルがそれぞれ HEXDIG であることを検証する
+    let result = ContentDisposition::parse("attachment; filename*=UTF-8''%G0");
+    assert!(
+        matches!(result, Err(ContentDispositionError::InvalidExtValue)),
+        "%G0 は InvalidExtValue であるべき: {:?}",
+        result
+    );
+    let result = ContentDisposition::parse("attachment; filename*=UTF-8''%0G");
+    assert!(
+        matches!(result, Err(ContentDispositionError::InvalidExtValue)),
+        "%0G は InvalidExtValue であるべき: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_content_disposition_ext_value_rejects_raw_non_ascii() {
+    // 生の非 ASCII 文字は attr-char ではないため拒否する
+    let result = ContentDisposition::parse("attachment; filename*=UTF-8''日本語");
+    assert!(
+        matches!(result, Err(ContentDispositionError::InvalidExtValue)),
+        "生の非 ASCII 文字は InvalidExtValue であるべき: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_content_disposition_ext_value_accepts_lowercase_hex() {
+    // RFC 3986 Section 2.1 は大文字と小文字の十六進を等価とし、
+    // RFC 8187 Section 3.2.3 は受信側が双方を理解することを求める
+    let cd = ContentDisposition::parse("attachment; filename*=UTF-8''%e6%97%a5.txt")
+        .expect("Content-Disposition のパースは成功するはず (実装バグ)");
+    assert_eq!(cd.filename(), Some("日.txt"));
+}
+
 // ========================================
 // エスケープ処理のテスト
 // ========================================

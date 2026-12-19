@@ -31,6 +31,19 @@ pub(crate) fn is_valid_token(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(is_token_char)
 }
 
+/// ASCII 16 進 1 文字を数値に変換 (RFC 3986 Section 2.1 の HEXDIG)
+///
+/// 本実装は本リリース時点の RFC 3986 に基づく。将来の RFC 改訂や erratum で
+/// HEXDIG が変更される可能性がある。
+pub(crate) fn from_hex_char(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    }
+}
+
 /// ヘッダー値に許可される文字か確認 (RFC 9110 Section 5.5)
 ///
 /// field-value = *field-content
@@ -484,7 +497,7 @@ pub(crate) fn is_valid_language_tag(tag: &str) -> bool {
 }
 
 // validate モジュールは `pub(crate)` で外部 integration test (tests/) から参照不可。
-// このためインラインテストとして配置する。CLAUDE.md:93 の「単体テストは tests/test_<module>.rs」
+// このためインラインテストとして配置する。単体テストを tests/test_<module>.rs に置く
 // 規約は public モジュールが対象であり、本モジュールは対象外。
 #[cfg(test)]
 mod tests {

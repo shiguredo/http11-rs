@@ -61,6 +61,8 @@
   - @voluntas
 - [FIX] Accept のパラメータ名検証不足によるヘッダー注入を修正する
   - @voluntas
+- [FIX] Content-Disposition の filename* のパーセントデコードが不正な 16 進表記を受理するのを修正する
+  - @voluntas
 
 ### misc
 
