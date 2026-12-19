@@ -1,4 +1,4 @@
-//! 圧縮ユーティリティ関数 (gzip, br, zstd)
+//! 圧縮ユーティリティ関数 (gzip, deflate, zstd)
 //!
 //! Accept-Encoding ヘッダーからの圧縮方式選択と一括圧縮を提供する。
 
@@ -18,12 +18,12 @@ pub enum EncodingChoice {
 /// Accept-Encoding ヘッダーから最適な圧縮方式を選択
 ///
 /// RFC 9110 Section 12.5.3 に従い、quality value、`identity`、`*` を
-/// 考慮する。優先順位は q 値が高い順、同じなら zstd > br > gzip の順。
+/// 考慮する。優先順位は q 値が高い順、同じなら zstd > gzip > deflate の順。
 pub fn select_encoding(accept_encoding: &str) -> EncodingChoice {
     // 明示的に指定された coding の q 値 (0..=1000)
     let mut zstd_q: Option<u16> = None;
-    let mut br_q: Option<u16> = None;
     let mut gzip_q: Option<u16> = None;
+    let mut deflate_q: Option<u16> = None;
     let mut identity_q: Option<u16> = None;
     let mut star_q: Option<u16> = None;
 
@@ -51,8 +51,8 @@ pub fn select_encoding(accept_encoding: &str) -> EncodingChoice {
 
         match coding.as_str() {
             "zstd" => zstd_q = Some(q),
-            "br" => br_q = Some(q),
             "gzip" | "x-gzip" => gzip_q = Some(q),
+            "deflate" => deflate_q = Some(q),
             "identity" => identity_q = Some(q),
             "*" => star_q = Some(q),
             _ => {}
@@ -64,12 +64,16 @@ pub fn select_encoding(accept_encoding: &str) -> EncodingChoice {
         explicit.unwrap_or_else(|| star.unwrap_or(0))
     };
     let zstd = q_for(zstd_q, star_q);
-    let br = q_for(br_q, star_q);
     let gzip = q_for(gzip_q, star_q);
+    let deflate = q_for(deflate_q, star_q);
 
     // q > 0 の中で最も優先度の高い coding を選ぶ。
     let mut best: Option<(&'static str, u16, u8)> = None;
-    for (encoding, q, priority) in [("zstd", zstd, 3u8), ("br", br, 2u8), ("gzip", gzip, 1u8)] {
+    for (encoding, q, priority) in [
+        ("zstd", zstd, 3u8),
+        ("gzip", gzip, 2u8),
+        ("deflate", deflate, 1u8),
+    ] {
         if q == 0 {
             continue;
         }
@@ -117,8 +121,8 @@ fn parse_qvalue(value: &str) -> u16 {
 pub fn encoding_header(encoding: &str) -> &'static str {
     match encoding {
         "zstd" => "zstd",
-        "br" => "br",
         "gzip" | "x-gzip" => "gzip",
+        "deflate" => "deflate",
         _ => "identity",
     }
 }
@@ -129,18 +133,11 @@ pub fn compress_body(data: &[u8], encoding: &str) -> Result<Vec<u8>, Compression
         "gzip" => {
             noflate::gzip::compress(data).map_err(|e| CompressionError::Internal(e.to_string()))
         }
-        "br" => {
-            use std::io::Write;
-            let mut compressed = Vec::new();
-            {
-                let mut encoder = brotli::CompressorWriter::new(&mut compressed, 4096, 4, 22);
-                encoder
-                    .write_all(data)
-                    .map_err(|e| CompressionError::Internal(e.to_string()))?;
-            }
-            Ok(compressed)
+        "deflate" => {
+            noflate::zlib::compress(data).map_err(|e| CompressionError::Internal(e.to_string()))
         }
-        "zstd" => zstd::encode_all(data, 3).map_err(|e| CompressionError::Internal(e.to_string())),
+        "zstd" => shiguredo_zstd::encoder::encode(data)
+            .map_err(|e| CompressionError::Internal(e.to_string())),
         _ => Ok(data.to_vec()),
     }
 }
@@ -180,12 +177,54 @@ mod tests {
     #[test]
     fn test_select_encoding_priority() {
         assert_eq!(
-            select_encoding("br;q=0.5, gzip;q=0.8"),
+            select_encoding("deflate;q=0.5, gzip;q=0.8"),
             EncodingChoice::Encoding("gzip")
         );
         assert_eq!(
-            select_encoding("zstd;q=0.5, br;q=0.5"),
+            select_encoding("zstd;q=0.5, deflate;q=0.5"),
             EncodingChoice::Encoding("zstd")
+        );
+    }
+
+    #[test]
+    fn test_select_encoding_deflate() {
+        assert_eq!(
+            select_encoding("deflate"),
+            EncodingChoice::Encoding("deflate")
+        );
+        assert_eq!(
+            select_encoding("gzip;q=0.5, deflate;q=0.8"),
+            EncodingChoice::Encoding("deflate")
+        );
+        assert_eq!(
+            select_encoding("gzip, deflate"),
+            EncodingChoice::Encoding("gzip")
+        );
+    }
+}
+
+#[cfg(test)]
+mod compression_roundtrip_tests {
+    use super::*;
+
+    #[test]
+    fn test_compress_body_roundtrip() {
+        let original = b"gzip deflate zstd compression roundtrip ".repeat(100);
+        let gzip = compress_body(&original, "gzip").expect("gzip の圧縮は成功するはず (実装バグ)");
+        assert_eq!(
+            noflate::gzip::decompress(&gzip).expect("gzip の展開は成功するはず (実装バグ)"),
+            original
+        );
+        let deflate =
+            compress_body(&original, "deflate").expect("deflate の圧縮は成功するはず (実装バグ)");
+        assert_eq!(
+            noflate::zlib::decompress(&deflate).expect("deflate の展開は成功するはず (実装バグ)"),
+            original
+        );
+        let zstd = compress_body(&original, "zstd").expect("zstd の圧縮は成功するはず (実装バグ)");
+        assert_eq!(
+            shiguredo_zstd::decoder::decode(&zstd).expect("zstd の展開は成功するはず (実装バグ)"),
+            original
         );
     }
 }

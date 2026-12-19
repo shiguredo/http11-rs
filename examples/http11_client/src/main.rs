@@ -5,7 +5,7 @@
 //!   cargo run -p http11_client -- http://httpbin.org/get
 //!
 //! 圧縮対応:
-//!   Accept-Encoding ヘッダーで gzip, br, zstd を要求し、
+//!   Accept-Encoding ヘッダーで gzip, deflate, zstd を要求し、
 //!   Content-Encoding ヘッダーに基づいてレスポンスボディを **ストリーミング展開** する。
 //!   展開器の本体は `shiguredo_tokio_http11::client::decompressor` (Decompressor トレイト実装) で、
 //!   `src/transport.rs` で peek_body() / consume_body() と組み合わせて駆動する。

@@ -19,12 +19,10 @@ tracing = "0.1"
 # ログのフォーマットとサブスクライバ
 tracing-subscriber = "0.3"
 
-# Brotli 圧縮
-brotli = "9.1"
 # gzip / DEFLATE 圧縮
 noflate = "0.1"
 # Zstd 圧縮
-zstd = "0.14"
+shiguredo_zstd = "2026.1"
 
 # TLS 実装
 [dependencies.rustls]

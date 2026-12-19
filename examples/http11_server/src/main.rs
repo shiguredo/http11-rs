@@ -12,8 +12,8 @@
 //!     -subj "/CN=localhost"
 //!
 //! 圧縮対応:
-//!   クライアントの Accept-Encoding ヘッダーに基づいて gzip, br, zstd で圧縮します。
-//!   優先順位: zstd > br > gzip
+//!   クライアントの Accept-Encoding ヘッダーに基づいて gzip, deflate, zstd で圧縮します。
+//!   優先順位: zstd > gzip > deflate
 //!
 //! ストリーミング API:
 //!   このサンプルは decode() 一括 API ではなく、

@@ -16,12 +16,10 @@ rustls-platform-verifier = "0.7"
 # ログ出力
 tracing = "0.1"
 
-# Brotli 圧縮展開
-brotli = "9.1"
 # gzip / DEFLATE 圧縮展開
 noflate = "0.1"
 # Zstd 圧縮展開
-zstd = "0.14"
+shiguredo_zstd = "2026.1"
 
 # CancellationToken (graceful shutdown 用)
 tokio-util = "0.7"

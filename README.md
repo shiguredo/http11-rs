@@ -130,7 +130,7 @@ let encoder = ResponseEncoder::with_compressor(MyGzipCompressor::new());
 let decoder = ResponseDecoder::new(); // NoCompression がデフォルト
 ```
 
-サンプル (`examples/`) では `noflate` (gzip), `brotli`, `zstd` クレートを使った実装例を提供しています。
+サンプル (`examples/`) では `noflate` (gzip / deflate) と `shiguredo_zstd` (zstd) を使った実装例を提供しています。
 
 ### HEAD リクエストの処理
 
@@ -467,7 +467,7 @@ loop {
 
 サンプルは [Tokio](https://github.com/tokio-rs/tokio) と [Rustls](https://github.com/rustls/rustls) を利用しています。引数のパースには [noargs](https://github.com/sile/noargs)、暗号バックエンドには [aws-lc-rs](https://github.com/aws/aws-lc-rs)を利用しています。
 
-また、圧縮実装には [noflate](https://crates.io/crates/noflate) (gzip / DEFLATE)、[brotli](https://crates.io/crates/brotli)、[zstd](https://crates.io/crates/zstd) を利用しています。
+また、圧縮実装には [noflate](https://crates.io/crates/noflate) (gzip / deflate) と [shiguredo_zstd](https://crates.io/crates/shiguredo_zstd) (zstd) を利用しています。
 
 各サンプルは `decode_headers()` + `peek_body()` / `consume_body()` / `progress()` を組み合わせた **ストリーミング API の実装例** になっています。一括 `decode()` API ではなく、断片入力に対応した経路で実装されています。
 
@@ -486,7 +486,7 @@ cargo run -p http11_client -- http://httpbin.org/get
 
 - HTTP/HTTPS リクエスト送信、レスポンス受信とボディ表示
 - rustls-platform-verifier による TLS 検証
-- ライブラリ提供の `Decompressor` トレイトを実装した gzip / brotli / zstd 展開器を組み込み、`peek_body()` ベースでレスポンスボディを **ストリーミング展開**
+- ライブラリ提供の `Decompressor` トレイトを実装した gzip / deflate / zstd 展開器を組み込み、`peek_body()` ベースでレスポンスボディを **ストリーミング展開**
   - 1 GiB 級のボディも 8 KiB 出力バッファで処理可能
 
 ### http11_server
@@ -523,7 +523,7 @@ cargo run -p http11_server -- --port 8443 --tls --cert cert.pem --key key.pem
   - 最大リクエスト数 1000
 - Graceful shutdown 対応
 - Accept-Encoding に基づく圧縮
-  - 優先度: `zstd` > `br` > `gzip`
+  - 優先度: `zstd` > `gzip` > `deflate`
 - エンドポイント
   - `/` - HTML
   - `/info` - JSON

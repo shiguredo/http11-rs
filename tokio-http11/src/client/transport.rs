@@ -236,7 +236,7 @@ impl ResponseSession {
             }
 
             // RFC 9110 Section 8.4 では Content-Encoding に複数値 (chained encoding,
-            // 例: `gzip, br`) や複数ヘッダーが許される。本サンプルでは
+            // 例: `gzip, deflate`) や複数ヘッダーが許される。本サンプルでは
             // 1) 最初の Content-Encoding ヘッダーのみを参照する
             // 2) chained encoding の値 (カンマ区切り) は AnyDecompressor::for_encoding
             //    で「未知のエンコーディング」として弾く

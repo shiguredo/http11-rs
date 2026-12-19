@@ -1,8 +1,8 @@
-//! Accept-Encoding に基づく自動圧縮 (gzip / br / zstd) の振る舞いを curl で検証する
+//! Accept-Encoding に基づく自動圧縮 (gzip / deflate / zstd) の振る舞いを curl で検証する
 //!
 //! 圧縮対象は `/` の HTML レスポンス (圧縮で確実に元より小さくなるサイズ)。
 //!
-//! Windows のシステム curl は brotli / zstd 自動展開非対応かつ Unix 慣習の
+//! Windows のシステム curl は zstd 自動展開非対応かつ Unix 慣習の
 //! 引数が動かないため、テスト全体を `#[cfg(not(windows))]` で除外する。
 
 #![cfg(not(windows))]
@@ -36,12 +36,12 @@ async fn gzip_only_returns_gzip() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn br_only_returns_br() {
+async fn deflate_only_returns_deflate() {
     ensure_curl();
     let server = spawn_http_server().await;
 
-    let (headers, _) = fetch_with_accept_encoding(&server.http_url("/"), Some("br")).await;
-    assert_eq!(find_header(&headers, "Content-Encoding"), Some("br"));
+    let (headers, _) = fetch_with_accept_encoding(&server.http_url("/"), Some("deflate")).await;
+    assert_eq!(find_header(&headers, "Content-Encoding"), Some("deflate"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -54,12 +54,12 @@ async fn zstd_only_returns_zstd() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn prefers_zstd_over_br_over_gzip() {
+async fn prefers_zstd_over_gzip_over_deflate() {
     ensure_curl();
     let server = spawn_http_server().await;
 
     let (headers, _) =
-        fetch_with_accept_encoding(&server.http_url("/"), Some("gzip, br, zstd")).await;
+        fetch_with_accept_encoding(&server.http_url("/"), Some("gzip, deflate, zstd")).await;
     assert_eq!(find_header(&headers, "Content-Encoding"), Some("zstd"));
 }
 
@@ -68,10 +68,10 @@ async fn quality_zero_excludes_encoding() {
     ensure_curl();
     let server = spawn_http_server().await;
 
-    // gzip;q=0 で gzip を除外、br のみ候補に残る
+    // gzip;q=0 で gzip を除外、deflate のみ候補に残る
     let (headers, _) =
-        fetch_with_accept_encoding(&server.http_url("/"), Some("gzip;q=0, br")).await;
-    assert_eq!(find_header(&headers, "Content-Encoding"), Some("br"));
+        fetch_with_accept_encoding(&server.http_url("/"), Some("gzip;q=0, deflate")).await;
+    assert_eq!(find_header(&headers, "Content-Encoding"), Some("deflate"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -120,8 +120,8 @@ async fn compressed_body_is_smaller_than_uncompressed() {
         .parse()
         .expect("非圧縮 Content-Length は数値であるべき");
 
-    // gzip / br / zstd それぞれで Content-Length が plain より小さいことを確認
-    for encoding in ["gzip", "br", "zstd"] {
+    // gzip / deflate / zstd それぞれで Content-Length が plain より小さいことを確認
+    for encoding in ["gzip", "deflate", "zstd"] {
         let (headers, _) = fetch_with_accept_encoding(&server.http_url("/"), Some(encoding)).await;
         let compressed_len: usize = find_header(&headers, "Content-Length")
             .unwrap_or_else(|| panic!("{encoding} レスポンスには Content-Length があるべき"))
