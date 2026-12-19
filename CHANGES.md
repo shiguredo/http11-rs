@@ -30,6 +30,8 @@
   - @voluntas
 - [UPDATE] `skills/shiguredo-http11/SKILL.md` のバージョンと MSRV を更新する
   - @voluntas
+- [UPDATE] unsafe コードの使用を禁止するため crate 属性に `#![forbid(unsafe_code)]` を追加し、`Method` / `HeaderName` / `Scheme` の `as_str` を安全な UTF-8 変換に変更する
+  - @voluntas
 - [FIX] `ResponseDecoder` が 1xx の後に `request_method` をクリアし、HEAD / CONNECT の最終応答を誤判定する問題を修正する
   - 1xx の直後はメソッドを保持し、最終応答の完了時のみクリアする
   - @voluntas

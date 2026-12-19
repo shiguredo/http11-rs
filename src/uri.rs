@@ -1252,8 +1252,9 @@ impl Scheme {
 
     /// 文字列として返す (全 scheme 文字は ASCII のため安全)
     pub fn as_str(&self) -> &str {
-        // SAFETY: scheme 文字は全て ASCII 範囲内であるため UTF-8 として有効
-        unsafe { core::str::from_utf8_unchecked(self.as_bytes()) }
+        // scheme 文字は ASCII のみのため UTF-8 として有効
+        core::str::from_utf8(self.as_bytes())
+            .expect("Scheme のバイト列は scheme 文字のみのため UTF-8 として有効 (実装バグ)")
     }
 }
 

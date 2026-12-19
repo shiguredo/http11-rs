@@ -198,8 +198,9 @@ impl Method {
 
     /// 文字列として返す (全 tchar は ASCII のため安全)
     pub fn as_str(&self) -> &str {
-        // SAFETY: tchar は全て ASCII 範囲内であるため UTF-8 として有効
-        unsafe { core::str::from_utf8_unchecked(self.as_bytes()) }
+        // tchar は ASCII のみのため UTF-8 として有効
+        core::str::from_utf8(self.as_bytes())
+            .expect("Method のバイト列は tchar のみのため UTF-8 として有効 (実装バグ)")
     }
 
     /// 検証済みのバイト列から構築する (crate 内部用)

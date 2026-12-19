@@ -129,6 +129,8 @@
 //! ```
 
 #![cfg_attr(not(test), no_std)]
+// unsafe コードの使用を禁止する
+#![forbid(unsafe_code)]
 // 公開 API のドキュメント欠落を防ぐ
 #![warn(missing_docs)]
 extern crate alloc;
