@@ -1,7 +1,8 @@
-//! quoted-string テスト用の共通定数と境界値 (RFC 9110 Section 5.6.4 / 5.5)
+//! quoted-string / パラメータ名の CTL 検証用の共通定数
+//! (RFC 9110 Section 5.6.2 / 5.6.4 / 5.5)
 //!
-//! 複数のヘッダーモジュールの単体テストで再利用するため、CTL 集合や obs-text
-//! 境界値を 1 箇所に定義する。tests/test_<module>.rs から `mod helpers;` で取り込む。
+//! 複数のヘッダーモジュールの単体テストで再利用するため、CTL 集合を
+//! 1 箇所に定義する。tests/test_<module>.rs から `mod helpers;` で取り込む。
 
 /// HTAB (0x09) を **除いた** ASCII CTL (0x00-0x1F) と DEL (0x7F) の網羅集合
 ///

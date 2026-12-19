@@ -59,6 +59,8 @@
   - @voluntas
 - [FIX] Content-Disposition のパラメータ名検証不足によるヘッダー注入を修正する
   - @voluntas
+- [FIX] Accept のパラメータ名検証不足によるヘッダー注入を修正する
+  - @voluntas
 
 ### misc
 

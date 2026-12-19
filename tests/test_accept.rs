@@ -294,6 +294,138 @@ fn test_accept_unterminated_quote() {
 }
 
 // ========================================
+// パラメータ名の token 検証 (RFC 9110 Section 12.5.1 / 5.6.6 / 5.6.2)
+// ========================================
+
+#[test]
+fn test_accept_parameter_name_rejects_cr_lf() {
+    // ヘッダー注入の再現例そのものも拒否する
+    let result = Accept::parse("text/html; a\r\nX-Injected: 1=2");
+    assert!(
+        matches!(result, Err(AcceptError::InvalidParameter)),
+        "CR/LF を含むパラメータ名は InvalidParameter であるべき: {:?}",
+        result
+    );
+
+    // q に CR を付けた名前は q として扱われず、token 検証で拒否される
+    let result = Accept::parse("text/html; q\r=0.5");
+    assert!(
+        matches!(result, Err(AcceptError::InvalidParameter)),
+        "q に CR を付けたパラメータ名は InvalidParameter であるべき: {:?}",
+        result
+    );
+
+    // q の後ろに置かれた不正な名前も検証対象から漏れない
+    let result = Accept::parse("text/html; q=0.5; a\r\nX-Injected=1");
+    assert!(
+        matches!(result, Err(AcceptError::InvalidParameter)),
+        "q の後ろの CR/LF を含むパラメータ名は InvalidParameter であるべき: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_accept_parameter_name_rejects_dquote_and_htab() {
+    // DQUOTE は tchar に含まれないためパラメータ名として不正
+    let result = Accept::parse("text/html; a\"b=1");
+    assert!(
+        matches!(result, Err(AcceptError::InvalidParameter)),
+        "DQUOTE を含むパラメータ名は InvalidParameter であるべき: {:?}",
+        result
+    );
+
+    // HTAB は tchar に含まれないためパラメータ名として不正
+    let result = Accept::parse("text/html; a\tb=1");
+    assert!(
+        matches!(result, Err(AcceptError::InvalidParameter)),
+        "HTAB を含むパラメータ名は InvalidParameter であるべき: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_accept_parameter_name_rejects_ctl() {
+    // HTAB を除く CTL は tchar に含まれない
+    for &code in helpers::quoted_string::ALL_CTLS_EXCEPT_HTAB {
+        let c = char::from_u32(code)
+            .expect("CTL のコードポイントから char への変換は成功するはず (実装バグ)");
+        let result = Accept::parse(&format!("text/html; a{c}b=1"));
+        assert!(
+            matches!(result, Err(AcceptError::InvalidParameter)),
+            "CTL U+{code:04X} を含むパラメータ名は InvalidParameter であるべき: {:?}",
+            result
+        );
+    }
+}
+
+#[test]
+fn test_accept_parameter_name_rejects_non_tchar_chars() {
+    // tchar 以外の ASCII 文字の代表例
+    for c in [
+        ':', '@', '/', '(', ')', '<', '>', '?', '[', ']', '{', '}', '\\', ' ',
+    ] {
+        let input = format!("text/html; a{}b=1", c);
+        let result = Accept::parse(&input);
+        assert!(
+            matches!(result, Err(AcceptError::InvalidParameter)),
+            "char {:?} を含むパラメータ名は InvalidParameter であるべき: {:?}",
+            c,
+            result
+        );
+    }
+
+    // 非 ASCII 文字も tchar ではない
+    let result = Accept::parse("text/html; 名前=1");
+    assert!(
+        matches!(result, Err(AcceptError::InvalidParameter)),
+        "非 ASCII 文字を含むパラメータ名は InvalidParameter であるべき: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_accept_parameter_name_rejects_empty() {
+    // token = 1*tchar のため、空のパラメータ名は不正
+    let result = Accept::parse("text/html; =value");
+    assert!(
+        matches!(result, Err(AcceptError::InvalidParameter)),
+        "空のパラメータ名は InvalidParameter であるべき: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_accept_parameter_name_accepts_valid_tokens() {
+    // charset と q は既知、x-custom は未知の有効なパラメータ名として受理する。
+    // x-symbol は tchar の記号をすべて含む。
+    let accept = Accept::parse(
+        "text/html; charset=utf-8; q=0.5; x-custom=\"value\"; \
+         x-symbol!#$%&'*+-.^_`|~=value",
+    )
+    .expect("Accept / Accept-Encoding のパースは成功するはず (実装バグ)");
+    let item = &accept.items()[0];
+    assert_eq!(
+        item.parameters(),
+        &[
+            ("charset".to_string(), "utf-8".to_string()),
+            ("x-custom".to_string(), "value".to_string()),
+            ("x-symbol!#$%&'*+-.^_`|~".to_string(), "value".to_string()),
+        ]
+    );
+    assert_eq!(item.qvalue().value(), 500);
+
+    // 有効なパラメータ名だけを含むパース結果の Display 出力に改行は含まれない
+    let display = accept.to_string();
+    assert!(
+        !display.contains('\n') && !display.contains('\r'),
+        "Display 出力に改行を含めない: {display}"
+    );
+    let reparsed =
+        Accept::parse(&display).expect("Display 出力の再パースは成功するはず (実装バグ)");
+    assert_eq!(accept, reparsed);
+}
+
+// ========================================
 // src/accept.rs のインラインテストを移動
 // ========================================
 
