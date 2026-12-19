@@ -36,7 +36,7 @@
   - @voluntas
 - [UPDATE] GitHub Actions の外部 action と prek の外部 hook をコミットハッシュで固定し、fuzz の clippy と cargo audit を CI に追加する
   - @voluntas
-- [UPDATE] rustls 0.23.46、rustls-webpki 0.103.16、webpki-root-certs 1.0.11、zstd 0.13.4 に更新し cargo audit の脆弱性指摘を解消する
+- [UPDATE] rustls 0.23.49、rustls-webpki 0.103.16、webpki-root-certs 1.0.11、zstd 0.13.4 に更新し cargo audit の脆弱性指摘を解消する
   - @voluntas
 - [FIX] `ResponseDecoder` が 1xx の後に `request_method` をクリアし、HEAD / CONNECT の最終応答を誤判定する問題を修正する
   - 1xx の直後はメソッドを保持し、最終応答の完了時のみクリアする
