@@ -301,6 +301,7 @@ dependencies = [
  "rustls-platform-verifier",
  "shiguredo_container",
  "shiguredo_http11 2026.7.0-canary.4",
+ "shiguredo_tokio_http11",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -834,6 +835,13 @@ checksum = "521929c2893005420ccee04aada685000c967cbcae36cd46117b40bf5495e5ab"
 [[package]]
 name = "shiguredo_http11"
 version = "2026.7.0-canary.4"
+
+[[package]]
+name = "shiguredo_tokio_http11"
+version = "0.0.0"
+dependencies = [
+ "shiguredo_http11 2026.7.0-canary.4",
+]
 
 [[package]]
 name = "shlex"

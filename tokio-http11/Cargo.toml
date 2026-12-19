@@ -1,0 +1,11 @@
+[package]
+name = "shiguredo_tokio_http11"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Tokio integration for shiguredo_http11"
+
+[dependencies]
+# Sans I/O の HTTP/1.1 ライブラリ (workspace で参照)
+shiguredo_http11.workspace = true

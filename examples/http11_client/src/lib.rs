@@ -5,7 +5,6 @@
 
 pub mod decompressor;
 mod transport;
-mod url;
 
+pub use shiguredo_tokio_http11::{ParsedUrl, parse_url};
 pub use transport::{http_request, https_request};
-pub use url::{ParsedUrl, parse_url};

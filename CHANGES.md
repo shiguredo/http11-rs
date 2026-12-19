@@ -28,6 +28,10 @@
   - @voluntas
 - [ADD] RequestHead / ResponseHead に所有権を消費してフィールドを取り出す into_xxx() メソッドと into_parts() メソッドを追加する
   - @voluntas
+- [ADD] Tokio 統合ライブラリ crate `shiguredo_tokio_http11` を追加する
+  - `examples/http11_client` の URL 解析 (`ParsedUrl` / `parse_url`) を移設する
+  - 当面は非公開 (`version = "0.0.0"`, `publish = false`) とする
+  - @voluntas
 - [UPDATE] `skills/shiguredo-http11/SKILL.md` のバージョンと MSRV を更新する
   - @voluntas
 - [UPDATE] unsafe コードの使用を禁止するため crate 属性に `#![forbid(unsafe_code)]` を追加し、`Method` / `HeaderName` / `Scheme` の `as_str` を安全な UTF-8 変換に変更する

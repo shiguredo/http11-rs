@@ -18,6 +18,7 @@ members = [
   "examples/http11_reverse_proxy",
   "examples/http11_server",
   "pbt",
+  "tokio-http11",
 ]
 exclude = ["fuzz"]
 
@@ -28,3 +29,4 @@ rust-version = "1.95"
 [workspace.dependencies]
 # 本ライブラリ (workspace ルートを参照)
 shiguredo_http11 = { path = "." }
+shiguredo_tokio_http11 = { path = "tokio-http11" }
