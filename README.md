@@ -530,6 +530,7 @@ curl http://localhost:8888/
 
 - `-p, --port <PORT>`: リッスンポート
   - デフォルト: `8888`
+  - `0` を指定すると OS が空きポートを割り当て、`LISTENING_PORT=<port>` を stdout に出力します
 - `-u, --upstream <URL>`: アップストリーム URL
   - デフォルト: `https://example.com`
 - `--debug`: デバッグログ有効化
