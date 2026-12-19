@@ -1,7 +1,7 @@
 # Content-Disposition の filename* のパーセントデコードが不正な 16 進表記を受理するのを修正する
 
 - Created: 2026-12-18
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-content-disposition-ext-value-hex-validation
 - Polished: 2026-12-18
 
@@ -30,3 +30,11 @@ RFC 8187 の ext-value は `%` の後に 2 桁の `HEXDIG` が続く形式のみ
 - 不正な 16 進表記の単体テストが追加され、既存の正常系単体テスト (`tests/test_content_disposition.rs` の `test_parse_filename_ext`) が成功する
 - `make fmt && make clippy && make check && make test` がすべて成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
+
+## 解決方法
+
+- `src/content_disposition.rs` の `percent_decode` で、`%` の後 2 バイトを `from_hex_char` により ASCII の `HEXDIG` として検証するようにした。`+` や `-` を含む不正な表記は `ContentDispositionError::InvalidExtValue` で拒否する
+- `u8::from_str_radix` を使わないことで、先頭の `+` を 16 進表記として受理する問題を解消した
+- 16 進 1 文字の変換を `src/validate.rs` の `from_hex_char` に集約し、`src/uri.rs` の既存実装と共有するようにした
+- `tests/test_content_disposition.rs` に不正な 16 進表記、high / low ニブル、大文字小文字、生の非 ASCII の単体テストを追加した
+- `CHANGES.md` の `## develop` に `[FIX]` エントリを追記した
