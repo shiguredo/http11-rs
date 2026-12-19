@@ -16,7 +16,9 @@ async fn keep_alive_two_requests_one_connection() {
 
     // `--next` で 1 つの curl 実行内で 2 リクエストを送る。
     // libcurl は HTTP/1.1 のデフォルト keep-alive で接続を再利用する。
-    // -v の stderr に "Re-using existing connection" が出れば再利用成功。
+    // -v の stderr に接続再利用のメッセージが出れば再利用成功。
+    // curl 8.18 以降は "Reusing existing http: connection"、以前は
+    // "Re-using existing connection" と出力するため、どちらの表記も許容する。
     let url = server.http_url("/");
     let out = run_curl([
         "-sS",
@@ -44,7 +46,7 @@ async fn keep_alive_two_requests_one_connection() {
         "両リクエストとも 200 を返すべき: stdout={stdout}"
     );
     assert!(
-        out.stderr.contains("Re-using existing connection"),
+        out.stderr.contains("Reusing existing") || out.stderr.contains("Re-using existing"),
         "curl が接続を再利用することを期待: stderr={}",
         out.stderr
     );

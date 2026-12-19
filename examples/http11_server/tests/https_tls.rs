@@ -117,8 +117,10 @@ async fn https_keep_alive_works() {
         ["200", "200"],
         "両リクエストとも 200 を返すべき: stdout={stdout}"
     );
+    // curl 8.18 以降は "Reusing existing https: connection"、以前は
+    // "Re-using existing connection" と出力するため、どちらの表記も許容する。
     assert!(
-        out.stderr.contains("Re-using existing connection"),
+        out.stderr.contains("Reusing existing") || out.stderr.contains("Re-using existing"),
         "curl が TLS 接続を再利用することを期待: stderr={}",
         out.stderr
     );
