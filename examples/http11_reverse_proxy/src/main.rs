@@ -25,7 +25,7 @@ use shiguredo_http11::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -383,6 +383,11 @@ type SharedPool = mpsc::Sender<PoolCmd>;
 
 /// Graceful shutdown タイムアウト (秒)
 const SHUTDOWN_TIMEOUT_SECS: u64 = 30;
+/// downstream の同時接続数の既定上限 (server と同じ 1024)
+///
+/// RFC 9112 Section 9.4: 過剰な open connections のような DoS 的トラフィックを
+/// 拒否できる。upstream 接続プールの idle 保持上限とは独立している。
+const DEFAULT_MAX_CONNECTIONS: &str = "1024";
 /// upstream への接続タイムアウト
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// upstream / downstream の読み取りタイムアウト
@@ -545,6 +550,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .then(|o| Ok::<_, &str>(o.value().to_string()))
         .map_err(|e| format!("{:?}", e))?;
 
+    // --max-connections オプション
+    let max_connections: usize = noargs::opt("max-connections")
+        .doc("Maximum number of downstream connections (default: 1024)")
+        .default(DEFAULT_MAX_CONNECTIONS)
+        .take(&mut args)
+        .then(|o| o.value().parse())
+        .map_err(|e| format!("{:?}", e))?;
+    if max_connections == 0 || max_connections > Semaphore::MAX_PERMITS {
+        return Err(format!(
+            "--max-connections must be between 1 and {}",
+            Semaphore::MAX_PERMITS
+        )
+        .into());
+    }
+
     // 未知の引数があればエラー、ヘルプが返されたら表示
     if let Some(help) = args.finish().map_err(|e| format!("{:?}", e))? {
         print!("{}", help);
@@ -606,7 +626,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::io::stdout().flush().expect("stdout flush failed");
     let addr = local_addr.to_string();
 
-    info!(addr = %addr, upstream = %upstream_url, "Reverse proxy listening");
+    info!(
+        addr = %addr,
+        upstream = %upstream_url,
+        max_connections,
+        "Reverse proxy listening"
+    );
     info!(
         max_connections_per_host = pool_config.max_connections_per_host,
         idle_timeout_secs = pool_config.idle_timeout_secs,
@@ -616,20 +641,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
+    let connection_limit = Arc::new(Semaphore::new(max_connections));
 
     loop {
         tokio::select! {
             result = listener.accept() => {
-                let (socket, _) = result?;
+                let (socket, peer_addr) = result?;
+                let permit = match connection_limit.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        info!(peer_addr = %peer_addr, "Connection limit reached");
+                        continue;
+                    }
+                };
                 let upstream = upstream.clone();
                 let upstream_host_header = upstream_host_header.clone();
                 let pool = pool_tx.clone();
                 let tls_connector = tls_connector.clone();
                 tasks.spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = handle_client(socket, &upstream, &upstream_host_header, pool, tls_connector).await {
-                        error!(error = %e, "Client handler error");
+                        error!(peer_addr = %peer_addr, error = %e, "Client handler error");
                     }
                 });
+            }
+            // 完了したタスクを回収して JoinSet の管理情報を解放する。
+            // JoinSet が空のとき join_next() は即座に None を返すためガードする。
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                match result {
+                    Some(Ok(())) => debug!("Reaped finished task"),
+                    Some(Err(e)) => error!(error = %e, "Task join error"),
+                    None => {}
+                }
             }
             _ = &mut shutdown => break,
         }

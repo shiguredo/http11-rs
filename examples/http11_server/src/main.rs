@@ -43,7 +43,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
 use compressor::{EncodingChoice, compress_body, encoding_header, select_encoding};
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 /// Keep-Alive タイムアウト (秒)
 const DEFAULT_KEEP_ALIVE_TIMEOUT: u64 = 60;
@@ -62,6 +62,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 struct ServerOptions {
     port: u16,
     tls: bool,
+    debug: bool,
     cert_path: Option<String>,
     key_path: Option<String>,
 }
@@ -92,13 +93,18 @@ impl StreamingState {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let options = parse_args()?;
+
     // tracing は stderr に出す。stdout はテストハーネスが parse する
     // `LISTENING_PORT=<port>` 出力専用にしてログとの混在を避ける
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        .with_max_level(if options.debug {
+            tracing::Level::DEBUG
+        } else {
+            tracing::Level::INFO
+        })
         .init();
-
-    let options = parse_args()?;
 
     // `--port 0` を指定すると OS にランダム割当させられる
     let bind_addr = format!("0.0.0.0:{}", options.port);
@@ -159,6 +165,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     });
                 }
+                // 完了した接続タスクを回収して JoinSet の管理情報を解放する。
+                // JoinSet が空のとき join_next() は即座に None を返すためガードする。
+                result = tasks.join_next(), if !tasks.is_empty() => {
+                    match result {
+                        Some(Ok(())) => debug!("Reaped finished task"),
+                        Some(Err(e)) => error!(error = %e, "Task join error"),
+                        None => {}
+                    }
+                }
                 _ = &mut shutdown => break,
             }
         }
@@ -186,6 +201,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             error!(peer_addr = %peer_addr, error = %e, "Client error");
                         }
                     });
+                }
+                // 完了した接続タスクを回収して JoinSet の管理情報を解放する。
+                // JoinSet が空のとき join_next() は即座に None を返すためガードする。
+                result = tasks.join_next(), if !tasks.is_empty() => {
+                    match result {
+                        Some(Ok(())) => debug!("Reaped finished task"),
+                        Some(Err(e)) => error!(error = %e, "Task join error"),
+                        None => {}
+                    }
                 }
                 _ = &mut shutdown => break,
             }
@@ -261,6 +285,12 @@ fn parse_args() -> Result<ServerOptions, Box<dyn std::error::Error>> {
         .take(&mut args)
         .is_present();
 
+    // --debug フラグ
+    let debug: bool = noargs::flag("debug")
+        .doc("Enable debug logging")
+        .take(&mut args)
+        .is_present();
+
     // --port オプション (デフォルトは TLS の有無で変わる)
     let default_port = if tls { "8443" } else { "8080" };
     let port: u16 = noargs::opt("port")
@@ -294,6 +324,7 @@ fn parse_args() -> Result<ServerOptions, Box<dyn std::error::Error>> {
     Ok(ServerOptions {
         port,
         tls,
+        debug,
         cert_path,
         key_path,
     })

@@ -116,6 +116,10 @@
   - examples の Cargo.toml を TOML 1.0 準拠に書き換え、Cargo 1.95 で解析できるようにする
   - CI で `rustup show` により MSRV のツールチェーンを導入し、workspace 外の fuzz の fmt と check を追加する
   - @voluntas
+- [UPDATE] `examples/http11_server` と `examples/http11_reverse_proxy` の accept ループで完了タスクを回収し、reverse proxy に downstream の同時接続数上限 (既定 1024) を追加する
+  - 上限は `--max-connections` で変更でき、超過時はログを出して接続を即座に拒否する
+  - server に `--debug` を追加し、完了タスク回収を結合テストで確認できるようにする
+  - @voluntas
 - [FIX] canary.py の `cargo update shiguredo_http11` が Cargo.lock 上の複数バージョンで曖昧になる問題を修正する
   - `cargo update -p shiguredo_http11@<更新前バージョン>` で workspace の path 版だけを更新する
   - @voluntas
