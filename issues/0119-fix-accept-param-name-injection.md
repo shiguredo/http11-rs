@@ -1,7 +1,7 @@
 # Accept のパラメータ名検証不足によるヘッダー注入を修正する
 
 - Created: 2026-12-18
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-accept-parameter-name-validation
 - Polished: 2026-12-18
 
@@ -39,3 +39,11 @@ HTTP デコーダ経由のヘッダー値は CR/LF を拒否しているが、`A
 - CR/LF、DQUOTE、HTAB、空文字列、正常系の単体テストが追加されている
 - `make fmt && make clippy && make check && make test` がすべて成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
+
+## 解決方法
+
+- `src/accept.rs` の `parse_media_range_item` で、`=` より前のパラメータ名を `trim_ows` した後に `is_valid_token` で検証し、空文字列や tchar 以外を含む名前を `AcceptError::InvalidParameter` で拒否するようにした
+- パラメータ名は小文字化前に検証し、`q` を含むすべてのパラメータ名を対象にした。`q` の重複拒否と `QValue` の既存の検証は維持した
+- `tests/test_accept.rs` に CR/LF、DQUOTE、HTAB、空文字列、CTL、非 tchar 文字、正常な token 名、`Display` 出力と再パースの単体テストを追加した
+- `tests/helpers/quoted_string.rs` の CTL 検証用ヘルパーの doc をパラメータ名の検証にも使う実態に合わせた
+- `CHANGES.md` の `## develop` に `[FIX]` エントリを追記した
