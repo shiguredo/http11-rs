@@ -68,10 +68,14 @@ async fn fetch_with_headers(
     extra_headers: &[(&str, &str)],
 ) -> shiguredo_http11::Response {
     let url = nginx.http_url(path);
-    let (_scheme, host, port, request_path) = parse_url(&url).expect("URL のパースに失敗");
+    let parsed = parse_url(&url).expect("URL のパースに失敗");
+    let host = parsed.connect_host().to_string();
+    let port = parsed.port();
+    let request_path = parsed.path().to_string();
+    let host_header = parsed.host_header().to_string();
     let mut request = Request::new(method, &request_path)
         .expect("Request::new に失敗")
-        .header("Host", &host)
+        .header("Host", &host_header)
         .expect("Host ヘッダーの設定に失敗")
         .header("User-Agent", "http11_client-test")
         .expect("User-Agent ヘッダーの設定に失敗");
@@ -266,15 +270,17 @@ async fn peek_body_decompressed_streams_gzip() {
     .await;
 
     let url = nginx.http_url("/big.txt");
-    let (_scheme, host, port, path) = parse_url(&url).expect("URL のパースに失敗");
-    let host_owned = host.clone();
-    let path_owned = path.clone();
+    let parsed = parse_url(&url).expect("URL のパースに失敗");
+    let host_owned = parsed.connect_host().to_string();
+    let port = parsed.port();
+    let host_header_owned = parsed.host_header().to_string();
+    let path_owned = parsed.path().to_string();
     let expected_len = body_text.len();
 
     let (decompressed, output_calls, max_output_chunk) = tokio::task::spawn_blocking(move || {
         let request_bytes = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: peek-test\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
-            path_owned, host_owned
+            path_owned, host_header_owned
         );
         let mut stream =
             TcpStream::connect((host_owned.as_str(), port)).expect("TcpStream::connect に失敗");

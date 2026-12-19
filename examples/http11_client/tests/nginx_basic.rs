@@ -21,10 +21,14 @@ async fn fetch(
     path: &str,
 ) -> shiguredo_http11::Response {
     let url = nginx.http_url(path);
-    let (_scheme, host, port, request_path) = parse_url(&url).expect("URL のパースに失敗");
+    let parsed = parse_url(&url).expect("URL のパースに失敗");
+    let host = parsed.connect_host().to_string();
+    let port = parsed.port();
+    let request_path = parsed.path().to_string();
+    let host_header = parsed.host_header().to_string();
     let request = Request::new(method, &request_path)
         .expect("Request::new に失敗")
-        .header("Host", &host)
+        .header("Host", &host_header)
         .expect("Host ヘッダーの設定に失敗")
         .header("User-Agent", "http11_client-test")
         .expect("User-Agent ヘッダーの設定に失敗")
