@@ -1,7 +1,7 @@
 # io_uring サーバーの kTLS 有効化でポインタ寿命と完了カウントを安全にする
 
 - Created: 2026-12-18
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: feature/fix-io-uring-ktls-pointer-lifetime
 - Polished: 2026-12-18
 
@@ -45,3 +45,7 @@ Linux 環境 (カーネル 6.7 以上、`tls` モジュールロード済み) �
 - `make fmt && make clippy && make check && make test` がすべて成功する
 - `examples/http11_server_io_uring` は workspace の `exclude` 対象なので、Linux 環境で `cargo fmt --check` (`examples/http11_server_io_uring` ディレクトリ) と `cargo clippy --manifest-path examples/http11_server_io_uring/Cargo.toml -- -D warnings` も成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
+
+## 解決方法
+
+`examples/http11_server_io_uring` を削除したため、対象コードがなくなり本 issue は不要になった。
