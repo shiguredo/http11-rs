@@ -325,7 +325,7 @@ test = false
 
 [dependencies]
 # fuzz ターゲットへの任意バイト入力生成 (libFuzzer 入力を構造化データとして解釈)
-arbitrary = { version = "1.4", features = ["derive"] }
+arbitrary = { version = "1.5", features = ["derive"] }
 # libFuzzer ランタイムとのリンク
 libfuzzer-sys = "0.4"
 

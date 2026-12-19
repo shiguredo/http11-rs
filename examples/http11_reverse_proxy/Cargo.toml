@@ -35,7 +35,7 @@ features = [
 
 # 非同期ランタイム
 [dependencies.tokio]
-version = "1.53"
+version = "1.54"
 features = [
   # 非同期入出力ユーティリティ
   "io-util",
