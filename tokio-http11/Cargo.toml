@@ -42,8 +42,14 @@ version = "1.54"
 features = [
   # 非同期入出力ユーティリティ
   "io-util",
+  # tokio::select! マクロ
+  "macros",
   # TCP ソケット
   "net",
+  # タスクの spawn と JoinSet
+  "rt",
+  # Semaphore
+  "sync",
   # タイムアウト
   "time",
 ]

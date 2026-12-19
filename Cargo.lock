@@ -328,6 +328,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "shiguredo_http11 2026.7.0-canary.4",
+ "shiguredo_tokio_http11",
  "tempfile",
  "tokio",
  "tokio-rustls",

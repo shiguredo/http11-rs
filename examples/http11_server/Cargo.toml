@@ -9,6 +9,8 @@ publish = false
 [dependencies]
 # 本ライブラリ (workspace で参照)
 shiguredo_http11.workspace = true
+# Tokio 統合ライブラリ (workspace で参照)
+shiguredo_tokio_http11.workspace = true
 
 # コマンドライン引数のパース
 noargs = "0.4"
