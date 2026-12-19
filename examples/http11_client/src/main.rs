@@ -53,12 +53,15 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
-    let (scheme, host, port, path) = parse_url(&url)?;
+    let parsed_url = parse_url(&url)?;
+    let scheme = parsed_url.scheme();
+    let host = parsed_url.connect_host();
+    let port = parsed_url.port();
 
     info!(host, port, "Connecting");
 
-    let mut request = Request::new("GET", &path)?
-        .header("Host", &host)?
+    let mut request = Request::new("GET", parsed_url.path())?
+        .header("Host", parsed_url.host_header())?
         .header("User-Agent", "shiguredo_http11/0.1.0")?
         .header("Accept", "*/*")?
         .header("Connection", "close")?;
@@ -73,10 +76,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let request_bytes = request.encode()?;
 
     if scheme == "https" {
-        let response = https_request(&host, port, &request_method, &request_bytes)?;
+        let response = https_request(host, port, &request_method, &request_bytes)?;
         print_response(&response);
     } else {
-        let response = http_request(&host, port, &request_method, &request_bytes)?;
+        let response = http_request(host, port, &request_method, &request_bytes)?;
         print_response(&response);
     }
 

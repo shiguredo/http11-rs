@@ -65,11 +65,15 @@ async fn put_10mb_binary_roundtrip() {
 
     // PUT アップロード (location /upload/ に対応する URI)
     let url = nginx.http_url("/upload/10mb.bin");
-    let (_scheme, host, port, path) = parse_url(&url).expect("URL のパースに失敗");
+    let parsed = parse_url(&url).expect("URL のパースに失敗");
+    let host = parsed.connect_host().to_string();
+    let port = parsed.port();
+    let path = parsed.path().to_string();
+    let host_header = parsed.host_header().to_string();
 
     let put_request = Request::new("PUT", &path)
         .expect("Request::new に失敗")
-        .header("Host", &host)
+        .header("Host", &host_header)
         .expect("Host ヘッダーの設定に失敗")
         .header("Content-Type", "application/octet-stream")
         .expect("Content-Type ヘッダーの設定に失敗")
@@ -96,7 +100,7 @@ async fn put_10mb_binary_roundtrip() {
     // GET で取得して検証
     let get_request = Request::new("GET", &path)
         .expect("Request::new に失敗")
-        .header("Host", &host)
+        .header("Host", &host_header)
         .expect("Host ヘッダーの設定に失敗")
         .header("Connection", "close")
         .expect("Connection ヘッダーの設定に失敗");
@@ -138,11 +142,15 @@ async fn post_10mb_binary_accepted() {
     let body = generate_10mb_binary();
 
     let url = nginx.http_url("/sink");
-    let (_scheme, host, port, path) = parse_url(&url).expect("URL のパースに失敗");
+    let parsed = parse_url(&url).expect("URL のパースに失敗");
+    let host = parsed.connect_host().to_string();
+    let port = parsed.port();
+    let path = parsed.path().to_string();
+    let host_header = parsed.host_header().to_string();
 
     let request = Request::new("POST", &path)
         .expect("Request::new に失敗")
-        .header("Host", &host)
+        .header("Host", &host_header)
         .expect("Host ヘッダーの設定に失敗")
         .header("Content-Type", "application/octet-stream")
         .expect("Content-Type ヘッダーの設定に失敗")
@@ -204,11 +212,15 @@ server {
     let body = generate_10mb_binary();
 
     let url = nginx.http_url("/sink");
-    let (_scheme, host, port, path) = parse_url(&url).expect("URL のパースに失敗");
+    let parsed = parse_url(&url).expect("URL のパースに失敗");
+    let host = parsed.connect_host().to_string();
+    let port = parsed.port();
+    let path = parsed.path().to_string();
+    let host_header = parsed.host_header().to_string();
 
     let request = Request::new("POST", &path)
         .expect("Request::new に失敗")
-        .header("Host", &host)
+        .header("Host", &host_header)
         .expect("Host ヘッダーの設定に失敗")
         .header("Content-Type", "application/octet-stream")
         .expect("Content-Type ヘッダーの設定に失敗")

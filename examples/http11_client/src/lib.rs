@@ -8,4 +8,4 @@ mod transport;
 mod url;
 
 pub use transport::{http_request, https_request};
-pub use url::parse_url;
+pub use url::{ParsedUrl, parse_url};

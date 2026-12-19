@@ -134,6 +134,10 @@
 - [FIX] `examples/http11_reverse_proxy` が absolute-form のリクエストを上流へ転送できるようにする
   - http/https の absolute-form を origin-form に変換し、OPTIONS で path が空かつ query がない absolute-form は `*` にする
   - @voluntas
+- [FIX] `examples/http11_client` の Host ヘッダーが IPv6 リテラルとポート指定で不正になるのを修正する
+  - userinfo を除いた URL の authority と同一の Host ヘッダーを組み立て、IPv6 と IPvFuture の角括弧と明示ポートを保持する
+  - URL のパース結果から接続先と Host ヘッダーをまとめて組み立て、integration test も同じ結果を使う
+  - @voluntas
 
 ## 2026.6.1
 
