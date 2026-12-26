@@ -2,6 +2,7 @@
 //!
 //! - 1xx / 204 / 304 / HEAD のボディなし扱い (RFC 9112 Section 6.3)
 //! - Transfer-Encoding の組み合わせ (gzip, chunked / deflate, chunked / etc.) の BodyKind 判定
+//! - 空の Transfer-Encoding の存在判定 (RFC 9112 Section 6.3)
 //! - Content-Length のカンマ区切り表記の整合性
 //! - HTTP/1.0 / 1.1 の Transfer-Encoding 受理可否
 //! - chunked パラメータ (`chunked; q=...`) 拒否 (RFC 9112 Section 7.1)
@@ -9,7 +10,9 @@
 //! - chunked データ後の CRLF 分割到着
 //! - `peek_body_decompressed` の挙動
 
-use shiguredo_http11::{BodyKind, BodyProgress, DecoderLimits, RequestDecoder, ResponseDecoder};
+use shiguredo_http11::{
+    BodyKind, BodyProgress, DecoderLimits, Error, HttpHead, RequestDecoder, ResponseDecoder,
+};
 
 // ========================================
 // RFC 9112 Section 6.3 準拠テスト
@@ -233,6 +236,208 @@ fn test_request_te_chunked_ok() {
         .expect("結果は存在するはず (実装バグ)")
         .expect("ボディのデコードは成功するはず (実装バグ)");
     assert_eq!(result.1, BodyKind::Chunked);
+}
+
+// --- 空の Transfer-Encoding ヘッダー ---
+
+/// Transfer-Encoding の値が空または空要素だけの 3 パターン
+///
+/// RFC 9110 Section 5.6.1.2 の空リスト要素の無視はフィールド値の解析規則であり、
+/// Transfer-Encoding ヘッダー自体の存在を否定しない。ヘッダーの存在判定は
+/// トークン解析の結果と分けて行われる必要がある。
+const EMPTY_TRANSFER_ENCODING_VALUES: [&str; 3] = ["", ",", "   "];
+
+/// 空の Transfer-Encoding だけのリクエストはエラー
+///
+/// RFC 9112 Section 6.3 item 4: Transfer-Encoding ヘッダーが存在し、
+/// chunked が最終エンコーディングでないリクエストは 400 と接続クローズが必要。
+#[test]
+fn test_request_empty_te_only_error() {
+    for value in EMPTY_TRANSFER_ENCODING_VALUES {
+        let mut decoder = RequestDecoder::new();
+        let request =
+            format!("POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: {value}\r\n\r\n");
+        decoder
+            .feed(request.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+
+        let err = decoder
+            .decode_headers()
+            .expect_err("空の Transfer-Encoding だけのリクエストはエラーになるはず");
+        assert!(
+            matches!(err, Error::InvalidData(_)),
+            "InvalidData を期待したが {err:?} だった (value={value:?})"
+        );
+        assert!(
+            err.to_string().contains("invalid Transfer-Encoding"),
+            "Transfer-Encoding のエラーを期待したが {err} だった (value={value:?})"
+        );
+    }
+}
+
+/// 空の Transfer-Encoding と Content-Length の共存はエラー (リクエスト)
+///
+/// RFC 9112 Section 6.3 item 3: Transfer-Encoding と Content-Length の
+/// 共存はエラーとして扱うべき。
+#[test]
+fn test_request_empty_te_and_cl_error() {
+    for value in EMPTY_TRANSFER_ENCODING_VALUES {
+        let mut decoder = RequestDecoder::new();
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: {value}\r\nContent-Length: 5\r\n\r\nhello"
+        );
+        decoder
+            .feed(request.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+
+        let err = decoder
+            .decode_headers()
+            .expect_err("空の Transfer-Encoding と Content-Length の共存はエラーになるはず");
+        assert!(
+            matches!(err, Error::InvalidData(_)),
+            "InvalidData を期待したが {err:?} だった (value={value:?})"
+        );
+        assert!(
+            err.to_string()
+                .contains("both Transfer-Encoding and Content-Length"),
+            "TE と CL の共存エラーを期待したが {err} だった (value={value:?})"
+        );
+    }
+}
+
+/// 空の Transfer-Encoding だけのレスポンスは close-delimited
+///
+/// RFC 9112 Section 6.3 item 4: Transfer-Encoding ヘッダーが存在し、
+/// chunked が最終エンコーディングでないレスポンスは close-delimited。
+#[test]
+fn test_response_empty_te_only_is_close_delimited() {
+    for value in EMPTY_TRANSFER_ENCODING_VALUES {
+        let mut decoder = ResponseDecoder::new();
+        let response = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {value}\r\n\r\n");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+
+        let (head, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            body_kind,
+            BodyKind::CloseDelimited,
+            "空の Transfer-Encoding ({value:?}) だけのレスポンスは close-delimited になるはず"
+        );
+        assert!(
+            !head.is_chunked(),
+            "空の Transfer-Encoding ({value:?}) は chunked ではないはず"
+        );
+        assert_eq!(
+            head.content_length()
+                .expect("Content-Length の解析は成功するはず (実装バグ)"),
+            None,
+            "空の Transfer-Encoding ({value:?}) で Content-Length を返してはならない"
+        );
+        let expected = value.trim_matches(|c| c == ' ' || c == '\t');
+        assert_eq!(
+            head.get_header("Transfer-Encoding"),
+            Some(expected),
+            "空の Transfer-Encoding ({value:?}) のヘッダー値が保持されるはず"
+        );
+    }
+}
+
+/// 空の Transfer-Encoding だけのレスポンスは EOF まで close-delimited として読み取れる
+///
+/// RFC 9112 Section 6.3 item 4: Transfer-Encoding ヘッダーが存在し、
+/// chunked が最終エンコーディングでないレスポンスは接続が閉じるまでがボディ。
+#[test]
+fn test_response_empty_te_close_delimited_completes_with_eof() {
+    let mut decoder = ResponseDecoder::new();
+    decoder
+        .feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\nhello")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+
+    // EOF 通知前は close-delimited のボディが未完なので decode() は None
+    assert!(
+        decoder
+            .decode()
+            .expect("ボディのデコードは成功するはず (実装バグ)")
+            .is_none()
+    );
+    assert!(
+        decoder.is_close_delimited(),
+        "空の Transfer-Encoding だけのレスポンスは close-delimited のはず"
+    );
+
+    // EOF を通知するとバッファのボディをすべて取得して完了する
+    decoder.mark_eof();
+    let response = decoder
+        .decode()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(response.body_bytes(), Some(&b"hello"[..]));
+}
+
+/// 空の Transfer-Encoding と Content-Length の共存はエラー (レスポンス)
+///
+/// RFC 9112 Section 6.3 item 3: Transfer-Encoding と Content-Length の
+/// 共存はエラーとして扱うべき。ヘッダーの値が空でもヘッダーが存在する以上
+/// Content-Length を採用してはならない。
+#[test]
+fn test_response_empty_te_and_cl_error() {
+    for value in EMPTY_TRANSFER_ENCODING_VALUES {
+        let mut decoder = ResponseDecoder::new();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: {value}\r\nContent-Length: 5\r\n\r\nhello"
+        );
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+
+        let err = decoder
+            .decode_headers()
+            .expect_err("空の Transfer-Encoding と Content-Length の共存はエラーになるはず");
+        assert!(
+            matches!(err, Error::InvalidData(_)),
+            "InvalidData を期待したが {err:?} だった (value={value:?})"
+        );
+        assert!(
+            err.to_string()
+                .contains("both Transfer-Encoding and Content-Length"),
+            "TE と CL の共存エラーを期待したが {err} だった (value={value:?})"
+        );
+    }
+}
+
+/// 空要素と chunked の組み合わせは chunked として扱う (レスポンス)
+///
+/// RFC 9110 Section 5.6.1.2: 空リスト要素は無視される。ヘッダー自体は存在し、
+/// chunked が最終エンコーディングなので chunked フレーミングになる。
+#[test]
+fn test_response_te_empty_list_element_and_chunked_is_chunked() {
+    let mut decoder = ResponseDecoder::new();
+    let response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: ,chunked\r\n\r\n";
+    decoder
+        .feed(response.as_bytes())
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+
+    let (head, body_kind) = decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(body_kind, BodyKind::Chunked);
+    assert!(head.is_chunked(), "chunked として判定されるはず");
+    assert_eq!(
+        head.content_length()
+            .expect("Content-Length の解析は成功するはず (実装バグ)"),
+        None,
+        "chunked では Content-Length を返してはならない"
+    );
+    assert_eq!(
+        head.get_header("Transfer-Encoding"),
+        Some(",chunked"),
+        "Transfer-Encoding のヘッダー値が保持されるはず"
+    );
 }
 
 // --- Content-Length カンマ区切り対応 ---

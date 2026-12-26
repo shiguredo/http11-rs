@@ -83,6 +83,9 @@
 - [FIX] origin-form の path / query に `://` を含む request-target が absolute-form と誤判定されるのを修正する
   - authority を持たない absolute-form の Host 検証も URI の authority の有無で判定する
   - @voluntas
+- [FIX] 空または空要素だけの Transfer-Encoding ヘッダーをヘッダー不在として扱うのを修正する
+  - ヘッダーの存在とトークン解析の結果を分け、空または空要素だけの値でも TE ありとして Content-Length との共存や chunked 以外のフレーミングを検出する
+  - @voluntas
 
 ### misc
 
