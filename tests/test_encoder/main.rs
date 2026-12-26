@@ -18,7 +18,7 @@ fn test_encode_request_invalid_version() {
     let result = Request::with_version(Method::GET, "/", "");
     assert!(matches!(result, Err(EncodeError::InvalidVersion { .. })));
 
-    // スペースを含むバージョンは構築時に拒否 (SP は VCHAR ではない)
+    // スペースを含むバージョンは構築時に拒否 (SP は HTTP-version の構文に含まれない)
     let result = Request::with_version(Method::GET, "/", "HTTP /1.1");
     assert!(matches!(result, Err(EncodeError::InvalidVersion { .. })));
 
@@ -40,6 +40,25 @@ fn test_encode_response_invalid_version() {
     // 制御文字を含むバージョンは構築時に拒否
     let result = Response::with_version("HTTP\x01/1.1", 200, "OK");
     assert!(matches!(result, Err(EncodeError::InvalidVersion { .. })));
+}
+
+/// RTSP と独自プロトコルの version はレスポンスのエンコードでも受理する
+#[test]
+fn test_encode_response_accepts_rtsp_and_custom_versions() {
+    for &version in &["RTSP/1.0", "RTSP/2.0", "FOO/1.1"] {
+        let res = Response::with_version(version, 200, "OK")
+            .expect("レスポンスの構築は成功するはず (実装バグ)");
+        assert!(
+            encode_response(&res).is_ok(),
+            "encode_response は version {:?} を受理するはず",
+            version
+        );
+        assert!(
+            encode_response_headers(&res).is_ok(),
+            "encode_response_headers は version {:?} を受理するはず",
+            version
+        );
+    }
 }
 
 #[test]
@@ -1695,7 +1714,7 @@ fn test_encode_response_empty_reason_phrase() {
 }
 
 // ========================================
-// Host ヘッダーのバージョン非依存検証
+// Host ヘッダーの検証
 // ========================================
 
 /// HTTP/1.0 でも重複 Host はエンコード時に拒否する
@@ -1732,6 +1751,16 @@ fn test_encode_http10_missing_host_ok() {
     let req = Request::with_version(Method::GET, "/", "HTTP/1.0")
         .expect("リクエストの構築は成功するはず (実装バグ)");
     assert!(encode_request(&req).is_ok());
+    assert!(encode_request_headers(&req).is_ok());
+}
+
+/// RTSP/1.0 では Host 欠落を許可する
+#[test]
+fn test_encode_rtsp_missing_host_ok() {
+    let req = Request::with_version(Method::OPTIONS, "*", "RTSP/1.0")
+        .expect("リクエストの構築は成功するはず (実装バグ)");
+    assert!(encode_request(&req).is_ok());
+    assert!(encode_request_headers(&req).is_ok());
 }
 
 /// chunked 以外の TE は close-delimited として生の body を送る

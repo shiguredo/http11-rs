@@ -1,7 +1,6 @@
 //! Decoder の start-line / ヘッダーパース関連テスト
 //!
-//! - リクエスト行 / ステータス行のバリデーション (プロトコルバージョン / メソッド / target /
-//!   status-code)
+//! - リクエスト行 / ステータス行のバリデーション (メソッド / target / status-code)
 //! - Host ヘッダーの存在 / 重複 / 形式検証 (RFC 9112 Section 3.2)
 //! - http / https URI の "://" 必須検証 (RFC 9110 Section 4.2)
 //! - ヘッダー値の制御文字拒否
@@ -134,42 +133,6 @@ fn test_response_decoder_default() {
 // リクエスト行バリデーションのテスト
 // ========================================
 
-/// 不正なプロトコルバージョン (token "/" DIGIT+ "." DIGIT+ でない形式)
-#[test]
-fn test_request_invalid_protocol_version_error() {
-    // "/" がない
-    let mut decoder = RequestDecoder::new();
-    let request = "GET / INVALID\r\nHost: localhost\r\n\r\n";
-    decoder
-        .feed(request.as_bytes())
-        .expect("ヘッダーのデコードは成功するはず (実装バグ)");
-    assert!(decoder.decode_headers().is_err());
-
-    // "/" の後にドットがない
-    let mut decoder = RequestDecoder::new();
-    let request = "GET / HTTP/11\r\nHost: localhost\r\n\r\n";
-    decoder
-        .feed(request.as_bytes())
-        .expect("ヘッダーのデコードは成功するはず (実装バグ)");
-    assert!(decoder.decode_headers().is_err());
-
-    // ドットの後に数字がない
-    let mut decoder = RequestDecoder::new();
-    let request = "GET / HTTP/1.\r\nHost: localhost\r\n\r\n";
-    decoder
-        .feed(request.as_bytes())
-        .expect("ヘッダーのデコードは成功するはず (実装バグ)");
-    assert!(decoder.decode_headers().is_err());
-
-    // バージョン部分に 3 つのドット区切り
-    let mut decoder = RequestDecoder::new();
-    let request = "GET / HTTP/1.1.1\r\nHost: localhost\r\n\r\n";
-    decoder
-        .feed(request.as_bytes())
-        .expect("ヘッダーのデコードは成功するはず (実装バグ)");
-    assert!(decoder.decode_headers().is_err());
-}
-
 /// 不正なメソッド名 (スペースを含む)
 #[test]
 fn test_request_invalid_method_error() {
@@ -200,34 +163,6 @@ fn test_request_invalid_request_target_error() {
 // ========================================
 // レスポンス行バリデーションのテスト
 // ========================================
-
-/// 不正なプロトコルバージョン (レスポンス)
-#[test]
-fn test_response_invalid_protocol_version_error() {
-    // "/" がない
-    let mut decoder = ResponseDecoder::new();
-    let response = "INVALID 200 OK\r\n\r\n";
-    decoder
-        .feed(response.as_bytes())
-        .expect("ヘッダーのデコードは成功するはず (実装バグ)");
-    assert!(decoder.decode_headers().is_err());
-
-    // "/" の後にドットがない
-    let mut decoder = ResponseDecoder::new();
-    let response = "HTTP/11 200 OK\r\n\r\n";
-    decoder
-        .feed(response.as_bytes())
-        .expect("ヘッダーのデコードは成功するはず (実装バグ)");
-    assert!(decoder.decode_headers().is_err());
-
-    // ドットの後に数字がない
-    let mut decoder = ResponseDecoder::new();
-    let response = "HTTP/1. 200 OK\r\n\r\n";
-    decoder
-        .feed(response.as_bytes())
-        .expect("ヘッダーのデコードは成功するはず (実装バグ)");
-    assert!(decoder.decode_headers().is_err());
-}
 
 /// Content-Length に Unicode 空白 (NBSP / 全角空白) を含むレスポンスは拒否される
 ///
@@ -541,7 +476,7 @@ fn test_response_head_into_parts_empty_reason_phrase_ok() {
 }
 
 // ========================================
-// Host ヘッダーのバージョン非依存検証
+// Host ヘッダーの検証
 // ========================================
 
 /// HTTP/1.0 でも重複 Host は拒否する

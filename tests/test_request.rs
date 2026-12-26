@@ -207,11 +207,25 @@ fn test_request_with_version_rejects_invalid_format() {
         "HTTP/1.",
         "HTTP/.1",
         "HTTP/abc.def",
+        "http/1.1",
+        "Http/1.1",
+        "HTTP/1.10",
+        "HTTP/01.1",
+        "HTTP/1.01",
+        "HTTP/1.1 ",
+        "HTTP/a.1",
+        "HTTP/1x1",
+        "HTTP/1.a",
+        "FOO/11",
+        "FOO/.1",
+        "FOO/a.1",
+        "FOO/1.",
+        "FOO/1.a",
     ] {
         let result = Request::with_version(Method::GET, "/", version);
         assert!(
             matches!(result, Err(EncodeError::InvalidVersion { .. })),
-            "version {:?} should be rejected",
+            "version {:?} は拒否されるべき",
             version
         );
     }

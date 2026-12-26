@@ -744,6 +744,14 @@ fn invalid_version(ctx: &mut noprop::TestCaseContext) -> String {
             "HTTP /1.1".to_string(),
             "HTTP/1.1\r\nX: y".to_string(),
             "HTTP/abc.def".to_string(),
+            "http/1.1".to_string(),
+            "Http/1.1".to_string(),
+            "HTTP/1.10".to_string(),
+            "HTTP/01.1".to_string(),
+            "HTTP/1.01".to_string(),
+            "HTTP/a.1".to_string(),
+            "HTTP/1x1".to_string(),
+            "HTTP/1.a".to_string(),
         ],
     )
 }

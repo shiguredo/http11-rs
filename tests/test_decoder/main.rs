@@ -2,7 +2,8 @@
 //!
 //! 元は `tests/test_decoder.rs` に集約されていたが、ファイル肥大化に伴い
 //! 目的別のサブモジュールに分割した。
-//! - `head`: ステータス行・リクエスト行のパース、Host ヘッダー、HTTP バージョン検証
+//! - `head`: ステータス行・リクエスト行のパース、Host ヘッダー
+//! - `version`: プロトコルバージョン検証と RTSP / 独自プロトコルの受理範囲
 //! - `body`: ボディキンド判定 (Content-Length / chunked / close-delimited / None) と
 //!   chunked トレーラー / chunked CRLF 分割到着、peek_body_decompressed
 //! - `streaming`: feed / decode_headers / decode / consume_body / take_remaining と
@@ -17,3 +18,4 @@ mod decode_body;
 mod direct_buffer;
 mod head;
 mod streaming;
+mod version;

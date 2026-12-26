@@ -86,6 +86,10 @@
 - [FIX] 空または空要素だけの Transfer-Encoding ヘッダーをヘッダー不在として扱うのを修正する
   - ヘッダーの存在とトークン解析の結果を分け、空または空要素だけの値でも TE ありとして Content-Length との共存や chunked 以外のフレーミングを検出する
   - @voluntas
+- [FIX] HTTP-version の検証を厳格化し、大文字小文字の違いや複数桁の version で Host 必須をすり抜けられないようにする
+  - HTTP の version は RFC 9112 Section 2.3 の `%s"HTTP" "/" DIGIT "." DIGIT` に完全一致する場合だけ受理する
+  - RTSP と独自プロトコルの version 受理は維持し、Host 必須判定と version 検証を encoder / decoder で共通化する
+  - @voluntas
 
 ### misc
 

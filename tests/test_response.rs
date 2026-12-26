@@ -102,6 +102,37 @@ fn test_response_with_version_crlf() {
     assert!(matches!(result, Err(EncodeError::InvalidVersion { .. })));
 }
 
+/// HTTP-version は case-sensitive で major / minor は 1 桁に限る
+#[test]
+fn test_response_with_version_rejects_invalid_http_versions() {
+    for &version in &[
+        "http/1.1",
+        "Http/1.1",
+        "HTTP/1.10",
+        "HTTP/01.1",
+        "HTTP/1.01",
+        "HTTP/a.1",
+        "HTTP/1x1",
+        "HTTP/1.a",
+    ] {
+        let result = Response::with_version(version, 200, "OK");
+        assert!(
+            matches!(result, Err(EncodeError::InvalidVersion { .. })),
+            "version {:?} は拒否されるべき",
+            version
+        );
+    }
+}
+
+/// RTSP と独自プロトコルの version は引き続き受理する
+#[test]
+fn test_response_with_version_accepts_rtsp_and_custom_versions() {
+    for &version in &["RTSP/1.0", "RTSP/2.0", "FOO/1.1"] {
+        let result = Response::with_version(version, 200, "OK");
+        assert!(result.is_ok(), "バージョン {:?} は受理されるべき", version);
+    }
+}
+
 #[test]
 fn test_response_set_header_overwrite() {
     let mut r = Response::with_status(StatusCode::OK);
