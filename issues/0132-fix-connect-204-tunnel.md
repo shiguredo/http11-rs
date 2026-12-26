@@ -1,7 +1,7 @@
 # CONNECT への 204 応答をトンネルへ遷移させる
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/fix-connect-204-tunnel
 - Polished: 2026-12-27
 
@@ -92,3 +92,32 @@ HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\nhello
 - 更新後の `test_connect_204_tunnel` と既存の CONNECT 2xx / 非 2xx / HEAD / 204 / 304 のテストが成功する
 - `make fmt && make clippy && make check && make test` が成功する
 - `CHANGES.md` の `## develop` に `[CHANGE]` と `[FIX]` を追記する
+
+## 解決方法
+
+- `src/decoder/response.rs` の `ResponseDecoder::determine_body_kind` で、CONNECT 2xx (200..=299、204 を含む) の判定を
+  HEAD / 1xx / 204 / 304 の bodyless 早期リターンより前に移動した。CONNECT 2xx では従来どおり Transfer-Encoding / Content-Length を
+  `ResponseHead` から除去し、204 でも `BodyKind::Tunnel` を返す。1xx は 2xx ではないため `BodyKind::None` のままである。
+  HEAD / CONNECT 以外の 204 / 304 / 205 / 通常 2xx の挙動は変えていない。doc コメントも実装順序と
+  RFC 9112 Section 6.3 item 2 / RFC 9110 Section 9.3.6 の根拠に合わせて更新した。
+- HTTP/1.0 の CONNECT 2xx + Transfer-Encoding は、`determine_body_kind` の version 検査を CONNECT 2xx 判定と
+  bodyless 早期リターンの両方より前に置く必要があるため、0133 の設計方針と完了条件に追記した
+  (本 issue の実装時点では 0133 未実装のためテスト対象外とし、コードコメントにも明記した)。
+  0179 の bodyless 検証は CONNECT 2xx 判定より後に置く前提とし、CONNECT 2xx を検証対象外とする既存方針と整合させた。
+- `tests/test_decoder/streaming.rs` の `test_connect_204_no_body` を `test_connect_204_tunnel` に改名し、
+  `Content-Length: 5`、`Transfer-Encoding: chunked`、後続バイト `hello` を含む 204 応答で、`BodyKind::Tunnel`、
+  `is_tunnel()`、Content-Length / Transfer-Encoding の除去、`take_remaining()`、トンネルモードの `decode_headers()`
+  再呼び出しエラー、`decode()` のトンネルモードエラーを検証するようにした。
+  `test_connect_2xx_tunnel_mode` のループとコメントに 204 を追加し、`test_response_decoder_preserves_request_method_after_1xx_connect` を
+  100 Continue 後の 200 / 204 の両方を検証するように更新した (1xx 後の 204 は新規テストを追加せず既存テストを拡張した)。
+  CONNECT 関連の英語アサーションメッセージも日本語化した。
+- `pbt/tests/prop_decoder/response/body_decoding.rs` の `prop_connect_all_2xx_tunnel`、`prop_response_decode_tunnel_error`、
+  `prop_connect_2xx_drops_te_cl_from_head` から 204 の除外・棄却と旧仕様コメントを削除し、204 を生成範囲に含めた。
+  ケース棄却が 0 件であることの検証を追加し、`decode()` エラーは `InvalidData` かつメッセージに "tunnel" を含むことを必須にした。
+  `prop_connect_non_2xx_keeps_cl_in_head` の doc から生成対象外の 1xx を削除し、`prop_1xx_ignores_invalid_te` の英語メッセージを日本語化した。
+- `CHANGES.md` の `## develop` に `[CHANGE]` (CONNECT + 204 の判定結果を `BodyKind::None` から `BodyKind::Tunnel` に変更し、
+  `ResponseHead` から Content-Length / Transfer-Encoding を除去、`decode()` がトンネルモードエラーになる) と
+  `[FIX]` (CONNECT への 204 応答が bodyless 判定に吸収されてトンネルにならないのを修正する) を追記した。
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude shiguredo_tokio_http11`
+  (test_decoder / pbt を含む)、`cargo test -p shiguredo_tokio_http11 --lib`、`prek run --files <変更ファイル>` が成功した。
+  Docker / nginx が必要な nginx 結合テストはローカル環境では実行できないため、CI で確認する。
