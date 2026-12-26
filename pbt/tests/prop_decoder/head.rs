@@ -1,7 +1,7 @@
 //! ヘッダーパース・HttpHead トレイトの PBT
 
 use shiguredo_http11::{
-    BodyKind, HeaderName, HttpHead, Request, RequestDecoder, Response, ResponseDecoder,
+    BodyKind, Error, HeaderName, HttpHead, Request, RequestDecoder, Response, ResponseDecoder,
     ResponseHead, StatusClass,
 };
 
@@ -550,13 +550,15 @@ fn prop_transfer_encoding_duplicate_or_unsupported_with_empty_elements() -> nopr
 }
 
 #[test]
-fn prop_transfer_encoding_empty_value_accepted() -> noprop::TestResult {
+fn prop_transfer_encoding_empty_value_rejected() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("HTTP11_PBT_SEED")?;
     let mut runner = noprop::Runner::new(seed);
 
     runner.run(256, |ctx| {
-        // RFC 9110 Section 5.6.1.2: 空リスト要素は無視する (MUST)
-        // 有効要素なし → Transfer-Encoding なしとして受理する
+        // RFC 9112 Section 6.3 item 4: Transfer-Encoding ヘッダーが存在し、
+        // chunked が最終エンコーディングでないリクエストは 400 と接続クローズが必要。
+        // 値が空でもヘッダーが存在する以上エラーとして扱う。
+        // 生成されるメソッドに CONNECT は含まれない。
         let method = http_method(ctx);
         let data = format!(
             "{} / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: \r\n\r\n",
@@ -566,7 +568,13 @@ fn prop_transfer_encoding_empty_value_accepted() -> noprop::TestResult {
         decoder
             .feed(data.as_bytes())
             .expect("ヘッダーのデコードは成功するはず (実装バグ)");
-        assert!(decoder.decode_headers().is_ok());
+        let err = decoder
+            .decode_headers()
+            .expect_err("空の Transfer-Encoding だけのリクエストはエラーになるはず");
+        assert!(
+            matches!(err, Error::InvalidData(_)),
+            "InvalidData を期待したが {err:?} だった"
+        );
         Ok(())
     })?;
 

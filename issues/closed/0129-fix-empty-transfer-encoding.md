@@ -1,7 +1,7 @@
 # 空の Transfer-Encoding ヘッダーを無視するのを修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/fix-empty-transfer-encoding
 - Polished: 2026-12-27
 
@@ -90,3 +90,13 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\nContent-Length: 5\r\n\r\nhello
 - 既存の chunked / 非 chunked の Transfer-Encoding テスト、および CONNECT の既存テストが成功する
 - `make fmt && make clippy && make check && make test` が成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
+
+## 解決方法
+
+- `src/decoder/body.rs` に `has_transfer_encoding_header` を追加し、Transfer-Encoding ヘッダーの存在判定をトークン列の解析結果から分離した。`parse_transfer_encoding_for_request` と `parse_transfer_encoding_for_response` はトークン解析だけを担う形を維持し、シグネチャと encoder からの利用は変更していない。
+- `resolve_body_headers_for_request` は Transfer-Encoding ヘッダーが存在し chunked が最終エンコーディングでない場合 (空または空要素だけの値を含む) に `Error::InvalidData` を返すようにした。Content-Length との共存もヘッダーの存在を基準にエラーにする。
+- `resolve_body_headers_for_response` は Transfer-Encoding ヘッダーが存在し chunked が最終エンコーディングでない場合に `TransferEncodingResult::Other` を返し、close-delimited として扱うようにした。Content-Length との共存はヘッダーの存在を基準にエラーにする。
+- `tests/test_decoder/body.rs` に空値・カンマ・空白だけの 3 パターンのリクエスト / レスポンステスト、Content-Length との共存エラー、空要素 + chunked、close-delimited の EOF 完了テストを追加した。
+- `pbt/tests/prop_decoder/head.rs` の `prop_transfer_encoding_empty_value_accepted` を `prop_transfer_encoding_empty_value_rejected` に改名し、空の Transfer-Encoding だけのリクエストが `Error::InvalidData` になることを検証する内容に更新した。
+- `BodyKind::CloseDelimited` と関連する doc コメントを、空または空要素だけの値を含む挙動に合わせて更新した。
+- `CHANGES.md` の `## develop` に `[FIX]` を追記した。
