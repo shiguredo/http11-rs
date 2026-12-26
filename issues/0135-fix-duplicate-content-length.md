@@ -1,7 +1,7 @@
 # 同一値の Content-Length を重複行で送信しない
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/fix-duplicate-content-length
 - Polished: 2026-12-27
 
@@ -113,3 +113,42 @@ Response でも `Response::new(200, "OK")` に `Content-Length: 5` を 2 行付�
 - issues/0179-fix-bodyless-response-framing-validation.md
 - issues/0174-fix-proxy-304-content-length.md
 - issues/0116-change-encode-headers-for-separate-body.md
+
+## 解決方法
+
+- `src/encoder.rs` の `validate_content_length_headers` を、Content-Length ヘッダーを出現順に走査して OWS 除去後の値を `1*DIGIT` と
+  u64 で検証した後、すでに有効な Content-Length ヘッダー行を処理済みなら値の一致・不一致を問わず
+  `EncodeError::DuplicateContentLength` を返すよう変更した。新しい `EncodeError` variant は追加していない。
+  行ごとの ABNF 検証を重複判定より先に行うため、`Content-Length: 5` と `abc` のような組み合わせは `InvalidContentLengthValue`、
+  2 行目に有効な重複がある場合は 3 行目の不正値より先に `DuplicateContentLength` になる。
+  1 行のカンマ区切り `0, 0` は従来どおり `InvalidContentLengthValue` になる。
+- 4 関数 (`encode_request` / `encode_request_headers` / `encode_response` / `encode_response_headers`) はすべて
+  `validate_content_length_headers` または `validate_response_content_length` を通るため、同一値の重複 Content-Length は
+  Request / Response の 200 / 205 / 304 と wrapper 4 経路すべてで `DuplicateContentLength` になる。
+  Transfer-Encoding と Content-Length の共存、1xx / 204 の Content-Length 禁止、205 の `Content-Length: 0` 制約、
+  Transfer-Encoding の version 検査、CONNECT の `ConnectRequestWithContent` の既存優先順位は維持した。
+- CONNECT 固有だった `validate_connect_request_framing` の Content-Length 重複行カウントは、
+  `validate_content_length_headers` が先に重複を拒否するため到達不能になった。このチェックを削除し、`validate_connect_request_framing` と
+  `encode_request` / `encode_request_headers` の CONNECT doc を共通検証に合わせて更新した。既存の CONNECT テストの期待結果は変わっていない。
+- `src/error.rs` の `DuplicateContentLength` / `ConnectRequestWithContent` / `InvalidContentLengthValue` の doc と
+  `InvalidContentLengthValue` の Display を、u64 オーバーフローを含む内容と実際の検証順に合わせて更新した。
+  `src/encoder.rs` の各 doc とインラインコメント、`src/response.rs` の 304 注記、`skills/shiguredo-http11/SKILL.md` の
+  Content-Length 検証・エラー優先順位・送信側と受信側の非対称の記述も更新した。`CHANGES.md` の `## develop` に `[FIX]` を追記し、
+  0134 エントリの重複表現も最終状態に合わせた。
+- `tests/test_encoder/main.rs` では、`test_encode_request_duplicate_content_length_same_value` を
+  `test_encode_request_duplicate_content_length_same_value_rejected` に改名し、Request 4 経路で `DuplicateContentLength` を
+  検証するようにした。Response 4 経路で 200 と 205 (`Content-Length: 0` の重複) を検証する
+  `test_encode_response_duplicate_content_length_same_value_rejected` を追加し、0134 の 304 重複テストを同じ値 (`5` と `5`) と
+  異なる値 (`5` と `10`) の両方を 4 経路で検証するよう拡張した。
+  境界テスト `test_encode_duplicate_content_length_syntax_error_priority` を追加し、2 行目の ABNF 違反・u64 オーバーフローが
+  `InvalidContentLengthValue`、3 行の `[5, 5, abc]` が `DuplicateContentLength`、3 行の `[5, abc, 5]` が
+  `InvalidContentLengthValue` になることを 4 経路で固定した。`InvalidContentLengthValue` の Display テストも追加した。
+- `pbt/tests/prop_encoder.rs` に `prop_encode_request_duplicate_content_length_always_error` と
+  `prop_encode_response_duplicate_content_length_always_error` を追加した。2〜4 行の Content-Length を生成し、
+  同一値のケース (`all_same`) と独立値のケースの両方で 4 経路すべてが `DuplicateContentLength` になることを検証する。
+  受信側の同一値許容テストと PBT は変更していない。
+- `/review-diff-code` は 3 周と最終確認を 2 レビュアーずつ実施し、致命的・重要の指摘が 0 件になるまで修正した。
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace --exclude shiguredo_tokio_http11` (test_encoder 130 件、test_decoder 224 件、PBT を含む)、
+  `cargo test -p shiguredo_tokio_http11 --lib` (41 件)、`prek run --files <変更ファイル>` が成功した。
+  Docker / nginx が必要な nginx 結合テストはローカル環境では実行できないため CI で確認する。
