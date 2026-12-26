@@ -1,7 +1,7 @@
 # CONNECT リクエストのフレーミング検証をバイパスするのを修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/fix-connect-request-framing
 - Polished: 2026-12-27
 
@@ -151,3 +151,47 @@ CONNECT 分岐では `determine_body_kind` の TE version 検査と `max_body_si
 - `test_connect_request_enters_tunnel_mode`、`test_encode_request_connect_accepts_body_headers`、`test_encode_request_headers_connect_accepts_content_length` が新しい方針に合わせて更新され、既存の CONNECT トンネル API テストと PBT が成功する
 - `make fmt && make clippy && make check && make test` が成功する
 - `CHANGES.md` の `## develop` に `[CHANGE]` と `[FIX]` を追記する
+
+## 解決方法
+
+- `src/decoder/request.rs` に `RequestDecoder::validate_connect_request_framing` を追加し、`decode_headers` の CONNECT 分岐で
+  `resolve_body_headers_for_request` による Transfer-Encoding の構文・Content-Length の ABNF と複数値の一致・Transfer-Encoding と
+  Content-Length の競合検出を行ったうえで、Transfer-Encoding ヘッダーの存在または 0 以外の Content-Length を `Error::InvalidData` で拒否するようにした。
+  受理するのはヘッダーのみと `Content-Length: 0` (単一、同一値の複数ヘッダー行、カンマ区切り `0, 0`) だけで、`BodyKind::Tunnel` に遷移し
+  `is_tunnel()` が true、`take_remaining()` でヘッダー終端以降のバイト列を取得できる。CONNECT 分岐では `determine_body_kind` の
+  TE version 検査と `max_body_size` 検査は実行しない。Host 必須検証は従来どおりフレーミング検証より前に行う。
+- `src/encoder.rs` に `validate_connect_request_framing` を追加し、`encode_request` と `encode_request_headers` の両方で CONNECT の制約を適用した。
+  受理するのはヘッダーのみ、単一の `Content-Length: 0`、空ボディだけで、空でないボディ・0 以外の Content-Length・
+  有効な Transfer-Encoding (`Transfer-Encoding: chunked`) は `EncodeError::ConnectRequestWithContent` で拒否する。
+  Content-Length の文法違反とカンマ区切り `0, 0` は `InvalidContentLengthValue`、値の不一致と重複 Content-Length ヘッダー行
+  (同じ値の 2 行を含む) は `DuplicateContentLength`、Transfer-Encoding の構文違反・空値・chunked 以外は `InvalidHeaderValue`、
+  Transfer-Encoding と Content-Length の共存は `ConflictingTransferEncodingAndContentLength` を優先する。
+  `encode_request_headers` の CONNECT Content-Length 検証スキップを削除した。
+- `src/error.rs` に `EncodeError::ConnectRequestWithContent` を再導入し、doc と英語の Display を追加した。
+  `DuplicateContentLength` の doc と Display を、値の不一致だけでなく Content-Length ヘッダー行の重複も表す内容に更新した。
+- `src/decoder/body.rs` の `has_transfer_encoding_header` を `pub(crate)` にして CONNECT 検証で再利用し、
+  `RequestDecoder::is_tunnel` の doc を「受理した CONNECT のみトンネルモードになる」に修正した。
+  あわせて `BodyKind::Tunnel` と `DecodePhase::Tunnel` の doc に content を持たない CONNECT リクエストも対象であることを追記した。
+  RFC 9931 と `reset()` の記述は 0157 に残している。
+- `skills/shiguredo-http11/SKILL.md` に CONNECT の受理・拒否、`ConnectRequestWithContent`、エラー優先順位、送受信の意図的な非対称を記載した。
+  `tokio-http11/src/server.rs`、`tokio-http11/src/proxy.rs`、`skills/shiguredo-tokio-http11/SKILL.md` は、受理された CONNECT は 501 / 405、
+  受理されない CONNECT はデコードエラーで接続クローズ (HTTP 400 応答は未実装) と明記した。tokio-http11 のコードの挙動は変更していない。
+- `tests/test_decoder/connect.rs` を新設し、受理 (ヘッダーのみ、`Content-Length: 0` の単一・同一値の複数行・カンマ区切り、後続バイトの
+  `take_remaining()`、`max_body_size: 0` でも受理)、拒否 (不正な Content-Length、0 以外の Content-Length、Transfer-Encoding の構文違反・
+  未対応 coding・重複 chunked・chunked パラメータ・HTTP/1.0 / HTTP/0.9 / RTSP、既存エラー優先順位、`decode()` API) を検証するテストを追加した。
+  `test_connect_request_enters_tunnel_mode` は新方針に合わせて更新して `tests/test_decoder/streaming.rs` から分割し、
+  `tests/test_decoder/main.rs` に `mod connect;` を追加した。
+- `tests/test_encoder/connect.rs` を新設し、ヘッダーのみ・単一の `Content-Length: 0`・空ボディの受理と出力バイト列の一致、
+  空でないボディ・0 以外の Content-Length・有効な Transfer-Encoding・エラー優先順位・Display のテストを追加した。
+  `tests/test_encoder/main.rs` に `mod connect;` を追加した。
+  旧 `test_encode_request_connect_accepts_body_headers` と `test_encode_request_headers_connect_accepts_content_length` は、
+  旧名が新しい拒否挙動と矛盾するため削除し、`test_encode_request_connect_accepts_without_content` と
+  `test_encode_request_connect_rejects_content`、`test_encode_request_connect_framing_header_errors` に置き換えた。
+- `pbt/tests/prop_request.rs` の Tunnel に関するコメントを、content を持たない CONNECT リクエストでも発生する実態に合わせて更新した。
+  既存の PBT テストと CONNECT トンネル API のテストは維持し、すべて成功する。
+- `CHANGES.md` の `## develop` に `[CHANGE]` (`EncodeError::ConnectRequestWithContent` の再導入、
+  CONNECT で content を宣言する入力を拒否する方針への変更、`DuplicateContentLength` のエラーメッセージ更新) と
+  `[FIX]` (CONNECT リクエストのフレーミング検証バイパス修正、受理条件、受信者向け例外) を追記した。
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude shiguredo_tokio_http11`、
+  `cargo test -p shiguredo_tokio_http11 --lib`、`prek run --files <変更ファイル>` が成功した。
+  Docker / nginx が必要な nginx 結合テスト 5 件はローカル環境では実行できないため、CI で確認する。
