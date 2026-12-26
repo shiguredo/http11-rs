@@ -1,7 +1,7 @@
 # 304 応答の Content-Length 検証をスキップしない
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/fix-304-content-length-validation
 - Polished: 2026-12-27
 
@@ -109,3 +109,33 @@ encode_response(&res); // 現在は Ok
 - issues/0174-fix-proxy-304-content-length.md
 - issues/closed/0132-fix-connect-204-tunnel.md
 - issues/closed/0129-fix-empty-transfer-encoding.md
+
+## 解決方法
+
+- `src/encoder.rs` に private ヘルパー `validate_response_content_length` を追加し、`encode_response` と `encode_response_headers` から呼ぶようにした。
+  Transfer-Encoding と Content-Length の共存は呼び出し側で既に拒否されているため、ヘルパーは `validate_content_length_headers` を常に呼び、
+  ABNF 検証と値の異なる重複の検証を 304 を含むすべてのレスポンスで行う。エラーは既存の `InvalidContentLengthValue` と
+  `DuplicateContentLength` を使い、新しい `EncodeError` variant は追加していない。
+- ヘルパーは ABNF 検証と値の異なる重複の検証の後、`response_status_has_body` が true のステータス (1xx / 204 / 304 以外) でのみ
+  ボディ長との一致を検証する。304 は message body を持たないため、304 に非空ボディと一致しない Content-Length を付けても
+  `ContentLengthMismatch` にならない。`response_status_has_body` は変更せず、304 のボディ抑止と Content-Length 自動付与禁止を維持した。
+  `omit_body(true)` の既存挙動 (body が空なら一致検証をスキップ、body が非空なら一致検証) も維持している。
+- 検証順序は既存の優先順位を維持した。Transfer-Encoding の構文検証 → Transfer-Encoding と Content-Length の共存検証 →
+  1xx / 204 の Transfer-Encoding 禁止 → 1xx / 204 の Content-Length 禁止 → 205 の制約 → Content-Length の ABNF 検証と
+  値の異なる重複の検証 → Transfer-Encoding の version 検査である。304 + Transfer-Encoding + Content-Length は
+  `ConflictingTransferEncodingAndContentLength` を優先する。`validate_content_length_headers` の同一値許容は変更していない。
+- `src/encoder.rs` のヘルパー doc に RFC 9110 Section 5.3 / 8.6 と RFC 9112 Section 6.3 item 1 の根拠、`omit_body` と 304 の扱い、
+  205 の前提、同一値の重複行を現時点で受理すること、将来の RFC 改訂・erratum で規則が変更される可能性を記載した。
+  `src/response.rs` の 304 の注記にも RFC の根拠と将来変更の可能性を追記し、`skills/shiguredo-http11/SKILL.md` の検証一覧を実装に合わせて更新した。
+  `CHANGES.md` の `## develop` に `[FIX]` を追記した。
+- `tests/test_encoder/main.rs` の既存 `test_encode_response_304_content_length_representation_size_ok` を
+  `encode_response` / `encode_response_headers` / `Response::encode` / `Response::encode_headers` の 4 経路で
+  Content-Length の維持とボディ非出力を検証するよう拡張した。あわせて 304 + `Content-Length: abc` の `InvalidContentLengthValue`、
+  304 + 値の異なる Content-Length 2 行の `DuplicateContentLength`、304 + 非空ボディ + 不一致 Content-Length の成功と
+  ボディ非出力、304 + Transfer-Encoding + Content-Length の `ConflictingTransferEncodingAndContentLength` を
+  4 経路すべてで検証するテストを追加した。既存の 304 と同一値重複の受理を固定するテストは追加していない。
+- `/review-diff-code` は 3 周と最終確認を 2 レビュアーずつ実施し、致命的・重要の指摘が 0 件になるまで修正した。
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace --exclude shiguredo_tokio_http11` (test_encoder 127 件、test_decoder 224 件、PBT を含む)、
+  `cargo test -p shiguredo_tokio_http11 --lib` (41 件)、`prek run --files <変更ファイル>` が成功した。
+  Docker / nginx が必要な nginx 結合テストはローカル環境では実行できないため CI で確認する。
