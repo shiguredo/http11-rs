@@ -27,10 +27,12 @@ use alloc::vec::Vec;
 /// 注: 304 は 1xx/204 と異なり Transfer-Encoding / Content-Length ヘッダーの
 /// 設定が拒否されないが、ボディ送出自体は抑止される (encoder.rs の
 /// `response_status_has_body` が false を返す)。
-/// 304 の Content-Length はエンコード時に ABNF 検証と値の異なる重複の検証が行われる
-/// (RFC 9110 Section 8.6)。ボディ長との一致検証は行われない (RFC 9112 Section 6.3 item 1)。
-/// 本実装は本リリース時点の RFC 9110 Section 8.6 と RFC 9112 Section 6.3 item 1 に
-/// 基づく。将来の RFC 改訂や erratum で規則が変更される可能性がある。
+/// 304 の Content-Length はエンコード時に ABNF 検証と重複ヘッダー行の検証が行われる
+/// (RFC 9110 Section 8.6 / Section 5.3)。ボディ長との一致検証は行われない
+/// (RFC 9112 Section 6.3 item 1)。
+/// 本実装は本リリース時点の RFC 9110 Section 8.6 / Section 5.3 と
+/// RFC 9112 Section 6.3 item 1 に基づく。将来の RFC 改訂や erratum で規則が
+/// 変更される可能性がある。
 /// また encoder 側への移譲が検討されており、将来撤去される可能性がある。
 ///
 /// 全フィールドは非公開で、構築時バリデーション付きの `new` / `with_version` /

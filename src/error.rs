@@ -169,12 +169,16 @@ pub enum EncodeError {
     /// 空でないボディ、0 以外の Content-Length、リクエストで受理する
     /// `Transfer-Encoding: chunked` を含む場合に返す。
     /// 次のエラーは本 variant より優先して返る。
-    /// - Content-Length の文法違反とカンマ区切り: `InvalidContentLengthValue`
-    /// - 重複 Content-Length ヘッダー行の値の不一致と CONNECT の重複行:
-    ///   `DuplicateContentLength` (片方が文法違反の場合は `InvalidContentLengthValue`)
     /// - Transfer-Encoding の構文違反、空値、chunked 以外の coding: `InvalidHeaderValue`
     /// - Transfer-Encoding と Content-Length の共存:
     ///   `ConflictingTransferEncodingAndContentLength`
+    /// - Content-Length の ABNF 違反とカンマ区切り: `InvalidContentLengthValue`
+    /// - 重複 Content-Length ヘッダー行 (値の同一・不一致を問わない):
+    ///   `DuplicateContentLength` (重複を検出するまでの行に ABNF 違反または u64 として
+    ///   解釈できない値がある場合は `InvalidContentLengthValue`)
+    ///
+    /// 本実装は本リリース時点の RFC 9110 Section 5.3 / 8.6 / 9.3.6 に基づく。将来の
+    /// RFC 改訂や erratum で規則が変更される可能性がある。
     ConnectRequestWithContent,
     /// 1xx / 204 レスポンスで Content-Length が設定されている
     /// RFC 9110 Section 8.6: サーバーは 1xx または 204 レスポンスに
@@ -218,16 +222,23 @@ pub enum EncodeError {
         /// host が空だった http/https URI
         uri: String,
     },
-    /// Content-Length の値が RFC 9110 Section 8.6 の ABNF (1*DIGIT) に違反
+    /// Content-Length の値が RFC 9110 Section 8.6 の ABNF (1*DIGIT) に違反、
+    /// または u64 として解釈できない
+    /// 本実装は本リリース時点の RFC 9110 Section 8.6 に基づく。将来の RFC 改訂や
+    /// erratum で規則が変更される可能性がある。
     InvalidContentLengthValue {
         /// 不正だった Content-Length ヘッダーの値
         value: String,
     },
-    /// Content-Length ヘッダーの値が一致しない、または CONNECT リクエストで
     /// Content-Length ヘッダー行が重複している
     /// RFC 9110 Section 5.3: 送信者は同名フィールド行を重複生成してはならない (MUST NOT)
-    /// RFC 9110 Section 8.6 / RFC 9112 Section 6.3: 値が一致しない場合はエラー
-    /// 値の不一致は全メソッドで返し、CONNECT リクエストでは同じ値の重複行も拒否する。
+    /// RFC 9110 Section 8.6: Content-Length は 1*DIGIT であり、カンマ区切りリストを許さない
+    /// 他の検証エラーが先行する場合を除き、すべてのメッセージで値の一致・不一致を
+    /// 問わず Content-Length ヘッダー行が 2 行以上ある場合に返す。
+    /// 重複を検出するまでの行に ABNF 違反または u64 として解釈できない値がある場合は
+    /// `InvalidContentLengthValue` を優先する。
+    /// 本実装は本リリース時点の RFC 9110 Section 5.3 / 8.6 に基づく。将来の RFC 改訂や
+    /// erratum で規則が変更される可能性がある。
     DuplicateContentLength,
 }
 
@@ -344,7 +355,7 @@ impl fmt::Display for EncodeError {
             EncodeError::InvalidContentLengthValue { value } => {
                 write!(
                     f,
-                    "invalid Content-Length value {:?}: must be 1*DIGIT (RFC 9110 Section 8.6)",
+                    "invalid Content-Length value {:?}: must be 1*DIGIT (RFC 9110 Section 8.6) and fit in u64",
                     value
                 )
             }
