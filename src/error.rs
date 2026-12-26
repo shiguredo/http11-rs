@@ -117,9 +117,9 @@ pub enum EncodeError {
         /// 不正だった request-target
         uri: String,
     },
-    /// 不正な HTTP バージョン
+    /// 不正なプロトコルバージョン
     InvalidVersion {
-        /// 不正だった HTTP バージョン
+        /// 不正だったプロトコルバージョン
         version: String,
     },
     /// 不正なヘッダー名

@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 /// HTTP ヘッダー操作のための共通トレイト
 pub trait HttpHead {
-    /// HTTP バージョンを取得
+    /// プロトコルバージョンを取得
     fn version(&self) -> &str;
 
     /// ヘッダーリストを取得
@@ -192,7 +192,7 @@ pub struct RequestHead {
     pub(crate) method: Method,
     /// リクエスト URI
     pub(crate) uri: String,
-    /// HTTP バージョン (HTTP/1.1 等)
+    /// プロトコルバージョン (HTTP/1.1、RTSP/1.0 等)
     pub(crate) version: String,
     /// ヘッダー
     pub(crate) headers: Vec<(HeaderName, String)>,
@@ -212,6 +212,12 @@ impl RequestHead {
     }
 
     /// 新しい `RequestHead` をバージョン指定付きで作成する (バリデート付き)
+    ///
+    /// HTTP の場合は RFC 9112 Section 2.3 の `HTTP-version` を厳格に検証する。
+    /// RTSP など HTTP 以外のプロトコルバージョンは既存の受理範囲を維持する。
+    ///
+    /// 本実装は本リリース時点の RFC 9112 Section 2.3 に基づく。将来の RFC 改訂や
+    /// erratum で HTTP-version の構文が変更される可能性がある。
     pub fn with_version(
         method: impl TryInto<Method, Error: Into<EncodeError>>,
         uri: &str,
@@ -273,9 +279,10 @@ impl RequestHead {
         &self.uri
     }
 
-    /// HTTP プロトコルバージョンを取得 (例: `"HTTP/1.1"`)。
+    /// プロトコルバージョンを取得 (例: `"HTTP/1.1"`)。
     ///
-    /// RFC 9112 Section 2.3 HTTP-version。
+    /// HTTP の場合は RFC 9112 Section 2.3 HTTP-version。RTSP など HTTP 以外の
+    /// プロトコルバージョンも保持する。
     #[must_use]
     pub fn version(&self) -> &str {
         &self.version
@@ -301,7 +308,7 @@ impl RequestHead {
         self.uri
     }
 
-    /// 所有している HTTP バージョンを消費して取り出す
+    /// 所有しているプロトコルバージョンを消費して取り出す
     #[must_use]
     pub fn into_version(self) -> String {
         self.version
@@ -343,7 +350,7 @@ impl RequestHead {
         );
         debug_assert!(
             is_valid_protocol_version(&version),
-            "version must be valid HTTP-version"
+            "version must be valid protocol version"
         );
         for (_, value) in &headers {
             debug_assert!(is_valid_field_value(value), "header value must be valid");
@@ -376,7 +383,7 @@ impl HttpHead for RequestHead {
 /// 保証され、`status_class()` の panic 経路を塞ぐ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseHead {
-    /// HTTP バージョン (HTTP/1.1 等)
+    /// プロトコルバージョン (HTTP/1.1、RTSP/1.0 等)
     pub(crate) version: String,
     /// ステータスコード (100..=599)
     pub(crate) status_code: u16,
@@ -399,6 +406,12 @@ impl ResponseHead {
     }
 
     /// 新しい `ResponseHead` をバージョン指定付きで作成する (バリデート付き)
+    ///
+    /// HTTP の場合は RFC 9112 Section 2.3 の `HTTP-version` を厳格に検証する。
+    /// RTSP など HTTP 以外のプロトコルバージョンは既存の受理範囲を維持する。
+    ///
+    /// 本実装は本リリース時点の RFC 9112 Section 2.3 に基づく。将来の RFC 改訂や
+    /// erratum で HTTP-version の構文が変更される可能性がある。
     pub fn with_version(
         version: &str,
         status_code: u16,
@@ -478,9 +491,10 @@ impl ResponseHead {
             .expect("status_code is in 100..=599 by construction invariant")
     }
 
-    /// HTTP プロトコルバージョンを取得 (例: `"HTTP/1.1"`)。
+    /// プロトコルバージョンを取得 (例: `"HTTP/1.1"`)。
     ///
-    /// RFC 9112 Section 2.3 HTTP-version。
+    /// HTTP の場合は RFC 9112 Section 2.3 HTTP-version。RTSP など HTTP 以外の
+    /// プロトコルバージョンも保持する。
     #[must_use]
     pub fn version(&self) -> &str {
         &self.version
@@ -494,7 +508,7 @@ impl ResponseHead {
         &self.headers
     }
 
-    /// 所有している HTTP バージョンを消費して取り出す
+    /// 所有しているプロトコルバージョンを消費して取り出す
     #[must_use]
     pub fn into_version(self) -> String {
         self.version
@@ -541,7 +555,7 @@ impl ResponseHead {
     ) -> Self {
         debug_assert!(
             is_valid_protocol_version(&version),
-            "version must be valid HTTP-version"
+            "version must be valid protocol version"
         );
         debug_assert!(
             is_valid_status_code(status_code),

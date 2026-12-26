@@ -1,4 +1,4 @@
-//! RFC 9110 / RFC 3986 基本文字集合の共通検証（デコード・エンコード双方で使用）
+//! RFC 9110 / RFC 9112 / RFC 7826 / RFC 3986 のプロトコル要素検証（デコード・エンコード双方で使用）
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -77,18 +77,37 @@ pub(crate) fn is_valid_field_value(value: &str) -> bool {
     value.bytes().all(is_valid_field_vchar)
 }
 
-/// プロトコルバージョンが有効か確認
+/// HTTP-version が有効か確認 (RFC 9112 Section 2.3)
 ///
-/// HTTP (RFC 9112 Section 2.3):
 ///   HTTP-version = HTTP-name "/" DIGIT "." DIGIT
-///   HTTP-name = %s"HTTP"
+///   HTTP-name    = %s"HTTP"
+///
+/// RFC 9112 Section 2.3 は HTTP-version を case-sensitive と定める。
+/// major / minor はそれぞれ 1 桁の ASCII 数字に限り、余分な文字を許容しない。
+///
+/// 本実装は本リリース時点の RFC 9112 Section 2.3 に基づく。将来の RFC 改訂や
+/// erratum で HTTP-version の構文が変更される可能性がある。
+fn is_valid_http_version(version: &str) -> bool {
+    let bytes = version.as_bytes();
+    bytes.len() == 8
+        && &bytes[..5] == b"HTTP/"
+        && bytes[5].is_ascii_digit()
+        && bytes[6] == b'.'
+        && bytes[7].is_ascii_digit()
+}
+
+/// HTTP 以外のプロトコルバージョンが有効か確認
 ///
 /// RTSP (RFC 7826 Section 20.2.2):
-///   RTSP-version = "RTSP" "/" 1*DIGIT "." 1*DIGIT
+///   RTSP-Version = "RTSP/" 1*DIGIT "." 1*DIGIT
 ///
-/// 両方をカバーするため、token "/" DIGIT+ "." DIGIT+ 形式で検証する。
-/// token = 1*tchar (RFC 9110 Section 5.6.2)
-pub(crate) fn is_valid_protocol_version(version: &str) -> bool {
+/// 本ライブラリは RTSP と独自プロトコル (FOO/1.1 等) の version 文字列も受理する。
+/// 既存の受理範囲を維持するため、HTTP 以外は token "/" DIGIT+ "." DIGIT+ 形式で
+/// 検証する。token = 1*tchar (RFC 9110 Section 5.6.2)
+///
+/// 本実装は本リリース時点の RFC 7826 Section 20.2.2 および既存の独自プロトコル
+/// 受理方針に基づく。将来の RFC 改訂や方針変更で受理範囲が変更される可能性がある。
+fn is_valid_other_protocol_version(version: &str) -> bool {
     let bytes = version.as_bytes();
 
     // "/" を探す
@@ -128,6 +147,44 @@ pub(crate) fn is_valid_protocol_version(version: &str) -> bool {
         return false;
     }
     after_dot.iter().all(|b| b.is_ascii_digit())
+}
+
+/// プロトコルバージョンが有効か確認
+///
+/// `/` より前のプロトコル名が ASCII case-insensitive で `HTTP` と一致する場合は
+/// HTTP 専用の `is_valid_http_version` を使う。HTTP-name は case-sensitive な
+/// `%s"HTTP"` のみを受理するため `http/1.1` を拒否し、major / minor が各 1 桁で
+/// あることの検査で `HTTP/1.10` を拒否する。
+/// HTTP 以外のプロトコル名 (RTSP 等) は `is_valid_other_protocol_version` で
+/// 既存の受理範囲を維持する。
+///
+/// 本実装は本リリース時点の RFC 9112 Section 2.3、RFC 7826 Section 20.2.2、
+/// および既存の独自プロトコル受理方針に基づく。将来の RFC 改訂や方針変更で
+/// 受理範囲が変更される可能性がある。
+pub(crate) fn is_valid_protocol_version(version: &str) -> bool {
+    if let Some((protocol_name, _)) = version.split_once('/')
+        && protocol_name.eq_ignore_ascii_case("http")
+    {
+        return is_valid_http_version(version);
+    }
+    is_valid_other_protocol_version(version)
+}
+
+/// Host ヘッダーが必須な HTTP-version か判定する
+///
+/// RFC 9112 Section 3.2 は HTTP/1.1 リクエストに Host ヘッダーを要求する。
+/// RFC 9110 Section 6.2 は、実装済みの major version で受信者が準拠している
+/// 最高 minor version より高い minor version のメッセージを、その最高 minor
+/// version として扱うことを SHOULD とするが、本実装は HTTP/1.1 完全一致のみを
+/// Host 必須とする。HTTP/1.2 は未定義であり、デコーダーの Transfer-Encoding と
+/// keep-alive の判定も HTTP/1.1 完全一致を維持しているため、HTTP/1.2〜HTTP/1.9 を
+/// HTTP/1.1 として扱わない。HTTP/1.2 が将来定義された場合は Host /
+/// Transfer-Encoding / keep-alive の扱いを揃えて別途決定する
+/// (将来変更される可能性がある)。
+///
+/// エンコーダーとデコーダーで判定を食い違わせないため、両方から本関数を使う。
+pub(crate) fn requires_host_header(version: &str) -> bool {
+    version == "HTTP/1.1"
 }
 
 /// ステータスコードが有効か確認 (RFC 9110 Section 15)

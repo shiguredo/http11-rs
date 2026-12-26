@@ -127,17 +127,18 @@ impl Response {
     /// バリデーション順序: version → status_code → reason_phrase。
     /// 失敗時は最初に検出されたエラーを返す。
     ///
-    /// `version` は `is_valid_protocol_version` (`token "/" DIGIT+ "." DIGIT+`) で検証する。
+    /// `version` は `is_valid_protocol_version` で検証する。
+    /// HTTP の場合は RFC 9112 Section 2.3 の
+    /// `HTTP-version = %s"HTTP" "/" DIGIT "." DIGIT` に完全一致する必要がある。
+    /// RTSP バージョン (RTSP/1.0 等) と独自プロトコルの受理範囲は既存のまま維持する。
     ///
-    /// # RFC との乖離
+    /// 注: HTTP-version は case-sensitive であり、`http/1.1` や `HTTP/1.10` は
+    /// 受理しない。RTSP など HTTP 以外のプロトコルの `DIGIT+` (1 桁以上) は
+    /// RFC 7826 Section 20.2.2 の対応であり、HTTP の `DIGIT "." DIGIT`
+    /// (各 1 桁) より広い。
     ///
-    /// 本 API は RFC 9112 Section 2.3 の `HTTP-name = %s"HTTP"` (case-sensitive) を強制せず、
-    /// token として大文字小文字を許容する緩和形式を採用する。これは validate.rs の
-    /// `is_valid_protocol_version` の既存方針 (RTSP 等の互換のため token を許容) を
-    /// 継承するものであり、HTTP として送信する場合は呼び出し側が
-    /// `"HTTP/1.1"` を渡す責務がある。
-    /// 注: DIGIT+ (1 桁以上) は RFC 7826 Section 20.2.2 の RTSP 対応のための拡張であり、
-    /// RFC 9112 Section 2.3 の `DIGIT "." DIGIT` (各 1 桁) より広い。
+    /// 本実装は本リリース時点の RFC 9112 Section 2.3 に基づく。将来の RFC 改訂や
+    /// erratum で HTTP-version の構文が変更される可能性がある。
     ///
     /// 注: `.into()` はバリデーション前に実行されるため、無効な入力でも
     /// アロケーションが発生する。これは `impl Into<String>` で所有値のムーブを
@@ -388,7 +389,7 @@ impl Response {
         self
     }
 
-    /// HTTP バージョンを取得
+    /// プロトコルバージョンを取得 (例: `"HTTP/1.1"`)
     pub fn version(&self) -> &str {
         &self.version
     }

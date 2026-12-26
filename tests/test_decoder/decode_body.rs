@@ -3,7 +3,7 @@
 //! 元は `tests/test_decode_body.rs` に置かれていたテスト群を統合した。
 //! - 不完全 / 完全な Content-Length / chunked ボディの挙動 (Complete に到達するか)
 //! - close-delimited の `mark_eof` 経路
-//! - HTTP/1.1 完全一致以外で Transfer-Encoding を拒否すること
+//! - 不正な HTTP-version は start-line で拒否し、HTTP/1.1 完全一致以外で Transfer-Encoding を拒否すること
 //! - Transfer-Encoding 値の OWS 解釈で Unicode 空白 (NBSP / U+2028 / 全角空白) を許容しないこと
 //!   (smuggling 対策)
 //! - request-target のパーセントエンコーディング検証 (`%00`、不完全、無効 16 進など)
@@ -22,7 +22,7 @@
 //!
 //! 単体テストはこの空白を埋めるために用意している。
 
-use shiguredo_http11::{BodyKind, BodyProgress, RequestDecoder, ResponseDecoder};
+use shiguredo_http11::{BodyKind, BodyProgress, Error, RequestDecoder, ResponseDecoder};
 
 /// 不完全な Content-Length リクエストボディのテスト
 ///
@@ -1088,7 +1088,7 @@ fn http11_with_transfer_encoding_should_succeed() {
     assert!(matches!(body_kind, BodyKind::Chunked));
 }
 
-/// HTTP/1.1 以外の version (HTTP/0.9 / 2.0 / 3.0 / RTSP/x / FOO/1.0 / case 違い) で
+/// HTTP/1.1 以外の version (HTTP/0.9 / 2.0 / 3.0 / RTSP/x / FOO/1.0) で
 /// `Transfer-Encoding: chunked` が来たリクエストは reject する
 fn assert_request_te_rejected(version: &str) {
     let mut decoder = RequestDecoder::new();
@@ -1145,18 +1145,23 @@ fn foo10_request_with_transfer_encoding_should_fail() {
     assert_request_te_rejected("FOO/1.0");
 }
 
-// version 文字列は case-sensitive (`is_valid_protocol_version` でも大文字限定)
+/// HTTP の version 文字列は case-sensitive (`HTTP-name = %s"HTTP"` のみ受理)
 #[test]
 fn lower_case_http11_request_with_transfer_encoding_should_fail() {
-    // "http/1.1" は is_valid_protocol_version で reject されるため start_line パース時点で
-    // 別エラー経路に入る。本テストは「HTTP/1.1 完全一致以外」の網羅性確認のための
-    // 補助検証として、is_valid_protocol_version で reject されることだけを確認する。
+    // "http/1.1" は is_valid_protocol_version で reject されるため start-line パース時点で
+    // エラーになる。TE の version 判定まで到達しないことを確認する。
     let mut decoder = RequestDecoder::new();
     decoder
         .feed(b"POST / http/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n")
         .expect("ボディのデコードは成功するはず (実装バグ)");
-    let result = decoder.decode_headers();
-    assert!(result.is_err());
+    let err = decoder
+        .decode_headers()
+        .expect_err("小文字の HTTP-version は start-line で拒否されるはず (実装バグ)");
+    assert!(
+        matches!(&err, Error::InvalidData(msg) if msg.contains("invalid protocol version")),
+        "start-line の version 検証エラーを期待したが {:?} だった",
+        err
+    );
 }
 
 /// ResponseDecoder 側でも同じく HTTP/1.1 完全一致以外で reject する

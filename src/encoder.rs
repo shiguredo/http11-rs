@@ -13,18 +13,11 @@ use crate::request_target::{RequestTargetForm, detect_scheme};
 use crate::response::Response;
 use crate::uri::Uri;
 use crate::validate::{
-    is_valid_field_value, is_valid_reason_phrase, is_valid_request_target, is_valid_status_code,
-    trim_ows,
+    is_valid_field_value, is_valid_protocol_version, is_valid_reason_phrase,
+    is_valid_request_target, is_valid_status_code, requires_host_header, trim_ows,
 };
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-
-/// エンコード用のバージョン文字列バリデーション
-///
-/// VCHAR のみ (SP/CTL 禁止)。RTSP 等の非 HTTP プロトコルにも対応。
-fn is_valid_version_for_encode(version: &str) -> bool {
-    !version.is_empty() && version.bytes().all(|b| matches!(b, 0x21..=0x7E))
-}
 
 /// `usize` を 16 進数 ASCII (小文字) としてバッファに書き込む
 ///
@@ -217,7 +210,7 @@ fn validate_request_fields(request: &Request) -> Result<(), EncodeError> {
     validate_request_target_form(request.method(), request.uri())?;
 
     // バージョンの検証
-    if !is_valid_version_for_encode(request.version()) {
+    if !is_valid_protocol_version(request.version()) {
         return Err(EncodeError::InvalidVersion {
             version: request.version().to_string(),
         });
@@ -363,7 +356,7 @@ fn validate_request_target_form(method: &str, uri: &str) -> Result<(), EncodeErr
 /// レスポンスフィールドのバリデーション
 fn validate_response_fields(response: &Response) -> Result<(), EncodeError> {
     // バージョンの検証
-    if !is_valid_version_for_encode(HttpHead::version(response)) {
+    if !is_valid_protocol_version(HttpHead::version(response)) {
         return Err(EncodeError::InvalidVersion {
             version: HttpHead::version(response).to_string(),
         });
@@ -444,7 +437,8 @@ fn validate_host_header(request: &Request) -> Result<(), EncodeError> {
 
     // RFC 9112 Section 3.2: Host ヘッダーの欠落が 400 必須なのは HTTP/1.1 のみ。
     // HTTP/1.0 では Host は任意だが、存在する場合は重複・不正値を検証する。
-    if request.version() == "HTTP/1.1" && host_headers.is_empty() {
+    // 判定はデコーダーと共通の関数を使い、食い違いを防ぐ。
+    if requires_host_header(request.version()) && host_headers.is_empty() {
         return Err(EncodeError::MissingHostHeader);
     }
 

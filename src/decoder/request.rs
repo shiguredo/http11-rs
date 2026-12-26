@@ -19,7 +19,9 @@ use crate::request::Request;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::validate::{is_valid_protocol_version, is_valid_request_target, is_valid_token};
+use crate::validate::{
+    is_valid_protocol_version, is_valid_request_target, is_valid_token, requires_host_header,
+};
 
 use super::body::{
     BodyDecoder, BodyKind, BodyProgress, collect_declared_trailers, find_line_from,
@@ -436,8 +438,9 @@ impl<D: Decompressor> RequestDecoder<D> {
                                 .collect();
                             // RFC 9112 Section 3.2: Host の欠落が 400 必須なのは
                             // HTTP/1.1 のみ。HTTP/1.0 では任意だが、存在する場合は
-                            // 重複・不正値を検証する。
-                            if version == "HTTP/1.1" && host_headers.is_empty() {
+                            // 重複・不正値を検証する。判定はエンコーダーと共通の
+                            // 関数を使い、食い違いを防ぐ。
+                            if requires_host_header(version) && host_headers.is_empty() {
                                 return Err(Error::InvalidData(
                                     "HTTP/1.1 request missing Host header".to_string(),
                                 ));
