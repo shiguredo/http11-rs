@@ -2,8 +2,8 @@
 
 use crate::compression::{CompressionError, CompressionStatus, Compressor, NoCompression};
 use crate::decoder::{
-    HttpHead, TransferEncodingResult, parse_transfer_encoding_for_request,
-    parse_transfer_encoding_for_response,
+    HttpHead, TransferEncodingResult, has_transfer_encoding_header,
+    parse_transfer_encoding_for_request, parse_transfer_encoding_for_response,
 };
 use crate::error::{EncodeError, Error};
 use crate::header_name::HeaderName;
@@ -422,6 +422,32 @@ fn transfer_encoding_error(error: Error) -> EncodeError {
     }
 }
 
+/// Transfer-Encoding ヘッダーの version 制約を検証する
+///
+/// RFC 9112 Section 6.1: Transfer-Encoding は HTTP/1.1 でのみ定義される
+/// RFC 2326 Section 5: RTSP では Transfer-Encoding は定義されない
+///
+/// Transfer-Encoding ヘッダーが存在し、version が HTTP/1.1 完全一致でない場合は
+/// `InvalidHeaderValue` を返す。既存の Transfer-Encoding の構文検証、
+/// Content-Length との共存検証と ABNF 検証、ステータスコードごとの禁止、
+/// CONNECT の content 禁止の後に呼ぶ。空の Transfer-Encoding もヘッダー存在として
+/// 拒否する。
+///
+/// 本実装は本リリース時点の RFC 9112 Section 6.1 と RFC 2326 Section 5 に基づく。
+/// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
+fn validate_transfer_encoding_version(
+    headers: &[(HeaderName, String)],
+    version: &str,
+) -> Result<(), EncodeError> {
+    if version != "HTTP/1.1" && has_transfer_encoding_header(headers) {
+        return Err(EncodeError::InvalidHeaderValue {
+            name: "Transfer-Encoding".to_string(),
+            value: "Transfer-Encoding is only defined for HTTP/1.1".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Host ヘッダーの詳細バリデーション (リクエスト用)
 ///
 /// RFC 9112 Section 3.2:
@@ -709,6 +735,8 @@ fn validate_connect_request_framing(
 /// `Transfer-Encoding: chunked` が指定されている場合、body の有無に関わらず
 /// chunked フレーミング (終端チャンクを含む) でエンコードする。リクエストでは
 /// chunked 以外の Transfer-Encoding は拒否する。
+/// Transfer-Encoding ヘッダーは HTTP/1.1 完全一致以外の version では拒否する
+/// (RFC 9112 Section 6.1)。
 ///
 /// # CONNECT リクエスト
 ///
@@ -753,6 +781,9 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>, EncodeError> {
 
     // RFC 9110 Section 9.3.6: CONNECT リクエストに content を含む入力を拒否する
     validate_connect_request_framing(request, content_length)?;
+
+    // RFC 9112 Section 6.1: Transfer-Encoding は HTTP/1.1 完全一致以外で拒否する
+    validate_transfer_encoding_version(HttpHead::headers(request), request.version())?;
 
     // Content-Length ヘッダーの値と body.len() の整合性を検証
     // body == None の場合は body 長 0 として扱う
@@ -824,6 +855,10 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>, EncodeError> {
 /// chunked 以外の Transfer-Encoding が指定されている場合、body は
 /// close-delimited として生のまま送られるため、呼び出し側がレスポンス後に
 /// 接続を close する責務を持つ。
+/// Transfer-Encoding ヘッダーは HTTP/1.1 完全一致以外の version では拒否する
+/// (RFC 9112 Section 6.1)。
+/// 1xx / 204 / 空ボディの 205 の禁止は version 検査より先に判定し、
+/// 205 の非空ボディは `ForbiddenBodyFor205` が先行する。
 ///
 /// # CONNECT 2xx レスポンスについて
 ///
@@ -903,6 +938,9 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>, EncodeError> {
         }
     }
 
+    // RFC 9112 Section 6.1: Transfer-Encoding は HTTP/1.1 完全一致以外で拒否する
+    validate_transfer_encoding_version(HttpHead::headers(response), HttpHead::version(response))?;
+
     let mut buf = allocate_encode_buffer(estimate_response_capacity(response));
 
     // ステータス行: VERSION SP STATUS-CODE SP REASON-PHRASE CRLF
@@ -971,6 +1009,7 @@ impl Request {
     /// Content-Length の競合等) は encode 時に検出され `Err` を返す。
     ///
     /// RFC 9112 Section 3.2: HTTP/1.1 リクエストには Host ヘッダーが必須
+    /// RFC 9112 Section 6.1: Transfer-Encoding は HTTP/1.1 完全一致の version でのみ許可
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         encode_request(self)
     }
@@ -985,6 +1024,7 @@ impl Response {
     ///
     /// RFC 9112 Section 6.1: 1xx / 204 レスポンスに Transfer-Encoding を含めてはならない
     /// RFC 9112 Section 6.2: Transfer-Encoding と Content-Length は同時に送信してはならない
+    /// RFC 9112 Section 6.1: Transfer-Encoding は HTTP/1.1 完全一致の version でのみ許可
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         encode_response(self)
     }
@@ -1069,6 +1109,8 @@ fn encode_chunks_capacity(chunks: &[&[u8]]) -> Option<usize> {
 ///
 /// RFC 9112 Section 3.2: HTTP/1.1 リクエストには Host ヘッダーが必須
 /// RFC 9112 Section 6.2: Transfer-Encoding と Content-Length は同時に送信してはならない
+/// Transfer-Encoding ヘッダーは HTTP/1.1 完全一致以外の version では拒否する
+/// (RFC 9112 Section 6.1)。
 ///
 /// # CONNECT リクエスト
 ///
@@ -1114,6 +1156,9 @@ pub fn encode_request_headers(request: &Request) -> Result<Vec<u8>, EncodeError>
     // RFC 9110 Section 9.3.6: CONNECT リクエストに content を含む入力を拒否する
     validate_connect_request_framing(request, content_length)?;
 
+    // RFC 9112 Section 6.1: Transfer-Encoding は HTTP/1.1 完全一致以外で拒否する
+    validate_transfer_encoding_version(HttpHead::headers(request), request.version())?;
+
     // Content-Length の値とボディ長の整合性を検証
     // CONNECT でここに到達するのは Content-Length: 0 と空ボディの組み合わせだけなので
     // この検証は必ず成功する。
@@ -1157,6 +1202,10 @@ pub fn encode_request_headers(request: &Request) -> Result<Vec<u8>, EncodeError>
 ///
 /// RFC 9112 Section 6.1: 1xx / 204 レスポンスに Transfer-Encoding を含めてはならない
 /// RFC 9112 Section 6.2: Transfer-Encoding と Content-Length は同時に送信してはならない
+/// Transfer-Encoding ヘッダーは HTTP/1.1 完全一致以外の version では拒否する
+/// (RFC 9112 Section 6.1)。
+/// 1xx / 204 / 205 の禁止は version 検査より先に判定する。205 はボディを見ないため
+/// `ForbiddenTransferEncoding` になる。
 ///
 /// # CONNECT 2xx レスポンスについて
 ///
@@ -1231,6 +1280,9 @@ pub fn encode_response_headers(response: &Response) -> Result<Vec<u8>, EncodeErr
         }
     }
 
+    // RFC 9112 Section 6.1: Transfer-Encoding は HTTP/1.1 完全一致以外で拒否する
+    validate_transfer_encoding_version(HttpHead::headers(response), HttpHead::version(response))?;
+
     let mut buf = Vec::new();
 
     // ステータス行: VERSION SP STATUS-CODE SP REASON-PHRASE CRLF
@@ -1262,6 +1314,7 @@ impl Request {
     /// encode 時に検出され `Err` を返す。
     ///
     /// RFC 9112 Section 3.2: HTTP/1.1 リクエストには Host ヘッダーが必須
+    /// RFC 9112 Section 6.1: Transfer-Encoding は HTTP/1.1 完全一致の version でのみ許可
     pub fn encode_headers(&self) -> Result<Vec<u8>, EncodeError> {
         encode_request_headers(self)
     }
@@ -1274,6 +1327,7 @@ impl Response {
     ///
     /// RFC 9112 Section 6.1: 1xx / 204 レスポンスに Transfer-Encoding を含めてはならない
     /// RFC 9112 Section 6.2: Transfer-Encoding と Content-Length は同時に送信してはならない
+    /// RFC 9112 Section 6.1: Transfer-Encoding は HTTP/1.1 完全一致の version でのみ許可
     pub fn encode_headers(&self) -> Result<Vec<u8>, EncodeError> {
         encode_response_headers(self)
     }

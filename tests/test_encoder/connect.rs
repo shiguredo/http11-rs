@@ -162,21 +162,40 @@ fn test_encode_request_connect_rejects_content() {
         Err(EncodeError::ConnectRequestWithContent)
     ));
 
-    // HTTP/1.0 + Transfer-Encoding (CONNECT では version に関係なく拒否する)
-    let req = Request::with_version(Method::CONNECT, "example.com:443", "HTTP/1.0")
-        .expect("リクエストの構築は成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Host"), "example.com:443")
-        .expect("Host の設定は成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Transfer-Encoding"), "chunked")
-        .expect("Transfer-Encoding の設定は成功するはず (実装バグ)");
-    assert!(matches!(
-        encode_request(&req),
-        Err(EncodeError::ConnectRequestWithContent)
-    ));
-    assert!(matches!(
-        encode_request_headers(&req),
-        Err(EncodeError::ConnectRequestWithContent)
-    ));
+    // HTTP/1.0 / RTSP/1.0 + Transfer-Encoding (CONNECT では version に関係なく拒否する)
+    for version in ["HTTP/1.0", "RTSP/1.0"] {
+        let req = Request::with_version(Method::CONNECT, "example.com:443", version)
+            .expect("リクエストの構築は成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Host"), "example.com:443")
+            .expect("Host の設定は成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Transfer-Encoding"), "chunked")
+            .expect("Transfer-Encoding の設定は成功するはず (実装バグ)");
+        assert!(
+            matches!(
+                encode_request(&req),
+                Err(EncodeError::ConnectRequestWithContent)
+            ),
+            "{version} の CONNECT + TE は encode_request で ConnectRequestWithContent になるはず"
+        );
+        assert!(
+            matches!(
+                encode_request_headers(&req),
+                Err(EncodeError::ConnectRequestWithContent)
+            ),
+            "{version} の CONNECT + TE は encode_request_headers で ConnectRequestWithContent になるはず"
+        );
+        assert!(
+            matches!(req.encode(), Err(EncodeError::ConnectRequestWithContent)),
+            "{version} の CONNECT + TE は Request::encode で ConnectRequestWithContent になるはず"
+        );
+        assert!(
+            matches!(
+                req.encode_headers(),
+                Err(EncodeError::ConnectRequestWithContent)
+            ),
+            "{version} の CONNECT + TE は Request::encode_headers で ConnectRequestWithContent になるはず"
+        );
+    }
 }
 
 /// CONNECT リクエストの Content-Length / Transfer-Encoding 検証は既存のエラー種別を返す

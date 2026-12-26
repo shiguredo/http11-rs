@@ -107,6 +107,11 @@
 - [FIX] CONNECT への 204 応答が bodyless 判定に吸収されてトンネルにならないのを修正する
   - CONNECT 2xx の判定を HEAD / 1xx / 204 / 304 の bodyless 判定より先に行い、204 でも Content-Length / Transfer-Encoding を無視して除去し、`BodyKind::Tunnel` を返す
   - @voluntas
+- [FIX] HTTP/1.0 / RTSP などの Transfer-Encoding の送受信チェックを揃える
+  - エンコーダーの `encode_request` / `encode_request_headers` / `encode_response` / `encode_response_headers` が HTTP/1.1 完全一致以外の version で Transfer-Encoding を version 検査で拒否する (`InvalidHeaderValue`、既存の検証が先行する場合はそのエラー)
+  - レスポンスデコーダーが Transfer-Encoding の version 検査を CONNECT 2xx と bodyless 応答の判定より前に実行し、HTTP/1.0 の HEAD / 1xx / 204 / 304 / CONNECT 2xx の Transfer-Encoding も拒否する
+  - 空の Transfer-Encoding もヘッダー存在として扱い、HTTP/1.1 以外の version では拒否する
+  - @voluntas
 
 ### misc
 

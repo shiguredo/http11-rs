@@ -4,7 +4,7 @@
 //! - Transfer-Encoding の組み合わせ (gzip, chunked / deflate, chunked / etc.) の BodyKind 判定
 //! - 空の Transfer-Encoding の存在判定 (RFC 9112 Section 6.3)
 //! - Content-Length のカンマ区切り表記の整合性
-//! - HTTP/1.0 / 1.1 の Transfer-Encoding 受理可否
+//! - HTTP/1.1 以外と HTTP/1.1 の Transfer-Encoding 受理可否
 //! - chunked パラメータ (`chunked; q=...`) 拒否 (RFC 9112 Section 7.1)
 //! - chunked トレーラー (禁止フィールド、ホワイトリスト、サイズ / 行長制限)
 //! - chunked データ後の CRLF 分割到着
@@ -533,7 +533,8 @@ fn test_cl_comma_empty_only_error() {
 }
 
 // ========================================
-// HTTP/1.0 + Transfer-Encoding 拒否テスト (RFC 9112 Section 6.1)
+// HTTP/1.1 以外 + Transfer-Encoding 拒否テスト
+// (RFC 9112 Section 6.1 / RFC 2326 Section 5)
 // リクエスト側は decode_body.rs の `http10_with_transfer_encoding_should_fail` で網羅する。
 // ========================================
 
@@ -561,6 +562,96 @@ fn test_response_http11_transfer_encoding_ok() {
 
     let result = decoder.decode_headers();
     assert!(result.is_ok());
+}
+
+/// HTTP/1.1 以外の version で Transfer-Encoding が付いた bodyless 応答と
+/// CONNECT 2xx 応答は version 検査で拒否される
+#[test]
+fn test_response_non_http11_transfer_encoding_bodyless_and_connect_error() {
+    let cases = [
+        (Some("HEAD"), 200, "OK"),
+        (None, 100, "Continue"),
+        (None, 101, "Switching Protocols"),
+        (None, 204, "No Content"),
+        (None, 304, "Not Modified"),
+        (Some("CONNECT"), 200, "OK"),
+        (Some("CONNECT"), 204, "No Content"),
+    ];
+
+    // HTTP/1.0 と RTSP/1.0 の bodyless / CONNECT 2xx 応答について、
+    // chunked と空の Transfer-Encoding の全組み合わせを検証する
+    for version in ["HTTP/1.0", "RTSP/1.0"] {
+        for &(method, status, reason) in &cases {
+            for te_value in ["chunked", ""] {
+                let te_line = if te_value.is_empty() {
+                    "Transfer-Encoding:"
+                } else {
+                    "Transfer-Encoding: chunked"
+                };
+                let response = format!("{version} {status} {reason}\r\n{te_line}\r\n\r\n");
+                let mut decoder = ResponseDecoder::new();
+                if let Some(method) = method {
+                    decoder.set_request_method(method);
+                }
+                decoder
+                    .feed(response.as_bytes())
+                    .expect("ボディのデコードは成功するはず (実装バグ)");
+                let err = match decoder.decode_headers() {
+                    Ok(result) => {
+                        panic!(
+                            "{version} {status} method={method:?} TE={te_value:?}: エラーになるはず: {result:?}"
+                        );
+                    }
+                    Err(err) => err,
+                };
+                match err {
+                    Error::InvalidData(message) => {
+                        assert_eq!(
+                            message, "Transfer-Encoding is only defined for HTTP/1.1",
+                            "{version} {status} method={method:?} TE={te_value:?}: エラーメッセージが異なる"
+                        );
+                    }
+                    other => {
+                        panic!(
+                            "{version} {status} method={method:?} TE={te_value:?}: InvalidData を期待したが {other:?} だった"
+                        );
+                    }
+                }
+                assert!(
+                    !decoder.is_tunnel(),
+                    "{version} {status} method={method:?} TE={te_value:?}: version 検査エラー後はトンネルモードにならないはず"
+                );
+            }
+        }
+    }
+
+    // HTTP/0.9 と将来の HTTP/1.2 の HEAD 応答も version 完全一致検査で拒否する
+    for version in ["HTTP/0.9", "HTTP/1.2"] {
+        let response = format!("{version} 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        let mut decoder = ResponseDecoder::new();
+        decoder.set_request_method("HEAD");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let err = decoder
+            .decode_headers()
+            .expect_err("HEAD 応答 + TE はエラーになるはず");
+        match err {
+            Error::InvalidData(message) => {
+                assert_eq!(
+                    message, "Transfer-Encoding is only defined for HTTP/1.1",
+                    "{version} の HEAD 応答 + TE のエラーメッセージが異なる"
+                );
+            }
+            other => {
+                panic!("{version} の HEAD 応答 + TE: InvalidData を期待したが {other:?} だった");
+            }
+        }
+        assert!(
+            !decoder.is_tunnel(),
+            "{version} の HEAD 応答 + TE: version 検査エラー後はトンネルモードにならないはず"
+        );
+    }
 }
 
 // ========================================

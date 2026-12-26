@@ -1,7 +1,7 @@
 # HTTP/1.0 の Transfer-Encoding の送受信チェックを揃える
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-27
 - Branch: feature/fix-http10-transfer-encoding
 - Polished: 2026-12-27
 
@@ -160,3 +160,31 @@ HTTP/1.0 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n   (set_request_met
 - `src/encoder.rs` の 4 関数、`src/decoder/response.rs` の `ResponseDecoder::determine_body_kind` / `ResponseDecoder::set_request_method` / `ResponseDecoder::is_tunnel`、`src/decoder/body.rs` の `BodyKind::CloseDelimited` / `BodyKind::Tunnel` の doc、`skills/shiguredo-http11/SKILL.md` が新しい version 制約を説明し、無条件の記述が残っていない
 - `make fmt && make clippy && make check && make test` が成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
+
+## 解決方法
+
+- `src/encoder.rs` に `validate_transfer_encoding_version` を追加し、`encode_request`、`encode_request_headers`、`encode_response`、`encode_response_headers` の既存検証の後ろから呼ぶようにした。Transfer-Encoding ヘッダーの存在判定には decoder の `has_transfer_encoding_header` を `pub(crate)` で共有し、空の Transfer-Encoding もヘッダー存在として扱う。
+  HTTP/1.1 完全一致以外の version で Transfer-Encoding が存在する場合は `EncodeError::InvalidHeaderValue { name: "Transfer-Encoding", value: "Transfer-Encoding is only defined for HTTP/1.1" }` を返す。新しい `EncodeError` variant は追加していない。
+- 検証順序は既存のエラー優先順位を維持した。リクエストは TE 構文 → TE と CL の共存 → CL の ABNF → CONNECT の content 禁止 → version 検査、レスポンスは TE 構文 → TE と CL の共存 → 1xx / 204 の TE 禁止 → 1xx / 204 の CL 禁止 → 205 の制約 → CL の ABNF → version 検査である。
+  CONNECT + HTTP/1.0 / RTSP + 有効な TE は `ConnectRequestWithContent`、1xx / 204 と空ボディの 205 + 有効な TE は
+  `ForbiddenTransferEncoding`、非空ボディの 205 + TE は `encode_response` が `ForbiddenBodyFor205` で
+  `encode_response_headers` が `ForbiddenTransferEncoding`、TE と CL の共存は
+  `ConflictingTransferEncodingAndContentLength`、リクエストの空 TE は既存の `InvalidHeaderValue` value が優先される。
+- `src/decoder/response.rs` の `ResponseDecoder::determine_body_kind` で、version を引数として受け取り、先頭で HTTP/1.1 完全一致以外かつ Transfer-Encoding ヘッダー存在時に `Error::InvalidData("Transfer-Encoding is only defined for HTTP/1.1")` を返すようにした。
+  これにより CONNECT 2xx 判定と HEAD / 1xx / 204 / 304 の bodyless 早期リターンより前に version 検査が実行され、HTTP/1.0 / RTSP などの bodyless 応答と CONNECT 2xx 応答に付いた TE (chunked と空の両方) も拒否される。HTTP/1.1 の既存挙動と `RequestDecoder` の挙動は変更していない。
+- `src/decoder/response.rs` の `determine_body_kind` doc の判定順序と接続クローズ責務、`set_request_method` / `is_tunnel` doc、
+  `src/decoder/body.rs` の `BodyKind::CloseDelimited` / `Tunnel` doc、`src/decoder/body.rs` の `has_transfer_encoding_header` doc、
+  `src/error.rs` の `InvalidHeaderValue` doc、`src/encoder.rs` の 4 関数と wrapper
+  (`Request::encode` / `encode_headers`、`Response::encode` / `encode_headers`) の doc を実装に合わせて更新した。
+  `skills/shiguredo-http11/SKILL.md` には version 制約、空 TE の扱い、エンコーダーとデコーダーの bodyless / CONNECT 2xx / close-delimited の差、既存エラー優先順位、受信側の接続クローズ責務を記載し、`CHANGES.md` の `## develop` に `[FIX]` を追記した。
+- `tests/test_encoder/transfer_encoding.rs` を追加し、HTTP/1.0 / HTTP/0.9 / RTSP/1.0 / RTSP/2.0 / FOO/1.1 / HTTP/1.2 の
+  リクエスト・レスポンスで 4 関数と wrapper 4 経路が version エラーになること、空 TE の version 制約、HTTP/1.1 の空 TE と 304 の受理、
+  1xx / 204 / 205 + 空 TE の既存エラー、省略ボディ (`omit_body(true)`) の version 検査、CONNECT の優先順位、TE と CL の共存、
+  リクエストとレスポンスの TE 構文違反が version 検査より先になることを検証した。
+  `tests/test_encoder/connect.rs` の既存 HTTP/1.0 CONNECT + TE テストを HTTP/1.0 と RTSP/1.0 の 4 経路検証に拡張した。
+  `tests/test_decoder/body.rs` では HTTP/1.0 と RTSP/1.0 の HEAD / 100 / 101 / 204 / 304 / CONNECT 200 / CONNECT 204 に chunked と空 TE を付けた 28 ケース、HTTP/0.9 と HTTP/1.2 の HEAD 代表ケースで `Error::InvalidData` と `!is_tunnel()` を検証した。
+- `/review-diff-code` は 3 周と最終確認を 2 レビュアーずつ実施し、致命的・重要の指摘が 0 件になるまで修正した。
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace --exclude shiguredo_tokio_http11` (test_decoder 224 件、test_encoder 123 件、PBT を含む)、
+  `cargo test -p shiguredo_tokio_http11 --lib` (41 件)、`prek run --files <変更ファイル>` が成功した。
+  Docker / nginx が必要な nginx 結合テストはローカル環境では実行できないため CI で確認する。
