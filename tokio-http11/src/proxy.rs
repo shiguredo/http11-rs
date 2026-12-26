@@ -674,13 +674,16 @@ async fn handle_client(
     );
     debug!(count = req_head.headers().len(), "Received headers");
 
-    // CONNECT (RFC 9110 Section 9.3.6) は reverse proxy の責務外 (任意宛先への
-    // トンネル化は forward proxy 機能) として 405 Method Not Allowed で拒否する。
+    // CONNECT (RFC 9110 Section 9.3.6) のうち受理されたもの (ヘッダーのみ /
+    // Content-Length: 0) は、reverse proxy の責務外 (任意宛先へのトンネル化は
+    // forward proxy 機能) という設計判断により 405 Method Not Allowed で拒否する。
     // RFC 9110 Section 15.5.6 + Section 10.2.1: 405 では `Allow` ヘッダーで
     // 許可メソッド一覧を返す MUST。
-    // decoder は CONNECT 受信で Tunnel phase に遷移しているため後続の
+    // decoder は受理した CONNECT 受信で Tunnel phase に遷移しているため後続の
     // decode_headers() / decode() / peek_body() は使えず、本判定を抜けると
-    // ハンドラがハングする経路を持つ。
+    // ハンドラがハングする経路を持つ。受理されない CONNECT (content を宣言する場合や
+    // Content-Length / Transfer-Encoding が不正な場合) は decode_headers() が InvalidData
+    // を返し、接続クローズのみ行う (HTTP 400 応答は未実装)。
     if matches!(req_body_kind, BodyKind::Tunnel) {
         info!(method = %req_head.method(), "CONNECT rejected with 405 Method Not Allowed");
         let response = Response::with_status(StatusCode::METHOD_NOT_ALLOWED)

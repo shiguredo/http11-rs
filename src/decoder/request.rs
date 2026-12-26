@@ -25,8 +25,8 @@ use crate::validate::{
 
 use super::body::{
     BodyDecoder, BodyKind, BodyProgress, collect_declared_trailers, find_line_from,
-    parse_header_line, parse_request_target_form, resolve_body_headers_for_request,
-    validate_request_target_for_method,
+    has_transfer_encoding_header, parse_header_line, parse_request_target_form,
+    resolve_body_headers_for_request, validate_request_target_for_method,
 };
 use super::buffer;
 use super::head::RequestHead;
@@ -292,12 +292,50 @@ impl<D: Decompressor> RequestDecoder<D> {
 
     /// トンネルモードかどうかを判定
     ///
-    /// CONNECT リクエストのヘッダーを受信した直後はトンネルモードになる。
+    /// 受理した CONNECT リクエスト (ヘッダーのみ / `Content-Length: 0`) のヘッダーを
+    /// 受信した直後はトンネルモードになる。content を宣言する CONNECT や不正な
+    /// フレーミングの CONNECT はエラーになりトンネルモードに入らない。
     /// サーバが 2xx で応答できる場合、ここから先のバイト列はトンネルデータ
     /// として扱う。サーバが 4xx/5xx を返す場合は接続をクローズするか、
     /// `reset()` でデコーダーをリセットして通常モードに戻す。
     pub fn is_tunnel(&self) -> bool {
         matches!(self.phase, DecodePhase::Tunnel)
+    }
+
+    /// CONNECT リクエストのフレーミングを検証する
+    ///
+    /// RFC 9110 Section 9.3.6: "A CONNECT request message does not have content."
+    /// CONNECT 受信時はヘッダー終端直後の任意バイト列をトンネルデータとして扱う必要が
+    /// ある。`BodyKind::None` で Complete 遷移すると後続バイトが「次の HTTP リクエスト」
+    /// として decode_headers で parse され、HTTP Request Smuggling 経路を生む
+    /// (RFC 9931 Section 4.1 / Section 8)。ResponseDecoder の 2xx 応答経路と対称に
+    /// `BodyKind::Tunnel` に遷移させ、`take_remaining()` で透過的に転送できるようにする。
+    ///
+    /// RFC 9112 Section 6 / 6.1 / 6.3 と RFC 9110 Section 8.6 に従い、
+    /// Transfer-Encoding の構文、Content-Length の ABNF と複数値の一致
+    /// (RFC 9112 Section 6.3 item 5)、Transfer-Encoding と Content-Length の競合を
+    /// `resolve_body_headers_for_request` で検証する。受信者向け例外
+    /// (RFC 9112 Section 6.3 item 5) により、同じ値の複数 Content-Length ヘッダー行と
+    /// カンマ区切りは受理する。そのうえで CONNECT では content を宣言する
+    /// Transfer-Encoding ヘッダーまたは 0 以外の Content-Length を拒否する。
+    /// `determine_body_kind` が行う TE version 検査と max_body_size 検査は CONNECT には
+    /// 適用しない。
+    ///
+    /// 本実装は本リリース時点の RFC 9110 Section 9.3.6 と RFC 9112 Section 6 / 6.1 /
+    /// 6.3 に基づく。将来の RFC 改訂や erratum で規則が変更される可能性がある。
+    fn validate_connect_request_framing(&self) -> Result<(), Error> {
+        let (_, content_length) = resolve_body_headers_for_request(&self.headers)?;
+        // Transfer-Encoding ヘッダーの有無で判定する。現在の
+        // resolve_body_headers_for_request は chunked 以外の Transfer-Encoding を
+        // エラーにするが、将来の受理範囲変更で CONNECT の TE がすり抜けないようにする。
+        if has_transfer_encoding_header(&self.headers)
+            || content_length.is_some_and(|length| length != 0)
+        {
+            return Err(Error::InvalidData(
+                "CONNECT request must not have content".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// ボディモードを決定
@@ -459,32 +497,17 @@ impl<D: Decompressor> RequestDecoder<D> {
                                 ));
                             }
 
-                            // RFC 9110 Section 9.3.6:
-                            // "A CONNECT request message does not have content."
-                            // "When a server responds with a 2xx (Successful) status code to a
-                            //  CONNECT request, the connection becomes a tunnel immediately
-                            //  after the header section, with the connection used as-is to
-                            //  convey the data of the tunnel."
-                            //
-                            // CONNECT 受信時はヘッダー終端直後の任意バイト列をトンネルデータと
-                            // して扱う必要がある。`BodyKind::None` で Complete 遷移してしまうと
-                            // 後続バイトが「次の HTTP リクエスト」として decode_headers で
-                            // parse されはじめ、HTTP Request Smuggling 経路を生む
-                            // (RFC 9931 Section 4.1 / Section 8)。
-                            // ResponseDecoder の 2xx 応答経路と対称に `BodyKind::Tunnel` に
-                            // 遷移させ、`take_remaining()` で transparent に転送できるようにする。
-                            //
-                            // CONNECT 失敗時 (サーバが 4xx/5xx を返す等) は呼出側で `reset()`
-                            // して通常のリクエスト処理に戻すか、接続をクローズする。
-                            //
-                            // RFC は CONNECT リクエスト側の Content-Length / Transfer-Encoding
-                            // を MUST NOT としていない (MUST NOT は 2xx レスポンス側の制約)
-                            // ため、それらヘッダーが付いていても即エラーにはしない。
+                            // CONNECT は content を持たないため、フレーミング検証
+                            // (validate_connect_request_framing) のうえでヘッダーのみまたは
+                            // Content-Length: 0 だけを BodyKind::Tunnel として受理する。
+                            // 受理後の後続バイトはトンネルデータとして take_remaining() で
+                            // 取得できる。
                             let method_name = start_line_ref.split(' ').next().unwrap_or("");
                             let body_kind =
                                 if Method::from_validated_bytes(method_name.as_bytes().to_vec())
                                     == "CONNECT"
                                 {
+                                    self.validate_connect_request_framing()?;
                                     BodyKind::Tunnel
                                 } else {
                                     self.determine_body_kind(version)?

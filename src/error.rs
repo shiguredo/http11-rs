@@ -161,6 +161,18 @@ pub enum EncodeError {
     /// 205 Reset Content レスポンスにボディが含まれている
     /// RFC 9110 Section 15.3.6: 205 レスポンスはボディを生成してはならない
     ForbiddenBodyFor205,
+    /// CONNECT リクエストが content を含む、または content を宣言している
+    /// RFC 9110 Section 9.3.6: "A CONNECT request message does not have content."
+    /// 空でないボディ、0 以外の Content-Length、リクエストで受理する
+    /// `Transfer-Encoding: chunked` を含む場合に返す。
+    /// 次のエラーは本 variant より優先して返る。
+    /// - Content-Length の文法違反とカンマ区切り: `InvalidContentLengthValue`
+    /// - 重複 Content-Length ヘッダー行の値の不一致と CONNECT の重複行:
+    ///   `DuplicateContentLength` (片方が文法違反の場合は `InvalidContentLengthValue`)
+    /// - Transfer-Encoding の構文違反、空値、chunked 以外の coding: `InvalidHeaderValue`
+    /// - Transfer-Encoding と Content-Length の共存:
+    ///   `ConflictingTransferEncodingAndContentLength`
+    ConnectRequestWithContent,
     /// 1xx / 204 レスポンスで Content-Length が設定されている
     /// RFC 9110 Section 8.6: サーバーは 1xx または 204 レスポンスに
     /// Content-Length を含めてはならない (MUST NOT)
@@ -208,8 +220,11 @@ pub enum EncodeError {
         /// 不正だった Content-Length ヘッダーの値
         value: String,
     },
-    /// Content-Length ヘッダーが複数存在し、値が不一致
-    /// RFC 9110 Section 8.6 / RFC 9112 Section 6.3
+    /// Content-Length ヘッダーの値が一致しない、または CONNECT リクエストで
+    /// Content-Length ヘッダー行が重複している
+    /// RFC 9110 Section 5.3: 送信者は同名フィールド行を重複生成してはならない (MUST NOT)
+    /// RFC 9110 Section 8.6 / RFC 9112 Section 6.3: 値が一致しない場合はエラー
+    /// 値の不一致は全メソッドで返し、CONNECT リクエストでは同じ値の重複行も拒否する。
     DuplicateContentLength,
 }
 
@@ -272,6 +287,12 @@ impl fmt::Display for EncodeError {
                     "205 Reset Content must not contain a body (RFC 9110 Section 15.3.6)"
                 )
             }
+            EncodeError::ConnectRequestWithContent => {
+                write!(
+                    f,
+                    "CONNECT request must not have content (RFC 9110 Section 9.3.6)"
+                )
+            }
             EncodeError::ForbiddenContentLength { status_code } => {
                 write!(
                     f,
@@ -327,7 +348,7 @@ impl fmt::Display for EncodeError {
             EncodeError::DuplicateContentLength => {
                 write!(
                     f,
-                    "duplicate Content-Length headers with mismatched values (RFC 9110 Section 8.6)"
+                    "duplicate Content-Length headers (RFC 9110 Section 5.3 / 8.6)"
                 )
             }
         }

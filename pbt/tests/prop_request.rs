@@ -202,7 +202,7 @@ fn prop_request_roundtrip() -> noprop::TestResult {
                 }
             }
             // リクエストでは CloseDelimited は使われない (RFC 9112)
-            // Tunnel はレスポンスのみで発生 (CONNECT 2xx)
+            // Tunnel は content を持たない CONNECT リクエストと CONNECT 2xx レスポンスで発生する
             BodyKind::CloseDelimited | BodyKind::None | BodyKind::Tunnel => {}
         }
 
@@ -351,7 +351,7 @@ fn prop_streaming_decode_request_with_body() -> noprop::TestResult {
                         }
                     }
                     // リクエストでは CloseDelimited は使われない (RFC 9112)
-                    // Tunnel はレスポンスのみで発生 (CONNECT 2xx)
+                    // Tunnel は content を持たない CONNECT リクエストと CONNECT 2xx レスポンスで発生する
                     BodyKind::CloseDelimited | BodyKind::None | BodyKind::Tunnel => {}
                 }
             }

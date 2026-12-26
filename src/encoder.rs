@@ -654,6 +654,53 @@ fn validate_content_length_headers(
     Ok(result)
 }
 
+/// CONNECT リクエストのフレーミングを検証する
+///
+/// 呼び出し側で Transfer-Encoding の構文検証と競合検出、Content-Length の ABNF 検証と
+/// 値の一致検証が済んでいる前提で呼ぶ。Content-Length の文法違反と値の不一致は
+/// 呼び出し側で先にエラーになる。CONNECT の受理・拒否の詳細は `encode_request` と
+/// `encode_request_headers` の doc を参照する。
+///
+/// RFC 9110 Section 9.3.6: "A CONNECT request message does not have content."
+/// RFC 9110 Section 5.3: 送信者は同名フィールド行を重複生成してはならない (MUST NOT)。
+/// Content-Length はカンマ区切りリストを許さないため、同じ値でも複数行を拒否する。
+///
+/// 本実装は本リリース時点の RFC 9110 Section 5.3 / 8.6 / 9.3.6 に基づく。将来の
+/// RFC 改訂や erratum で規則が変更される可能性がある。
+fn validate_connect_request_framing(
+    request: &Request,
+    content_length: Option<u64>,
+) -> Result<(), EncodeError> {
+    if request.method() != "CONNECT" {
+        return Ok(());
+    }
+
+    // RFC 9110 Section 5.3: 送信者は同名フィールド行を重複生成してはならない (MUST NOT)。
+    // Content-Length はカンマ区切りリストを許さないため、同じ値でも重複行を拒否する。
+    let content_length_header_count = HttpHead::headers(request)
+        .iter()
+        .filter(|(name, _)| *name == "Content-Length")
+        .count();
+    if content_length_header_count > 1 {
+        return Err(EncodeError::DuplicateContentLength);
+    }
+
+    // RFC 9110 Section 9.3.6: CONNECT リクエストは content を持たない
+    if request.has_header("Transfer-Encoding") {
+        return Err(EncodeError::ConnectRequestWithContent);
+    }
+
+    if content_length.is_some_and(|length| length != 0) {
+        return Err(EncodeError::ConnectRequestWithContent);
+    }
+
+    if request.body_bytes().is_some_and(|body| !body.is_empty()) {
+        return Err(EncodeError::ConnectRequestWithContent);
+    }
+
+    Ok(())
+}
+
 /// リクエストをエンコード
 ///
 /// RFC 9112 Section 3.2: HTTP/1.1 リクエストには Host ヘッダーが必須
@@ -662,6 +709,14 @@ fn validate_content_length_headers(
 /// `Transfer-Encoding: chunked` が指定されている場合、body の有無に関わらず
 /// chunked フレーミング (終端チャンクを含む) でエンコードする。リクエストでは
 /// chunked 以外の Transfer-Encoding は拒否する。
+///
+/// # CONNECT リクエスト
+///
+/// RFC 9110 Section 9.3.6 に従い、CONNECT リクエストはヘッダーのみ、単一の
+/// `Content-Length: 0` ヘッダー、空ボディだけを受理する。Transfer-Encoding、
+/// 0 以外の Content-Length、空でないボディ、複数の Content-Length ヘッダー行は
+/// エラーになる。カンマ区切り `0, 0` は `InvalidContentLengthValue`、
+/// Transfer-Encoding の未対応 coding や空値は `InvalidHeaderValue` になる。
 pub fn encode_request(request: &Request) -> Result<Vec<u8>, EncodeError> {
     // フィールドバリデーション
     validate_request_fields(request)?;
@@ -689,15 +744,21 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>, EncodeError> {
         return Err(EncodeError::ConflictingTransferEncodingAndContentLength);
     }
 
-    // RFC 9110 Section 9.3.6: "A CONNECT request message does not have content."
-    // ただし RFC は CONNECT リクエスト側に MUST NOT の制約を課していない。
-    // CONNECT の意味論的制約の判断はアプリケーション層の責務とする。
+    // Content-Length ヘッダーの ABNF 検証と値の一致検証
+    let content_length = if !transfer_encoding_chunked {
+        validate_content_length_headers(HttpHead::headers(request))?
+    } else {
+        None
+    };
 
-    // Content-Length ヘッダーの ABNF 検証と body.len() との整合性を検証
+    // RFC 9110 Section 9.3.6: CONNECT リクエストに content を含む入力を拒否する
+    validate_connect_request_framing(request, content_length)?;
+
+    // Content-Length ヘッダーの値と body.len() の整合性を検証
     // body == None の場合は body 長 0 として扱う
-    if !transfer_encoding_chunked
-        && let Some(header_value) = validate_content_length_headers(HttpHead::headers(request))?
-    {
+    // CONNECT でここに到達するのは Content-Length: 0 と空ボディの組み合わせだけなので
+    // この検証は必ず成功する。
+    if let Some(header_value) = content_length {
         let body_length = request.body_bytes().map(<[u8]>::len).unwrap_or(0) as u64;
         if header_value != body_length {
             return Err(EncodeError::ContentLengthMismatch {
@@ -1008,6 +1069,14 @@ fn encode_chunks_capacity(chunks: &[&[u8]]) -> Option<usize> {
 ///
 /// RFC 9112 Section 3.2: HTTP/1.1 リクエストには Host ヘッダーが必須
 /// RFC 9112 Section 6.2: Transfer-Encoding と Content-Length は同時に送信してはならない
+///
+/// # CONNECT リクエスト
+///
+/// RFC 9110 Section 9.3.6 に従い、CONNECT リクエストはヘッダーのみ、単一の
+/// `Content-Length: 0` ヘッダー、空ボディだけを受理する。Transfer-Encoding、
+/// 0 以外の Content-Length、空でないボディ、複数の Content-Length ヘッダー行は
+/// エラーになる。カンマ区切り `0, 0` は `InvalidContentLengthValue`、
+/// Transfer-Encoding の未対応 coding や空値は `InvalidHeaderValue` になる。
 pub fn encode_request_headers(request: &Request) -> Result<Vec<u8>, EncodeError> {
     // フィールドバリデーション
     validate_request_fields(request)?;
@@ -1035,13 +1104,20 @@ pub fn encode_request_headers(request: &Request) -> Result<Vec<u8>, EncodeError>
         return Err(EncodeError::ConflictingTransferEncodingAndContentLength);
     }
 
-    // Content-Length の値検証 (1*DIGIT ABNF + ボディ長との整合性)
-    // CONNECT リクエストは RFC 9110 Section 9.3.6 で content を持たず、
-    // CL 検証はアプリケーション層の責務とするためスキップする。
-    if request.method() != "CONNECT"
-        && !request.has_header("Transfer-Encoding")
-        && let Some(header_value) = validate_content_length_headers(HttpHead::headers(request))?
-    {
+    // Content-Length の ABNF 検証と値の一致検証
+    let content_length = if !request.has_header("Transfer-Encoding") {
+        validate_content_length_headers(HttpHead::headers(request))?
+    } else {
+        None
+    };
+
+    // RFC 9110 Section 9.3.6: CONNECT リクエストに content を含む入力を拒否する
+    validate_connect_request_framing(request, content_length)?;
+
+    // Content-Length の値とボディ長の整合性を検証
+    // CONNECT でここに到達するのは Content-Length: 0 と空ボディの組み合わせだけなので
+    // この検証は必ず成功する。
+    if let Some(header_value) = content_length {
         let body_length = request.body_bytes().map(<[u8]>::len).unwrap_or(0) as u64;
         if header_value != body_length {
             return Err(EncodeError::ContentLengthMismatch {
@@ -1050,11 +1126,6 @@ pub fn encode_request_headers(request: &Request) -> Result<Vec<u8>, EncodeError>
             });
         }
     }
-
-    // RFC 9110 Section 9.3.6: "A CONNECT request message does not have content."
-    // RFC は CONNECT リクエスト側に Content-Length / Transfer-Encoding を MUST NOT とはしていない。
-    // encode_request_headers はボディを扱わないため、CONNECT 専用チェックは不要。
-    // ヘッダーの有無による制約はアプリケーション層の責務とする。
 
     let mut buf = Vec::new();
 

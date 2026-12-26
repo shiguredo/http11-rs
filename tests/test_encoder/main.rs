@@ -1,12 +1,15 @@
 //! エンコーダーのユニットテスト
 //!
 //! PBT でカバーできないエラーパス・境界値・エッジケースのみ記載する。
+//! CONNECT リクエストのテストは `connect` サブモジュールに分割している。
 
 use shiguredo_http11::{
     EncodeError, HeaderName, Method, Request, RequestDecoder, Response, ResponseDecoder,
     StatusCode, encode_chunk, encode_chunks, encode_request, encode_request_headers,
     encode_response, encode_response_headers,
 };
+
+mod connect;
 
 // ========================================
 // encode_request のバリデーションエラーテスト
@@ -914,93 +917,6 @@ fn test_encode_request_absolute_form_at_in_userinfo() {
         encode_request(&req),
         Err(EncodeError::UserinfoInHttpUri { .. })
     ));
-}
-
-// ========================================
-// CONNECT リクエストのヘッダー・ボディ許容テスト (RFC 9110 Section 9.3.6)
-//
-// RFC 9110 Section 9.3.6 の文言:
-//   "A CONNECT request message does not have content."
-//
-// これは事実の記述 ("does not") であり、MUST NOT による禁止ではない。
-// また RFC は CONNECT リクエスト側に対して Content-Length / Transfer-Encoding を
-// MUST NOT とは規定していない。MUST NOT なのは CONNECT の 2xx レスポンス側
-// (RFC 9110 Section 9.3.6):
-//   "A server MUST NOT send any Transfer-Encoding or Content-Length
-//    header fields in a 2xx (Successful) response to CONNECT."
-//
-// Content-Length については RFC 9110 Section 8.6 で:
-//   "A user agent SHOULD NOT send a Content-Length header field when
-//    the request message does not contain content and the method
-//    semantics do not anticipate such data."
-// と SHOULD NOT に留まる。
-//
-// したがってエンコーダーは CONNECT リクエストのヘッダーやボディの有無で reject せず、
-// CONNECT の意味論的制約の判断はアプリケーション層の責務とする。
-// ========================================
-
-/// CONNECT リクエストに Content-Length / Transfer-Encoding / body があっても
-/// エンコーダーは reject しない。
-#[test]
-fn test_encode_request_connect_accepts_body_headers() {
-    // body 付き + Content-Length
-    let req = Request::new(Method::CONNECT, "example.com:443")
-        .expect("エンコードは成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Host"), "example.com:443")
-        .expect("エンコードは成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Content-Length"), "5")
-        .expect("エンコードは成功するはず (実装バグ)")
-        .body(b"hello".to_vec());
-    assert!(encode_request(&req).is_ok());
-
-    // Content-Length: 0 (content がないことの明示)
-    let req = Request::new(Method::CONNECT, "example.com:443")
-        .expect("エンコードは成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Host"), "example.com:443")
-        .expect("エンコードは成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Content-Length"), "0")
-        .expect("エンコードは成功するはず (実装バグ)");
-    assert!(encode_request(&req).is_ok());
-
-    // Transfer-Encoding: chunked
-    let req = Request::new(Method::CONNECT, "example.com:443")
-        .expect("エンコードは成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Host"), "example.com:443")
-        .expect("エンコードは成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Transfer-Encoding"), "chunked")
-        .expect("エンコードは成功するはず (実装バグ)");
-    assert!(encode_request(&req).is_ok());
-
-    // body なし (最も一般的なケース)
-    let req = Request::new(Method::CONNECT, "example.com:443")
-        .expect("エンコードは成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Host"), "example.com:443")
-        .expect("エンコードは成功するはず (実装バグ)");
-    assert!(encode_request(&req).is_ok());
-}
-
-/// encode_request_headers でも CONNECT + Content-Length をエンコードできる。
-/// encode_request_headers は body を扱わないヘッダーのみのエンコードだが、
-/// CONNECT 専用の制約は RFC に根拠がないため適用しない。
-#[test]
-fn test_encode_request_headers_connect_accepts_content_length() {
-    // Content-Length: 0
-    let req = Request::new(Method::CONNECT, "example.com:443")
-        .expect("エンコードは成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Host"), "example.com:443")
-        .expect("エンコードは成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Content-Length"), "0")
-        .expect("エンコードは成功するはず (実装バグ)");
-    assert!(encode_request_headers(&req).is_ok());
-
-    // Content-Length: N > 0
-    let req = Request::new(Method::CONNECT, "example.com:443")
-        .expect("エンコードは成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Host"), "example.com:443")
-        .expect("エンコードは成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Content-Length"), "10")
-        .expect("エンコードは成功するはず (実装バグ)");
-    assert!(encode_request_headers(&req).is_ok());
 }
 
 // ========================================
