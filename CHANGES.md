@@ -112,9 +112,13 @@
   - レスポンスデコーダーが Transfer-Encoding の version 検査を CONNECT 2xx と bodyless 応答の判定より前に実行し、HTTP/1.0 の HEAD / 1xx / 204 / 304 / CONNECT 2xx の Transfer-Encoding も拒否する
   - 空の Transfer-Encoding もヘッダー存在として扱い、HTTP/1.1 以外の version では拒否する
   - @voluntas
-- [FIX] 304 応答でも Content-Length の ABNF 検証と値の異なる重複の検出を行う
+- [FIX] 304 応答でも Content-Length の ABNF 検証と重複ヘッダー行の検出を行う
   - 304 の Content-Length 検証をスキップせず、`InvalidContentLengthValue` と `DuplicateContentLength` を返すようにする
   - 304 ではボディ長との一致検証は行わず、HEAD 応答の `omit_body` と既存の 1xx / 204 / 205 の制約は維持する
+  - @voluntas
+- [FIX] 送信側で同一値の Content-Length を重複行として出力しないよう修正する
+  - `validate_content_length_headers` が値の一致・不一致を問わず Content-Length ヘッダー行の重複を `DuplicateContentLength` で拒否する
+  - リクエストとレスポンスの 4 関数すべてに適用し、CONNECT の重複行チェックを共通検証に統合する
   - @voluntas
 
 ### misc

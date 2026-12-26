@@ -1350,6 +1350,111 @@ fn prop_encode_response_headers_205_with_cl_nonzero_error() -> noprop::TestResul
 }
 
 // ========================================
+// Content-Length 重複検出 PBT
+// ========================================
+
+/// 有効な Content-Length ヘッダー行が 2 行以上あるリクエストは常に DuplicateContentLength エラーになる
+#[test]
+fn prop_encode_request_duplicate_content_length_always_error() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("HTTP11_PBT_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+
+    runner.run(256, |ctx| {
+        let method = http_method(ctx);
+        let uri = uri(ctx);
+        let count = noprop::sample_usize_in(ctx, 2..=4);
+        let first_value = noprop::sample_usize_in(ctx, 0..100000);
+        let all_same = noprop::sample_bool(ctx);
+        let mut req = Request::new(method, &uri)
+            .expect("エンコードは成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Host"), "example.com")
+            .expect("エンコードは成功するはず (実装バグ)");
+        for index in 0..count {
+            let raw = if index == 0 || all_same {
+                first_value
+            } else {
+                noprop::sample_usize_in(ctx, 0..100000)
+            };
+            let value = raw.to_string();
+            req = req
+                .header(HeaderName::from_static(b"Content-Length"), value)
+                .expect("エンコードは成功するはず (実装バグ)");
+        }
+
+        for (label, result) in [
+            ("encode_request", encode_request(&req)),
+            ("encode_request_headers", encode_request_headers(&req)),
+            ("Request::encode", req.encode()),
+            ("Request::encode_headers", req.encode_headers()),
+        ] {
+            assert!(
+                matches!(result, Err(EncodeError::DuplicateContentLength)),
+                "{label}: 重複 Content-Length は DuplicateContentLength になるはず: {result:?}"
+            );
+        }
+        Ok(())
+    })?;
+
+    // ジェネレータは valid-by-construction であり、ケース棄却が発生しないことの検証
+    assert_eq!(
+        runner.stats().rejected_cases,
+        0,
+        "ジェネレータが valid-by-construction であること\n{runner}"
+    );
+    Ok(())
+}
+
+/// 有効な Content-Length ヘッダー行が 2 行以上あるレスポンスは常に DuplicateContentLength エラーになる
+#[test]
+fn prop_encode_response_duplicate_content_length_always_error() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("HTTP11_PBT_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+
+    runner.run(256, |ctx| {
+        let status = match noprop::sample_usize_in(ctx, 0..2) {
+            0 => StatusCode::OK,
+            _ => StatusCode::NOT_MODIFIED,
+        };
+        let count = noprop::sample_usize_in(ctx, 2..=4);
+        let first_value = noprop::sample_usize_in(ctx, 0..100000);
+        let all_same = noprop::sample_bool(ctx);
+        let mut res = Response::with_status(status);
+        for index in 0..count {
+            let raw = if index == 0 || all_same {
+                first_value
+            } else {
+                noprop::sample_usize_in(ctx, 0..100000)
+            };
+            let value = raw.to_string();
+            res = res
+                .header(HeaderName::from_static(b"Content-Length"), value)
+                .expect("エンコードは成功するはず (実装バグ)");
+        }
+
+        for (label, result) in [
+            ("encode_response", encode_response(&res)),
+            ("encode_response_headers", encode_response_headers(&res)),
+            ("Response::encode", res.encode()),
+            ("Response::encode_headers", res.encode_headers()),
+        ] {
+            assert!(
+                matches!(result, Err(EncodeError::DuplicateContentLength)),
+                "{label}: 重複 Content-Length は DuplicateContentLength になるはず: {result:?}"
+            );
+        }
+        Ok(())
+    })?;
+
+    // ジェネレータは valid-by-construction であり、ケース棄却が発生しないことの検証
+    assert_eq!(
+        runner.stats().rejected_cases,
+        0,
+        "ジェネレータが valid-by-construction であること\n{runner}"
+    );
+    Ok(())
+}
+
+// ========================================
 // メソッドラッパーのテスト
 // ========================================
 

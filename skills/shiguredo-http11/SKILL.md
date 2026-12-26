@@ -59,7 +59,10 @@ let bytes = response.encode()?;
 - HTTP/1.1 リクエストには Host ヘッダーが必要。HTTP/1.0 では Host は任意だが、存在する場合の重複と不正値は拒否する
 - absolute-form の authority と Host の不一致、CONNECT の authority と Host の不一致、http/https URI の userinfo、空 host はエラーになる
 - `Transfer-Encoding` と `Content-Length` の同時指定は拒否する
-- Content-Length は `1*DIGIT` の ABNF と値の異なる重複を検証し、304 でも検証する。304 の Content-Length は仮想的な 200 応答の表現長として設定できるが、ボディ長との一致検証は行わない
+- 送信側 (エンコーダー) は Content-Length を出現順に検証し、重複を検出するまでの行に ABNF 違反または
+  u64 として解釈できない値がある場合は `InvalidContentLengthValue`、他の検証エラーが先行する場合を除き、
+  2 行目以降の有効な Content-Length は同じ値でも `DuplicateContentLength` にする (304 でも検証する)。
+  304 の Content-Length は仮想的な 200 応答の表現長として設定できるが、ボディ長との一致検証は行わない
 - HTTP/1.1 のリクエストでは chunked 以外の Transfer-Encoding を拒否する。chunked 指定時は body の有無に関係なく chunked フレーミングと終端チャンクを生成する
 - Transfer-Encoding は HTTP/1.1 完全一致以外の version では送信側 (`encode_request` / `encode_request_headers` / `encode_response` / `encode_response_headers`) も受信側 (レスポンスの HEAD / 1xx / 204 / 304 と CONNECT 2xx を含む) も拒否する
   - version 検査で拒否する場合のエンコーダーのエラーは `InvalidHeaderValue`、デコーダーは `InvalidData` を返し、空の Transfer-Encoding も拒否する
@@ -69,7 +72,10 @@ let bytes = response.encode()?;
 - デコーダーの HTTP/1.1 レスポンスでは、HEAD 応答は Transfer-Encoding を無視して `BodyKind::None` を返す。CONNECT 2xx は `BodyKind::Tunnel` になる。それ以外の 1xx / 204 / 304 は `BodyKind::None`、205 を含むそれ以外の空の Transfer-Encoding は close-delimited として受理する
 - エンコーダーは CONNECT リクエストでヘッダーのみ、単一の `Content-Length: 0`、空ボディだけを受理する
 - エンコーダーは CONNECT リクエストの 0 以外の Content-Length、空でないボディ、有効な Transfer-Encoding を `ConnectRequestWithContent` で拒否する
-- CONNECT リクエストの Content-Length カンマ区切り `0, 0` は `InvalidContentLengthValue`、重複ヘッダー行は `DuplicateContentLength` (片方が文法違反の場合は `InvalidContentLengthValue`)、Transfer-Encoding の構文違反と未対応 coding は `InvalidHeaderValue`、Transfer-Encoding と Content-Length の共存は `ConflictingTransferEncodingAndContentLength` を優先して返す
+- CONNECT リクエストの Content-Length カンマ区切り `0, 0` は `InvalidContentLengthValue`、
+  重複ヘッダー行は同じ値でも `DuplicateContentLength` (重複を検出するまでの行に ABNF 違反または u64 として解釈できない値がある場合は `InvalidContentLengthValue`)、
+  Transfer-Encoding の構文違反と未対応 coding は `InvalidHeaderValue`、
+  Transfer-Encoding と Content-Length の共存は `ConflictingTransferEncodingAndContentLength` を優先して返す
 - デコーダーは CONNECT リクエストでヘッダーのみと `Content-Length: 0` を受理する。RFC 9112 Section 6.3 item 5 の受信者向け例外として同一値の複数 Content-Length ヘッダー行とカンマ区切り `0, 0` も受理し、Transfer-Encoding と 0 以外の Content-Length を拒否する。重複 Content-Length の受理は送信側 (エンコーダー) が RFC 9110 Section 5.3 に従って拒否するのと非対称だが意図的である
 - HTTP/1.1 のレスポンスでは chunked 以外の Transfer-Encoding を close-delimited として扱い、body を生のまま送る。1xx / 204 は Transfer-Encoding と Content-Length を拒否し、205 は非空ボディと Transfer-Encoding を拒否する
 - 空の reason phrase は `Response::new` / `Response::with_version` で許容する
@@ -245,7 +251,7 @@ let decoder = RequestDecoder::with_limits(DecoderLimits::unlimited());
   - フレーミング: `ConflictingTransferEncodingAndContentLength` / `ConnectRequestWithContent`
 
 `encode_request()` / `encode_response()` は Host の有無、Transfer-Encoding と Content-Length の競合、
-Content-Length の ABNF と値の異なる重複 (304 を含む)、レスポンスでは 1xx / 204 / 304 を除くステータスでの
+Content-Length の ABNF と重複ヘッダー行 (同じ値でも拒否、304 を含む)、レスポンスでは 1xx / 204 / 304 を除くステータスでの
 Content-Length とボディ長の一致 (HEAD 応答で `omit_body(true)` かつ body が空の場合はスキップ)、
 Transfer-Encoding の version 制約 (HTTP/1.1 完全一致以外は拒否)、request-target とメソッドの組み合わせ、
 CONNECT の content 禁止、1xx / 204 / 205 の制約を検証する。
@@ -262,7 +268,7 @@ CONNECT の content 禁止、1xx / 204 / 205 の制約を検証する。
 - 1xx / 204 / 304 は body なし、CONNECT の 2xx はトンネルモードを優先する。HEAD 応答では `set_request_method("HEAD")` が body の解釈を決める。ただし HTTP/1.1 完全一致以外の version で Transfer-Encoding が付いている場合は version 検査が先にエラーになる
 - CONNECT リクエストは content を持たないため、デコーダーとエンコーダーは Transfer-Encoding と 0 以外の Content-Length を拒否する。デコーダーは受理した CONNECT (ヘッダーのみ / `Content-Length: 0`) をトンネルモードに遷移させ、エンコーダーはこれらの CONNECT (ヘッダーのみ / `Content-Length: 0` / 空ボディ) を受理する
 - デコーダーの `decode()` とストリーミング API は混在使用させない
-- エンコーダーとデコーダーで request-target 形式、Host、Transfer-Encoding、Content-Length の判定が食い違わないようにする。ただし CONNECT の重複 Content-Length は受信側が同一値の複数ヘッダー行とカンマ区切り `0, 0` を受理し、送信側が拒否する意図的な非対称がある
+- エンコーダーとデコーダーで request-target 形式、Host、Transfer-Encoding、Content-Length の判定が食い違わないようにする。ただし Content-Length は、受信側が RFC 9112 Section 6.3 item 5 の例外として同一値の複数ヘッダー行と同一値のカンマ区切りリストを受理し、送信側が RFC 9110 Section 5.3 と 8.6 に従って重複ヘッダー行とカンマ区切りを拒否する意図的な非対称がある
 
 ## ソースコードの対応関係
 

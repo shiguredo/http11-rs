@@ -428,10 +428,9 @@ fn transfer_encoding_error(error: Error) -> EncodeError {
 /// RFC 2326 Section 5: RTSP では Transfer-Encoding は定義されない
 ///
 /// Transfer-Encoding ヘッダーが存在し、version が HTTP/1.1 完全一致でない場合は
-/// `InvalidHeaderValue` を返す。既存の Transfer-Encoding の構文検証、
-/// Content-Length との共存検証と ABNF 検証、ステータスコードごとの禁止、
-/// CONNECT の content 禁止の後に呼ぶ。空の Transfer-Encoding もヘッダー存在として
-/// 拒否する。
+/// `InvalidHeaderValue` を返す。呼び出し側で既存の Transfer-Encoding、
+/// Content-Length、ステータスコード、CONNECT の検証が済んでいる前提で呼ぶ。
+/// 空の Transfer-Encoding もヘッダー存在として拒否する。
 ///
 /// 本実装は本リリース時点の RFC 9112 Section 6.1 と RFC 2326 Section 5 に基づく。
 /// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
@@ -637,16 +636,26 @@ fn reject_http_without_authority_prefix(uri: &str) -> Result<(), EncodeError> {
     Ok(())
 }
 
-/// Content-Length ヘッダーの ABNF 検証 (RFC 9110 Section 8.6)
+/// Content-Length ヘッダーの ABNF 検証と重複行の拒否 (RFC 9110 Section 8.6 / Section 5.3)
 ///
-/// 全 Content-Length ヘッダーを走査し:
-/// 1. 各値が 1*DIGIT であることを検証 → 違反なら InvalidContentLengthValue
-/// 2. 複数ヘッダーの値が一致することを検証 → 不一致なら DuplicateContentLength
-/// 3. 検証済みの値を Option<u64> で返す
+/// 全 Content-Length ヘッダーを出現順に走査し:
+/// 1. OWS 除去後の各値が 1*DIGIT で u64 として解釈可能であることを検証 →
+///    違反なら InvalidContentLengthValue
+/// 2. すでに有効な Content-Length ヘッダー行を処理済みなら、値の一致・不一致を
+///    問わず DuplicateContentLength
+/// 3. 検証済みの値を `Option<u64>` で返す
+///
+/// RFC 9110 Section 5.3: 送信者は同名フィールド行を重複生成してはならない (MUST NOT)。
+/// Content-Length はカンマ区切りリストを許さないため、同じ値でも複数行を拒否する。
+/// 受信側 (デコーダー) は RFC 9112 Section 6.3 item 5 の例外として同一値の重複行を
+/// 受理するが、送信側は重複行を生成しない。
+///
+/// 本実装は本リリース時点の RFC 9110 Section 5.3 / 8.6 に基づく。将来の RFC 改訂や
+/// erratum で規則が変更される可能性がある。
 fn validate_content_length_headers(
     headers: &[(HeaderName, String)],
 ) -> Result<Option<u64>, EncodeError> {
-    let mut result: Option<u64> = None;
+    let mut content_length: Option<u64> = None;
 
     for (name, value) in headers {
         if name != "Content-Length" {
@@ -668,31 +677,30 @@ fn validate_content_length_headers(
                     value: value.clone(),
                 })?;
 
-        match result {
-            None => result = Some(parsed),
-            Some(prev) if prev != parsed => {
-                return Err(EncodeError::DuplicateContentLength);
-            }
-            Some(_) => {} // 同じ値なので OK
+        if content_length.is_some() {
+            return Err(EncodeError::DuplicateContentLength);
         }
+        content_length = Some(parsed);
     }
 
-    Ok(result)
+    Ok(content_length)
 }
 
 /// レスポンスの Content-Length を検証する
 ///
 /// Transfer-Encoding と Content-Length の共存は呼び出し側で拒否済みである。
 /// RFC 9110 Section 8.6 と Section 5.3 に従い、Content-Length の ABNF 検証と
-/// 値の異なる重複の検証を 304 を含むすべてのレスポンスで行う。
-/// 同一値の重複ヘッダー行は現在受理する (RFC 9110 Section 5.3 の送信者制約への
-/// 対応は別途行う)。
+/// 重複ヘッダー行の拒否を 304 を含むすべてのレスポンスで行う。
+/// Content-Length ヘッダー行が 2 行以上ある場合は、値の一致・不一致を問わず
+/// `DuplicateContentLength` を返す。
+/// 重複を検出するまでの行に ABNF 違反または u64 として解釈できない値がある場合は
+/// `InvalidContentLengthValue` を優先する。
 /// `response_status_has_body` が true のステータス (1xx / 204 / 304 以外) では
 /// ボディ長との一致も検証する。`omit_body(true)` は HEAD 応答で Content-Length が
 /// 表現長を示すケースのため、body が空のときだけ一致検証をスキップする。
 /// body == None は body 長 0 として扱う。
 /// 304 は message body を持たない (RFC 9112 Section 6.3 item 1) ため、ABNF 検証と
-/// 値の異なる重複の検証だけを行い、ボディ長との一致検証は行わない。
+/// 重複ヘッダー行の拒否だけを行い、ボディ長との一致検証は行わない。
 ///
 /// 1xx / 204 の Content-Length 禁止と 205 の先頭 Content-Length が 0 であることは
 /// 呼び出し側で確認済みである。
@@ -721,15 +729,12 @@ fn validate_response_content_length(response: &Response) -> Result<(), EncodeErr
 /// CONNECT リクエストのフレーミングを検証する
 ///
 /// 呼び出し側で Transfer-Encoding の構文検証と競合検出、Content-Length の ABNF 検証と
-/// 値の一致検証が済んでいる前提で呼ぶ。Content-Length の文法違反と値の不一致は
-/// 呼び出し側で先にエラーになる。CONNECT の受理・拒否の詳細は `encode_request` と
-/// `encode_request_headers` の doc を参照する。
+/// 重複ヘッダー行の拒否が済んでいる前提で呼ぶ。CONNECT の受理・拒否の詳細は
+/// `encode_request` と `encode_request_headers` の doc を参照する。
 ///
 /// RFC 9110 Section 9.3.6: "A CONNECT request message does not have content."
-/// RFC 9110 Section 5.3: 送信者は同名フィールド行を重複生成してはならない (MUST NOT)。
-/// Content-Length はカンマ区切りリストを許さないため、同じ値でも複数行を拒否する。
 ///
-/// 本実装は本リリース時点の RFC 9110 Section 5.3 / 8.6 / 9.3.6 に基づく。将来の
+/// 本実装は本リリース時点の RFC 9110 Section 9.3.6 に基づく。将来の
 /// RFC 改訂や erratum で規則が変更される可能性がある。
 fn validate_connect_request_framing(
     request: &Request,
@@ -737,16 +742,6 @@ fn validate_connect_request_framing(
 ) -> Result<(), EncodeError> {
     if request.method() != "CONNECT" {
         return Ok(());
-    }
-
-    // RFC 9110 Section 5.3: 送信者は同名フィールド行を重複生成してはならない (MUST NOT)。
-    // Content-Length はカンマ区切りリストを許さないため、同じ値でも重複行を拒否する。
-    let content_length_header_count = HttpHead::headers(request)
-        .iter()
-        .filter(|(name, _)| *name == "Content-Length")
-        .count();
-    if content_length_header_count > 1 {
-        return Err(EncodeError::DuplicateContentLength);
     }
 
     // RFC 9110 Section 9.3.6: CONNECT リクエストは content を持たない
@@ -780,9 +775,14 @@ fn validate_connect_request_framing(
 ///
 /// RFC 9110 Section 9.3.6 に従い、CONNECT リクエストはヘッダーのみ、単一の
 /// `Content-Length: 0` ヘッダー、空ボディだけを受理する。Transfer-Encoding、
-/// 0 以外の Content-Length、空でないボディ、複数の Content-Length ヘッダー行は
-/// エラーになる。カンマ区切り `0, 0` は `InvalidContentLengthValue`、
-/// Transfer-Encoding の未対応 coding や空値は `InvalidHeaderValue` になる。
+/// 0 以外の Content-Length、空でないボディはエラーになる。複数の Content-Length
+/// ヘッダー行は同じ値でも `DuplicateContentLength` (重複を検出するまでの行に
+/// ABNF 違反または u64 として解釈できない値がある場合は `InvalidContentLengthValue`)、
+/// カンマ区切り `0, 0` は `InvalidContentLengthValue`、Transfer-Encoding の未対応
+/// coding や空値は `InvalidHeaderValue` になる。
+///
+/// 本実装は本リリース時点の RFC 9110 Section 9.3.6 に基づく。将来の RFC 改訂や
+/// erratum で規則が変更される可能性がある。
 pub fn encode_request(request: &Request) -> Result<Vec<u8>, EncodeError> {
     // フィールドバリデーション
     validate_request_fields(request)?;
@@ -810,7 +810,7 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>, EncodeError> {
         return Err(EncodeError::ConflictingTransferEncodingAndContentLength);
     }
 
-    // Content-Length ヘッダーの ABNF 検証と値の一致検証
+    // Content-Length ヘッダーの ABNF 検証と重複ヘッダー行の拒否
     let content_length = if !transfer_encoding_chunked {
         validate_content_length_headers(HttpHead::headers(request))?
     } else {
@@ -956,7 +956,7 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>, EncodeError> {
     let body_will_be_encoded =
         response_status_has_body(response.status_code()) && !response.is_body_omitted();
 
-    // Content-Length を検証する。304 でも ABNF 検証と値の異なる重複の検証を行い、
+    // Content-Length を検証する。304 でも ABNF 検証と重複ヘッダー行の拒否を行い、
     // ボディ長との一致検証は message body を持つステータスに限る
     // (詳細は `validate_response_content_length` の doc を参照)。
     validate_response_content_length(response)?;
@@ -1139,9 +1139,14 @@ fn encode_chunks_capacity(chunks: &[&[u8]]) -> Option<usize> {
 ///
 /// RFC 9110 Section 9.3.6 に従い、CONNECT リクエストはヘッダーのみ、単一の
 /// `Content-Length: 0` ヘッダー、空ボディだけを受理する。Transfer-Encoding、
-/// 0 以外の Content-Length、空でないボディ、複数の Content-Length ヘッダー行は
-/// エラーになる。カンマ区切り `0, 0` は `InvalidContentLengthValue`、
-/// Transfer-Encoding の未対応 coding や空値は `InvalidHeaderValue` になる。
+/// 0 以外の Content-Length、空でないボディはエラーになる。複数の Content-Length
+/// ヘッダー行は同じ値でも `DuplicateContentLength` (重複を検出するまでの行に
+/// ABNF 違反または u64 として解釈できない値がある場合は `InvalidContentLengthValue`)、
+/// カンマ区切り `0, 0` は `InvalidContentLengthValue`、Transfer-Encoding の未対応
+/// coding や空値は `InvalidHeaderValue` になる。
+///
+/// 本実装は本リリース時点の RFC 9110 Section 9.3.6 に基づく。将来の RFC 改訂や
+/// erratum で規則が変更される可能性がある。
 pub fn encode_request_headers(request: &Request) -> Result<Vec<u8>, EncodeError> {
     // フィールドバリデーション
     validate_request_fields(request)?;
@@ -1169,7 +1174,7 @@ pub fn encode_request_headers(request: &Request) -> Result<Vec<u8>, EncodeError>
         return Err(EncodeError::ConflictingTransferEncodingAndContentLength);
     }
 
-    // Content-Length の ABNF 検証と値の一致検証
+    // Content-Length の ABNF 検証と重複ヘッダー行の拒否
     let content_length = if !request.has_header("Transfer-Encoding") {
         validate_content_length_headers(HttpHead::headers(request))?
     } else {
@@ -1281,7 +1286,7 @@ pub fn encode_response_headers(response: &Response) -> Result<Vec<u8>, EncodeErr
         return Err(EncodeError::ForbiddenContentLength { status_code: 205 });
     }
 
-    // Content-Length を検証する。304 でも ABNF 検証と値の異なる重複の検証を行い、
+    // Content-Length を検証する。304 でも ABNF 検証と重複ヘッダー行の拒否を行い、
     // ボディ長との一致検証は message body を持つステータスに限る
     // (詳細は `validate_response_content_length` の doc を参照)。
     validate_response_content_length(response)?;

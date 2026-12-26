@@ -857,25 +857,27 @@ fn test_encode_response_304_invalid_content_length_rejected() {
     }
 }
 
-/// 304 の値の異なる重複 Content-Length は 4 経路すべてで拒否される
+/// 304 の重複 Content-Length は同じ値でも異なる値でも 4 経路すべてで拒否される
 #[test]
-fn test_encode_response_304_duplicate_content_length_with_different_values_rejected() {
-    // RFC 9110 Section 8.6 / Section 5.3: ABNF 違反と値の異なる重複を拒否する
-    let res = Response::with_status(StatusCode::NOT_MODIFIED)
-        .header(HeaderName::from_static(b"Content-Length"), "5")
-        .expect("Content-Length の設定は成功するはず (実装バグ)")
-        .header(HeaderName::from_static(b"Content-Length"), "10")
-        .expect("Content-Length の設定は成功するはず (実装バグ)");
-    for (label, result) in [
-        ("encode_response", encode_response(&res)),
-        ("encode_response_headers", encode_response_headers(&res)),
-        ("Response::encode", res.encode()),
-        ("Response::encode_headers", res.encode_headers()),
-    ] {
-        assert!(
-            matches!(result, Err(EncodeError::DuplicateContentLength)),
-            "{label}: 値の異なる重複 Content-Length は DuplicateContentLength になるはず: {result:?}"
-        );
+fn test_encode_response_304_duplicate_content_length_rejected() {
+    // RFC 9110 Section 8.6 / Section 5.3: 304 でも重複ヘッダー行を拒否する
+    for (first, second) in [("5", "5"), ("5", "10")] {
+        let res = Response::with_status(StatusCode::NOT_MODIFIED)
+            .header(HeaderName::from_static(b"Content-Length"), first)
+            .expect("Content-Length の設定は成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Content-Length"), second)
+            .expect("Content-Length の設定は成功するはず (実装バグ)");
+        for (label, result) in [
+            ("encode_response", encode_response(&res)),
+            ("encode_response_headers", encode_response_headers(&res)),
+            ("Response::encode", res.encode()),
+            ("Response::encode_headers", res.encode_headers()),
+        ] {
+            assert!(
+                matches!(result, Err(EncodeError::DuplicateContentLength)),
+                "{label}: 304 の Content-Length {first} と {second} の重複は DuplicateContentLength になるはず: {result:?}"
+            );
+        }
     }
 }
 
@@ -1493,8 +1495,8 @@ fn test_encode_response_duplicate_content_length_mismatch() {
 }
 
 #[test]
-fn test_encode_request_duplicate_content_length_same_value() {
-    // 同一値の重複 Content-Length は通過する
+fn test_encode_request_duplicate_content_length_same_value_rejected() {
+    // 同一値の重複 Content-Length も送信側では拒否する
     let req = Request::new(Method::POST, "/")
         .expect("エンコードは成功するはず (実装バグ)")
         .header(HeaderName::from_static(b"Host"), "example.com")
@@ -1504,8 +1506,174 @@ fn test_encode_request_duplicate_content_length_same_value() {
         .header(HeaderName::from_static(b"Content-Length"), "5")
         .expect("エンコードは成功するはず (実装バグ)")
         .body(b"hello".to_vec());
-    let result = encode_request(&req);
-    assert!(result.is_ok());
+    for (label, result) in [
+        ("encode_request", encode_request(&req)),
+        ("encode_request_headers", encode_request_headers(&req)),
+        ("Request::encode", req.encode()),
+        ("Request::encode_headers", req.encode_headers()),
+    ] {
+        assert!(
+            matches!(result, Err(EncodeError::DuplicateContentLength)),
+            "{label}: 同一値の重複 Content-Length は DuplicateContentLength になるはず: {result:?}"
+        );
+    }
+}
+
+/// 同一値の重複 Content-Length は Response でも 4 経路すべてで拒否される
+#[test]
+fn test_encode_response_duplicate_content_length_same_value_rejected() {
+    // RFC 9110 Section 5.3: 送信者は同名フィールド行を重複生成してはならない
+    let cases: [(StatusCode, &str, Option<&[u8]>); 2] = [
+        (StatusCode::OK, "5", Some(&b"hello"[..])),
+        (StatusCode::RESET_CONTENT, "0", None),
+    ];
+    for (status, cl_value, body) in cases {
+        let mut res = Response::with_status(status)
+            .header(HeaderName::from_static(b"Content-Length"), cl_value)
+            .expect("Content-Length の設定は成功するはず (実装バグ)");
+        if let Some(body) = body {
+            res = res.body(body.to_vec());
+        }
+        let res = res
+            .header(HeaderName::from_static(b"Content-Length"), cl_value)
+            .expect("Content-Length の設定は成功するはず (実装バグ)");
+        for (label, result) in [
+            ("encode_response", encode_response(&res)),
+            ("encode_response_headers", encode_response_headers(&res)),
+            ("Response::encode", res.encode()),
+            ("Response::encode_headers", res.encode_headers()),
+        ] {
+            assert!(
+                matches!(result, Err(EncodeError::DuplicateContentLength)),
+                "{label}: ステータス {} の同一値の重複 Content-Length は DuplicateContentLength になるはず: {result:?}",
+                status.code()
+            );
+        }
+    }
+}
+
+/// Content-Length の重複と文法違反が混在する場合の優先順位
+#[test]
+fn test_encode_duplicate_content_length_syntax_error_priority() {
+    // 2 行目の文法違反は重複より先に InvalidContentLengthValue になる
+    let req = Request::new(Method::POST, "/")
+        .expect("リクエストの構築は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Host"), "example.com")
+        .expect("Host の設定は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Content-Length"), "5")
+        .expect("Content-Length の設定は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Content-Length"), "abc")
+        .expect("Content-Length の設定は成功するはず (実装バグ)");
+    for (label, result) in [
+        ("encode_request", encode_request(&req)),
+        ("encode_request_headers", encode_request_headers(&req)),
+        ("Request::encode", req.encode()),
+        ("Request::encode_headers", req.encode_headers()),
+    ] {
+        match result {
+            Err(EncodeError::InvalidContentLengthValue { value }) => {
+                assert_eq!(
+                    value, "abc",
+                    "{label}: 2 行目の不正値が InvalidContentLengthValue の value になるはず"
+                );
+            }
+            other => {
+                panic!("{label}: InvalidContentLengthValue を期待したが {other:?} だった");
+            }
+        }
+    }
+
+    // u64 オーバーフローも重複より先に InvalidContentLengthValue になる
+    let res = Response::new(200, "OK")
+        .expect("レスポンスの構築は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Content-Length"), "5")
+        .expect("Content-Length の設定は成功するはず (実装バグ)")
+        .header(
+            HeaderName::from_static(b"Content-Length"),
+            "18446744073709551616",
+        )
+        .expect("Content-Length の設定は成功するはず (実装バグ)");
+    for (label, result) in [
+        ("encode_response", encode_response(&res)),
+        ("encode_response_headers", encode_response_headers(&res)),
+        ("Response::encode", res.encode()),
+        ("Response::encode_headers", res.encode_headers()),
+    ] {
+        match result {
+            Err(EncodeError::InvalidContentLengthValue { value }) => {
+                assert_eq!(
+                    value, "18446744073709551616",
+                    "{label}: オーバーフローした値が InvalidContentLengthValue の value になるはず"
+                );
+            }
+            other => {
+                panic!("{label}: InvalidContentLengthValue を期待したが {other:?} だった");
+            }
+        }
+    }
+
+    // 3 行で 2 行目に有効な重複がある場合、3 行目の不正値より重複が先に検出される
+    let req = Request::new(Method::POST, "/")
+        .expect("リクエストの構築は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Host"), "example.com")
+        .expect("Host の設定は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Content-Length"), "5")
+        .expect("Content-Length の設定は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Content-Length"), "5")
+        .expect("Content-Length の設定は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Content-Length"), "abc")
+        .expect("Content-Length の設定は成功するはず (実装バグ)");
+    for (label, result) in [
+        ("encode_request", encode_request(&req)),
+        ("encode_request_headers", encode_request_headers(&req)),
+        ("Request::encode", req.encode()),
+        ("Request::encode_headers", req.encode_headers()),
+    ] {
+        assert!(
+            matches!(result, Err(EncodeError::DuplicateContentLength)),
+            "{label}: 2 行目の有効な重複が 3 行目の不正値より先に DuplicateContentLength になるはず: {result:?}"
+        );
+    }
+
+    // 3 行で 2 行目が不正なら重複より先に InvalidContentLengthValue になる
+    let res = Response::new(200, "OK")
+        .expect("レスポンスの構築は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Content-Length"), "5")
+        .expect("Content-Length の設定は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Content-Length"), "abc")
+        .expect("Content-Length の設定は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Content-Length"), "5")
+        .expect("Content-Length の設定は成功するはず (実装バグ)");
+    for (label, result) in [
+        ("encode_response", encode_response(&res)),
+        ("encode_response_headers", encode_response_headers(&res)),
+        ("Response::encode", res.encode()),
+        ("Response::encode_headers", res.encode_headers()),
+    ] {
+        match result {
+            Err(EncodeError::InvalidContentLengthValue { value }) => {
+                assert_eq!(
+                    value, "abc",
+                    "{label}: 2 行目の不正値が InvalidContentLengthValue の value になるはず"
+                );
+            }
+            other => {
+                panic!("{label}: InvalidContentLengthValue を期待したが {other:?} だった");
+            }
+        }
+    }
+}
+
+/// InvalidContentLengthValue の Display は ABNF と u64 上限の両方を説明する
+#[test]
+fn test_encode_error_invalid_content_length_value_display() {
+    assert_eq!(
+        EncodeError::InvalidContentLengthValue {
+            value: "18446744073709551616".to_string(),
+        }
+        .to_string(),
+        "invalid Content-Length value \"18446744073709551616\": must be 1*DIGIT (RFC 9110 Section 8.6) and fit in u64"
+    );
 }
 
 // `write_hex_usize` / `write_usize_decimal` の桁繰り上がり境界値テスト
