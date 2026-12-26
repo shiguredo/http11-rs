@@ -128,10 +128,13 @@ pub enum EncodeError {
         name: String,
     },
     /// 不正なヘッダー値
+    ///
+    /// Transfer-Encoding の構文エラーや version 制約違反では、実際のヘッダー値ではなく
+    /// エラー理由の説明文を `value` に格納する。
     InvalidHeaderValue {
         /// 対象のヘッダー名
         name: String,
-        /// 不正だったヘッダー値
+        /// 不正だったヘッダー値 (Transfer-Encoding の意味論エラーでは説明文の場合がある)
         value: String,
     },
     /// 不正なステータスコード

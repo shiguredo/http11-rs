@@ -33,8 +33,10 @@ pub enum BodyKind {
     /// RFC 9112 Section 6.3 item 4 / item 8: レスポンスで Transfer-Encoding が
     /// 存在して chunked が最終エンコーディングでない場合 (値が空または空要素
     /// だけの場合を含む)、または Transfer-Encoding も Content-Length もない場合、
-    /// 接続が閉じられるまでをボディとして扱う。本実装は本リリース時点の
-    /// RFC 9112 に基づく。将来の RFC 改訂や erratum で規則が変更される可能性がある。
+    /// 接続が閉じられるまでをボディとして扱う。ただし HTTP/1.1 以外の version で
+    /// Transfer-Encoding が付いている場合は version 検査でエラーになり、
+    /// このボディ種別にはならない。本実装は本リリース時点の RFC 9112 に基づく。
+    /// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
     CloseDelimited,
     /// ボディなし
     None,
@@ -42,8 +44,15 @@ pub enum BodyKind {
     ///
     /// RFC 9110 Section 9.3.6: CONNECT リクエストは content を持たず、受理された
     /// CONNECT のヘッダー終端以降のバイト列はトンネルデータとして扱う。
+    /// CONNECT リクエストに Transfer-Encoding が付いている場合は拒否される
+    /// (有効な Transfer-Encoding は content 禁止、空値や構文違反は Transfer-Encoding の
+    /// 検証エラーになる)。
     /// RFC 9112 Section 6.3: CONNECT メソッドへの 2xx レスポンスはトンネルモードに
     /// 切り替わり、Transfer-Encoding と Content-Length は無視される。
+    /// HTTP/1.1 以外の version で Transfer-Encoding が付いている場合は version 検査で
+    /// エラーになる。
+    /// 本実装は本リリース時点の RFC 9112 Section 6.1 / 6.3 と RFC 9110 Section 9.3.6 に
+    /// 基づく。将来の RFC 改訂や erratum で規則が変更される可能性がある。
     Tunnel,
 }
 
@@ -1261,11 +1270,15 @@ pub(crate) enum TransferEncodingResult {
 /// Transfer-Encoding ヘッダーが存在するかどうかを判定する (空または空要素だけの値でも true)
 ///
 /// RFC 9112 Section 6.3 は Transfer-Encoding ヘッダーの有無を基準にフレーミングを
-/// 判定する。RFC 9110 Section 5.6.1.2 の空リスト要素の無視はフィールド値の解析
-/// 規則であり、ヘッダー自体の存在を否定しない。トークン解析の結果と存在判定を
-/// 分離するために本関数を使う。
+/// 判定する。RFC 9112 Section 6.1 は Transfer-Encoding を HTTP/1.1 で定義し、
+/// HTTP/1.0 メッセージに Transfer-Encoding が含まれる場合は framing fault として
+/// 扱う。RTSP は RFC 2326 Section 5 で Transfer-Encoding を定義しておらず、本実装は
+/// HTTP/1.1 完全一致以外の version の Transfer-Encoding を拒否する。
+/// RFC 9110 Section 5.6.1.2 の空リスト要素の無視はフィールド値の解析規則であり、
+/// ヘッダー自体の存在を否定しない。トークン解析の結果と存在判定を分離するために
+/// 本関数を使う。encoder も同じ存在判定を共有する。
 ///
-/// 本実装は本リリース時点の RFC 9112 Section 6.3 と RFC 9110 Section 5.6.1.2 に
+/// 本実装は本リリース時点の RFC 9112 Section 6.1 / 6.3 と RFC 9110 Section 5.6.1.2 に
 /// 基づく。将来の RFC 改訂や erratum でフレーミング規則が変更される可能性がある。
 pub(crate) fn has_transfer_encoding_header(headers: &[(HeaderName, String)]) -> bool {
     headers.iter().any(|(name, _)| name == "Transfer-Encoding")

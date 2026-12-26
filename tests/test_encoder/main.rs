@@ -1,7 +1,8 @@
 //! エンコーダーのユニットテスト
 //!
 //! PBT でカバーできないエラーパス・境界値・エッジケースのみ記載する。
-//! CONNECT リクエストのテストは `connect` サブモジュールに分割している。
+//! CONNECT リクエストのテストは `connect`、Transfer-Encoding の version 制約のテストは
+//! `transfer_encoding` サブモジュールに分割している。
 
 use shiguredo_http11::{
     EncodeError, HeaderName, Method, Request, RequestDecoder, Response, ResponseDecoder,
@@ -10,6 +11,7 @@ use shiguredo_http11::{
 };
 
 mod connect;
+mod transfer_encoding;
 
 // ========================================
 // encode_request のバリデーションエラーテスト

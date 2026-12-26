@@ -59,12 +59,18 @@ let bytes = response.encode()?;
 - HTTP/1.1 リクエストには Host ヘッダーが必要。HTTP/1.0 では Host は任意だが、存在する場合の重複と不正値は拒否する
 - absolute-form の authority と Host の不一致、CONNECT の authority と Host の不一致、http/https URI の userinfo、空 host はエラーになる
 - `Transfer-Encoding` と `Content-Length` の同時指定は拒否する
-- リクエストでは chunked 以外の Transfer-Encoding を拒否する。chunked 指定時は body の有無に関係なく chunked フレーミングと終端チャンクを生成する
+- HTTP/1.1 のリクエストでは chunked 以外の Transfer-Encoding を拒否する。chunked 指定時は body の有無に関係なく chunked フレーミングと終端チャンクを生成する
+- Transfer-Encoding は HTTP/1.1 完全一致以外の version では送信側 (`encode_request` / `encode_request_headers` / `encode_response` / `encode_response_headers`) も受信側 (レスポンスの HEAD / 1xx / 204 / 304 と CONNECT 2xx を含む) も拒否する
+  - version 検査で拒否する場合のエンコーダーのエラーは `InvalidHeaderValue`、デコーダーは `InvalidData` を返し、空の Transfer-Encoding も拒否する
+  - エンコーダーでは既存の検証が先行する場合はそのエラーを返す (CONNECT は `ConnectRequestWithContent`、1xx / 204 / 空ボディの 205 は `ForbiddenTransferEncoding`、TE と CL の共存は `ConflictingTransferEncodingAndContentLength`、205 の非空ボディは `encode_response` で `ForbiddenBodyFor205`、リクエストの空 TE は `InvalidHeaderValue` の既存 value)
+  - 受信側で version 検査のエラーになった場合は framing fault であり、呼び出し側が接続を閉じる責務を持つ (RFC 9112 Section 6.1)
+- エンコーダーの HTTP/1.1 レスポンスでは、1xx / 204 / 205 を除く空の Transfer-Encoding を受理する (304 と HEAD はボディを抑止する)。1xx / 204 と空ボディの 205 の空の Transfer-Encoding は `ForbiddenTransferEncoding` になる (205 の非空ボディは `encode_response` が `ForbiddenBodyFor205`、`encode_response_headers` が `ForbiddenTransferEncoding` を返す)
+- デコーダーの HTTP/1.1 レスポンスでは、HEAD 応答は Transfer-Encoding を無視して `BodyKind::None` を返す。CONNECT 2xx は `BodyKind::Tunnel` になる。それ以外の 1xx / 204 / 304 は `BodyKind::None`、205 を含むそれ以外の空の Transfer-Encoding は close-delimited として受理する
 - エンコーダーは CONNECT リクエストでヘッダーのみ、単一の `Content-Length: 0`、空ボディだけを受理する
 - エンコーダーは CONNECT リクエストの 0 以外の Content-Length、空でないボディ、有効な Transfer-Encoding を `ConnectRequestWithContent` で拒否する
 - CONNECT リクエストの Content-Length カンマ区切り `0, 0` は `InvalidContentLengthValue`、重複ヘッダー行は `DuplicateContentLength` (片方が文法違反の場合は `InvalidContentLengthValue`)、Transfer-Encoding の構文違反と未対応 coding は `InvalidHeaderValue`、Transfer-Encoding と Content-Length の共存は `ConflictingTransferEncodingAndContentLength` を優先して返す
 - デコーダーは CONNECT リクエストでヘッダーのみと `Content-Length: 0` を受理する。RFC 9112 Section 6.3 item 5 の受信者向け例外として同一値の複数 Content-Length ヘッダー行とカンマ区切り `0, 0` も受理し、Transfer-Encoding と 0 以外の Content-Length を拒否する。重複 Content-Length の受理は送信側 (エンコーダー) が RFC 9110 Section 5.3 に従って拒否するのと非対称だが意図的である
-- レスポンスでは chunked 以外の Transfer-Encoding を close-delimited として扱い、body を生のまま送る。1xx / 204 は Transfer-Encoding と Content-Length を拒否し、205 は非空ボディと Transfer-Encoding を拒否する
+- HTTP/1.1 のレスポンスでは chunked 以外の Transfer-Encoding を close-delimited として扱い、body を生のまま送る。1xx / 204 は Transfer-Encoding と Content-Length を拒否し、205 は非空ボディと Transfer-Encoding を拒否する
 - 空の reason phrase は `Response::new` / `Response::with_version` で許容する
 - HEAD 応答で body を送らない場合は `omit_body(true)` を使う。1xx / 204 / 304 の body はエンコーダーが自動的に抑止する
 
@@ -133,13 +139,13 @@ if let Some((_head, _body_kind)) = decoder.decode_headers()? {
 
 ### HEAD と CONNECT
 
-- HEAD 応答をデコードする場合は、`ResponseDecoder::set_request_method("HEAD")` を設定する。Content-Length や Transfer-Encoding に関係なく `BodyKind::None` になる
-- CONNECT の 2xx 応答では `set_request_method("CONNECT")` を設定する。Transfer-Encoding と Content-Length を無視して `BodyKind::Tunnel` になる
+- HEAD 応答をデコードする場合は、`ResponseDecoder::set_request_method("HEAD")` を設定する。HTTP/1.1 の HEAD 応答では Content-Length や Transfer-Encoding に関係なく `BodyKind::None` になる。HTTP/1.1 以外の version で Transfer-Encoding が付いている場合はエラーになる
+- CONNECT の 2xx 応答では `set_request_method("CONNECT")` を設定する。HTTP/1.1 の CONNECT 2xx 応答では Transfer-Encoding と Content-Length を無視して `BodyKind::Tunnel` になる。HTTP/1.1 以外の version で Transfer-Encoding が付いている場合はエラーになる
 - トンネルモードでは `decode()` を使えない。`is_tunnel()` を確認し、`take_remaining()` でバッファの残りデータを取り出してトンネルへ転送する
 
 ### close-delimited ボディ
 
-`ResponseDecoder` で Content-Length がなく、Transfer-Encoding がないか chunked で終わらないレスポンスは `BodyKind::CloseDelimited` になる。
+`ResponseDecoder` で Content-Length がなく、Transfer-Encoding がないか chunked で終わらない、ボディを持つ非 CONNECT 2xx レスポンスは `BodyKind::CloseDelimited` になる。CONNECT 2xx は `BodyKind::Tunnel`、HEAD 応答と 1xx / 204 / 304 は `BodyKind::None` になる。ただし HTTP/1.1 以外の version で Transfer-Encoding が付いている場合は version 検査のエラーになる。
 
 - 接続が閉じたら `mark_eof()` を呼ぶ。EOF 後も未消費のバッファデータは `peek_body()` / `consume_body()` で取得でき、すべて消費すると完了する
 - `decode()` で close-delimited 応答を処理している途中で接続が閉じた場合は `mark_eof()` を呼び、再度 `decode()` を呼ぶ
@@ -237,7 +243,7 @@ let decoder = RequestDecoder::with_limits(DecoderLimits::unlimited());
   - ステータスとボディ: `InvalidStatusCode { code }` / `InvalidReasonPhrase { phrase }` / `ForbiddenBodyFor205` / `ForbiddenContentLength { status_code }` / `ForbiddenTransferEncoding { status_code }` / `ContentLengthMismatch { header_value, body_length }`
   - フレーミング: `ConflictingTransferEncodingAndContentLength` / `ConnectRequestWithContent`
 
-`encode_request()` / `encode_response()` は Host の有無、Transfer-Encoding と Content-Length の競合、Content-Length とボディ長の一致、request-target とメソッドの組み合わせ、CONNECT の content 禁止、1xx / 204 / 205 の制約を検証する。エラー種別を追加・変更した場合は、この一覧と `src/error.rs` を同時に更新する。
+`encode_request()` / `encode_response()` は Host の有無、Transfer-Encoding と Content-Length の競合、Content-Length とボディ長の一致、Transfer-Encoding の version 制約 (HTTP/1.1 完全一致以外は拒否)、request-target とメソッドの組み合わせ、CONNECT の content 禁止、1xx / 204 / 205 の制約を検証する。エラー種別を追加・変更した場合は、この一覧と `src/error.rs` を同時に更新する。
 
 ## 実装時に維持する不変条件
 
@@ -247,7 +253,7 @@ let decoder = RequestDecoder::with_limits(DecoderLimits::unlimited());
 - 受信側で先頭に空行がある request-line は受理しない。RFC 9112 Section 2.2 の SHOULD に対する意図的な制限である
 - request-target は origin-form / absolute-form / authority-form / asterisk-form を区別し、CONNECT は authority-form、OPTIONS の `*` は asterisk-form に限定する
 - Host ヘッダーの検証は HTTP/1.0 にも適用する。HTTP/1.0 で Host がないこと自体は許可する
-- 1xx / 204 / 304 は body なし、CONNECT の 2xx はトンネルモードを優先する。HEAD 応答では `set_request_method("HEAD")` が body の解釈を決める
+- 1xx / 204 / 304 は body なし、CONNECT の 2xx はトンネルモードを優先する。HEAD 応答では `set_request_method("HEAD")` が body の解釈を決める。ただし HTTP/1.1 完全一致以外の version で Transfer-Encoding が付いている場合は version 検査が先にエラーになる
 - CONNECT リクエストは content を持たないため、デコーダーとエンコーダーは Transfer-Encoding と 0 以外の Content-Length を拒否する。デコーダーは受理した CONNECT (ヘッダーのみ / `Content-Length: 0`) をトンネルモードに遷移させ、エンコーダーはこれらの CONNECT (ヘッダーのみ / `Content-Length: 0` / 空ボディ) を受理する
 - デコーダーの `decode()` とストリーミング API は混在使用させない
 - エンコーダーとデコーダーで request-target 形式、Host、Transfer-Encoding、Content-Length の判定が食い違わないようにする。ただし CONNECT の重複 Content-Length は受信側が同一値の複数ヘッダー行とカンマ区切り `0, 0` を受理し、送信側が拒否する意図的な非対称がある
