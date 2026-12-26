@@ -91,9 +91,13 @@ GET / HTTP/1.10\r\n\r\n
 
 ## 解決方法
 
-- `src/validate.rs` に HTTP 専用の `is_valid_http_version` を追加し、RFC 9112 Section 2.3 の `HTTP-version = %s"HTTP" "/" DIGIT "." DIGIT` に完全一致する場合だけ受理するようにした。`is_valid_protocol_version` は `/` より前のプロトコル名が ASCII case-insensitive で `HTTP` と一致する場合にこの関数を使い、RTSP と独自プロトコルは既存の `token "/" DIGIT+ "." DIGIT+` 検証を維持する。
-- `src/validate.rs` に `requires_host_header` を追加し、HTTP/1.1 完全一致の場合だけ Host を必須とする判定を `RequestDecoder::decode_headers` と `src/encoder.rs` の `validate_host_header` で共有した。HTTP/1.2〜HTTP/1.9 と HTTP/2.0 は構文上受理するが HTTP/1.1 として扱わない方針をコメントに明記し、RFC 9110 Section 6.2 の SHOULD との関係と将来の判断を記録した。
+- `src/validate.rs` に HTTP 専用の `is_valid_http_version` を追加し、RFC 9112 Section 2.3 の `HTTP-version = %s"HTTP" "/" DIGIT "." DIGIT` に完全一致する場合だけ受理するようにした。
+  `is_valid_protocol_version` は `/` より前のプロトコル名が ASCII case-insensitive で `HTTP` と一致する場合にこの関数を使い、RTSP と独自プロトコルは既存の `token "/" DIGIT+ "." DIGIT+` 検証を維持する。
+- `src/validate.rs` に `requires_host_header` を追加し、HTTP/1.1 完全一致の場合だけ Host を必須とする判定を `RequestDecoder::decode_headers` と `src/encoder.rs` の `validate_host_header` で共有した。
+  HTTP/1.2〜HTTP/1.9 と HTTP/2.0 は構文上受理するが HTTP/1.1 として扱わない方針をコメントに明記し、RFC 9110 Section 6.2 の SHOULD との関係と将来の判断を記録した。
 - `src/encoder.rs` の `is_valid_version_for_encode` を削除し、`validate_request_fields` と `validate_response_fields` の version 検証を `is_valid_protocol_version` に統一した。
-- `Request::with_version` / `Response::with_version` / `RequestHead::with_version` / `ResponseHead::with_version` の doc と、`version` フィールド / アクセサ / `into_version` / `EncodeError::InvalidVersion` の doc を新しい受理範囲に合わせた。`RequestHead::from_validated_parts` / `ResponseHead::from_validated_parts` / `Request::from_raw_parts` / `Response::from_raw_parts` の debug_assert も同じ検証関数を使う。公開 API のシグネチャは変更していない。
-- `tests/test_decoder/version.rs` を新設し、リクエスト / レスポンスの start-line と `RequestDecoder` / `ResponseDecoder` / `RequestHead` / `ResponseHead` の version 検証 (大文字小文字・複数桁・各桁の不正文字、RTSP と独自プロトコルの受理) を追加した。`tests/test_request.rs` / `tests/test_response.rs` / `tests/test_encoder/main.rs` / `tests/test_decoder/decode_body.rs` のテストを追従させ、`pbt/tests/prop_response.rs` の不正 version 生成器に新しい拒否ケースを追加した。
+- `Request::with_version` / `Response::with_version` / `RequestHead::with_version` / `ResponseHead::with_version` の doc と、`version` フィールド / アクセサ / `into_version` / `EncodeError::InvalidVersion` の doc を新しい受理範囲に合わせた。
+  `RequestHead::from_validated_parts` / `ResponseHead::from_validated_parts` / `Request::from_raw_parts` / `Response::from_raw_parts` の debug_assert も同じ検証関数を使う。公開 API のシグネチャは変更していない。
+- `tests/test_decoder/version.rs` を新設し、リクエスト / レスポンスの start-line と `RequestDecoder` / `ResponseDecoder` / `RequestHead` / `ResponseHead` の version 検証 (大文字小文字・複数桁・各桁の不正文字、RTSP と独自プロトコルの受理) を追加した。
+  `tests/test_request.rs` / `tests/test_response.rs` / `tests/test_encoder/main.rs` / `tests/test_decoder/decode_body.rs` のテストを追従させ、`pbt/tests/prop_response.rs` の不正 version 生成器に新しい拒否ケースを追加した。
 - `CHANGES.md` の `## develop` に `[FIX]` を追記した。
