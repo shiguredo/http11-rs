@@ -438,36 +438,26 @@ impl<D: Decompressor> ResponseDecoder<D> {
 
     /// ボディモードを決定
     ///
-    /// RFC 9112 Section 6.3 の "in order of precedence" に従う。
-    /// 将来 RFC が改訂された場合は、優先順位の見直しが必要になる可能性がある。
+    /// RFC 9112 Section 6.3 のメッセージボディ長決定規則と RFC 9110 Section 9.3.6 の
+    /// トンネル遷移規則を適用する。実装順序は次のとおり。
     ///
-    /// 1. item 1: HEAD レスポンス / 1xx / 204 / 304 はボディなし
-    ///    (CONNECT + 204 もここで吸収される)
-    /// 2. item 2: CONNECT への 2xx (204 を除く) はトンネルモード
-    /// 3. RFC 9112 Section 6.1: HTTP/1.0 + Transfer-Encoding は framing fault
+    /// 1. item 2: CONNECT への 2xx (204 を含む) はトンネルモード
+    /// 2. item 1: HEAD レスポンス、および CONNECT 2xx を除く 1xx / 204 / 304 はボディなし
+    /// 3. RFC 9112 Section 6.1: HTTP/1.1 以外の Transfer-Encoding は framing fault
     /// 4. item 3〜8: Transfer-Encoding / Content-Length 解析
+    ///
+    /// RFC 9110 Section 9.3.6 の "Any 2xx" と RFC 9112 Section 6.3 item 2 により、
+    /// CONNECT への 2xx 応答は 204 を含むすべてがヘッダー終端でトンネルモードに入る。
+    /// item 1 はメッセージボディ長の規則であり、CONNECT 2xx のトンネル遷移を否定しない。
+    /// 将来 RFC が改訂された場合は、判定順序の見直しが必要になる可能性がある。
     fn determine_body_kind(&mut self, status_code: u16) -> Result<BodyKind, Error> {
-        // RFC 9112 Section 6.3 item 1: HEAD レスポンス、1xx/204/304 はヘッダー
-        // フィールドの内容に関わらずヘッダー終了で終わる。
-        // "in order of precedence" により item 1 が最優先で評価される。
+        // RFC 9112 Section 6.3 item 2 / RFC 9110 Section 9.3.6: CONNECT メソッドへの
+        // 2xx レスポンスはヘッダー終端でトンネルモードに切り替わる。204 も 2xx のため
+        // item 1 より先に判定する。
+        // 1xx は 2xx ではないため、100 Continue や 101 はトンネルにしない。
         // RFC 9110 Section 9.1: メソッドトークンは case-sensitive。
-        // 205 は status_has_body が true を返すためここではマッチせず、後続の
-        // TE/CL 解析に進む (RFC 9110 Section 15.3.6: 送信者制約のみ)。
-        // 将来 RFC が改訂されてステータスコードの分類が変わる可能性がある。
-        if self.request_method.as_deref().is_some_and(|m| m == "HEAD")
-            || !Self::status_has_body(status_code)
-        {
-            return Ok(BodyKind::None);
-        }
-
-        // RFC 9112 Section 6.3 item 2: CONNECT メソッドへの 2xx レスポンスは
-        // トンネルモードに切り替わる。Transfer-Encoding と Content-Length は無視される。
-        // item 1 で 1xx/204/304 は既に返っているため、ここに到達するのは
-        // status が 200-203, 205-299 でかつ request_method == "CONNECT" の場合のみ。
-        // RFC 9110 Section 9.3.6: CONNECT への 2xx はヘッダー終了直後にトンネル
-        // モードへ切り替わる。RFC 9931 Section 8 は CONNECT に関する追加要件
-        // (proxy の request smuggling 対策等) を RFC 9112 を更新する形で規定する。
-        // RFC 9110 Section 9.1: メソッドトークンは case-sensitive。
+        // RFC 9931 Section 8 は CONNECT に関する追加要件 (proxy の request smuggling
+        // 対策等) を RFC 9112 を更新する形で規定する。
         if self
             .request_method
             .as_deref()
@@ -486,14 +476,29 @@ impl<D: Decompressor> ResponseDecoder<D> {
             return Ok(BodyKind::Tunnel);
         }
 
+        // RFC 9112 Section 6.3 item 1: HEAD レスポンス、1xx/204/304 はヘッダー
+        // フィールドの内容に関わらずヘッダー終了で終わる。
+        // RFC 9110 Section 9.1: メソッドトークンは case-sensitive。
+        // 205 は status_has_body が true を返すためここではマッチしない
+        // (CONNECT 2xx の 205 は上の分岐で Tunnel を返す)。後続の TE/CL 解析に進む
+        // (RFC 9110 Section 15.3.6: 送信者制約のみ)。
+        // 将来 RFC が改訂されてステータスコードの分類が変わる可能性がある。
+        if self.request_method.as_deref().is_some_and(|m| m == "HEAD")
+            || !Self::status_has_body(status_code)
+        {
+            return Ok(BodyKind::None);
+        }
+
         // RFC 9112 Section 6.1 (Transfer-Encoding は HTTP/1.1 のみで定義) および
         // RFC 2326 Section 5 (RTSP では Transfer-Encoding は未定義) に従い、
         // HTTP/1.1 完全一致以外で Transfer-Encoding が出現した場合は framing fault
         // として reject する。HRS (CWE-444) の足場となる version 偽装
         // (HTTP/0.9 / 2.0 / 3.0 / RTSP/x / FOO/1.0 等) を遮断する。
         // HTTP/1.2 が将来定義された場合は別途検討する (将来変更される可能性がある)。
-        // item 1 で HEAD/1xx/204/304 は既に返っているため、このチェックに到達
-        // するのはボディが存在しうるレスポンスのみ。
+        // item 1 で HEAD/1xx/204/304 は既に返り、item 2 で CONNECT 2xx も返るため、
+        // このチェックに到達するのはボディが存在しうるレスポンスのみ。
+        // HTTP/1.0 の CONNECT 2xx + Transfer-Encoding も検査するには、この version
+        // 検査を bodyless 早期リターンと CONNECT 2xx 判定の両方より前に置く必要がある。
         let version = self
             .start_line
             .as_ref()

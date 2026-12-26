@@ -8,7 +8,7 @@
 use shiguredo_http11::compression::{
     CompressionError, CompressionStatus, Decompressor, NoCompression,
 };
-use shiguredo_http11::{BodyKind, HttpHead, RequestDecoder, ResponseDecoder};
+use shiguredo_http11::{BodyKind, Error, HttpHead, RequestDecoder, ResponseDecoder};
 
 // ========================================
 // Keep-Alive 接続での Decompressor リセット検証
@@ -149,13 +149,11 @@ fn test_decompressor_reset_response_pipelined() {
 
 /// CONNECT + 2xx レスポンスでトンネルモードになることを確認。
 /// Content-Length が付いていても無視して Tunnel を返す (MUST ignore)。
-///
-/// 204 は除外する: RFC 9112 Section 6.3 の "in order of precedence" により
-/// item 1 (1xx/204/304 はボディなし) が item 2 (CONNECT 2xx はトンネル) より
-/// 優先されるため、CONNECT + 204 は `BodyKind::None` になる。
+/// 実装上は item 1 の bodyless 判定より先に item 2 のトンネル判定を行う
+/// (RFC 9110 Section 9.3.6 / RFC 9112 Section 6.3 item 2)。
 #[test]
 fn test_connect_2xx_tunnel_mode() {
-    for status in [200, 201, 202, 299] {
+    for status in [200, 201, 202, 204, 299] {
         let mut decoder = ResponseDecoder::new();
         decoder.set_request_method("CONNECT");
 
@@ -169,36 +167,35 @@ fn test_connect_2xx_tunnel_mode() {
         let result = decoder
             .decode_headers()
             .expect("ストリーミングのデコードは成功するはず (実装バグ)");
-        assert!(
-            result.is_some(),
-            "expected headers for CONNECT {} response",
-            status
-        );
+        assert!(result.is_some(), "CONNECT {} 応答でヘッダーを期待", status);
 
         let (head, body_kind) = result.expect("ストリーミングのデコードは成功するはず (実装バグ)");
         assert_eq!(head.status_code(), status);
         assert_eq!(
             body_kind,
             BodyKind::Tunnel,
-            "expected Tunnel for CONNECT {} response",
+            "CONNECT {} 応答は BodyKind::Tunnel を期待",
             status
         );
         assert!(decoder.is_tunnel());
     }
 }
 
-/// CONNECT + 204 No Content は `BodyKind::None` になることを確認。
+/// CONNECT + 204 No Content は `BodyKind::Tunnel` になり、ヘッダーの
+/// Content-Length / Transfer-Encoding を無視して除去することを確認する。
+/// あわせて take_remaining() による後続バイト取得、decode_headers() の再呼び出し
+/// エラー、decode() のトンネルモードエラーを検証する。
 ///
-/// RFC 9112 Section 6.3 の "in order of precedence" により item 1
-/// (1xx/204/304 はボディなし) が item 2 (CONNECT 2xx はトンネル) より優先される。
-/// このため CONNECT + 204 はトンネルモードに切り替わらず、ヘッダー終了で
-/// メッセージが完了する。
+/// RFC 9110 Section 9.3.6 の "Any 2xx" と RFC 9112 Section 6.3 item 2 により、
+/// 204 も 2xx としてヘッダー終端でトンネルモードへ遷移する。item 1 はメッセージ
+/// ボディ長の規則であり、トンネル遷移を否定しない。
 #[test]
-fn test_connect_204_no_body() {
+fn test_connect_204_tunnel() {
     let mut decoder = ResponseDecoder::new();
     decoder.set_request_method("CONNECT");
 
-    let response = "HTTP/1.1 204 No Content\r\n\r\n";
+    let response =
+        "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello";
     decoder
         .feed(response.as_bytes())
         .expect("ストリーミングのデコードは成功するはず (実装バグ)");
@@ -208,8 +205,52 @@ fn test_connect_204_no_body() {
         .expect("結果は存在するはず (実装バグ)")
         .expect("ストリーミングのデコードは成功するはず (実装バグ)");
     assert_eq!(head.status_code(), 204);
-    assert_eq!(body_kind, BodyKind::None);
-    assert!(!decoder.is_tunnel());
+    assert_eq!(body_kind, BodyKind::Tunnel);
+    assert_eq!(
+        head.get_header("Content-Length"),
+        None,
+        "CONNECT + 204 でも Content-Length は除去されるはず"
+    );
+    assert_eq!(
+        head.get_header("Transfer-Encoding"),
+        None,
+        "CONNECT + 204 でも Transfer-Encoding は除去されるはず"
+    );
+    assert!(!head.is_chunked());
+    assert_eq!(
+        head.content_length()
+            .expect("Content-Length ヘッダーの解析は成功するはず (実装バグ)"),
+        None
+    );
+    assert!(decoder.is_tunnel());
+    assert_eq!(
+        decoder.take_remaining(),
+        b"hello",
+        "204 の後続バイトはトンネルデータとして取得できる"
+    );
+
+    // トンネルモードで decode_headers() を再度呼ぶとエラー
+    let err = decoder
+        .decode_headers()
+        .expect_err("トンネルモードで decode_headers() を呼ぶとエラーになるはず (実装バグ)");
+    assert!(
+        matches!(&err, Error::InvalidData(message) if message.contains("tunnel")),
+        "トンネルモードの InvalidData を期待したが {err:?} だった"
+    );
+
+    // decode() 一括 API でもトンネルモードのエラーになる
+    let mut decoder = ResponseDecoder::new();
+    decoder.set_request_method("CONNECT");
+    decoder
+        .feed(b"HTTP/1.1 204 No Content\r\n\r\n")
+        .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+    let err = decoder
+        .decode()
+        .expect_err("トンネルモードの 204 は decode() でエラーになるはず (実装バグ)");
+    assert!(
+        matches!(&err, Error::InvalidData(message) if message.contains("tunnel")),
+        "トンネルモードの InvalidData を期待したが {err:?} だった"
+    );
 }
 
 /// CONNECT + 非 2xx レスポンスはトンネルモードにならず、通常のボディ判定に従う。
@@ -232,17 +273,13 @@ fn test_connect_non_2xx_normal_body() {
         let result = decoder
             .decode_headers()
             .expect("ストリーミングのデコードは成功するはず (実装バグ)");
-        assert!(
-            result.is_some(),
-            "expected headers for CONNECT {} response",
-            status
-        );
+        assert!(result.is_some(), "CONNECT {} 応答でヘッダーを期待", status);
 
         let (_head, body_kind) = result.expect("ストリーミングのデコードは成功するはず (実装バグ)");
         assert_ne!(
             body_kind,
             BodyKind::Tunnel,
-            "expected non-Tunnel for CONNECT {} response",
+            "CONNECT {} 応答は Tunnel 以外を期待",
             status
         );
         assert!(!decoder.is_tunnel());
@@ -271,7 +308,7 @@ fn test_non_connect_2xx_normal_body() {
         assert_ne!(
             body_kind,
             BodyKind::Tunnel,
-            "expected non-Tunnel for {} response",
+            "{} 応答は Tunnel 以外を期待",
             method
         );
         assert!(!decoder.is_tunnel());
@@ -634,29 +671,46 @@ fn test_response_decoder_preserves_request_method_after_1xx_head() {
     );
 }
 
-/// 1xx の後も request_method を保持し、CONNECT の最終応答をトンネルと判定する
+/// 1xx の後も request_method を保持し、CONNECT の最終応答 (200 / 204) をトンネルと判定する
 #[test]
 fn test_response_decoder_preserves_request_method_after_1xx_connect() {
-    let mut decoder = ResponseDecoder::new();
-    decoder.set_request_method("CONNECT");
-    decoder
-        .feed(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\ntunnel")
-        .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+    for final_status in [200, 204] {
+        let mut decoder = ResponseDecoder::new();
+        decoder.set_request_method("CONNECT");
+        let response = format!(
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 {} OK\r\n\r\ntunnel",
+            final_status
+        );
+        decoder
+            .feed(response.as_bytes())
+            .expect("ストリーミングのデコードは成功するはず (実装バグ)");
 
-    let (head, body_kind) = decoder
-        .decode_headers()
-        .expect("結果は存在するはず (実装バグ)")
-        .expect("ストリーミングのデコードは成功するはず (実装バグ)");
-    assert_eq!(head.status_code(), 100);
-    assert_eq!(body_kind, BodyKind::None);
+        let (head, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+        assert_eq!(head.status_code(), 100);
+        assert_eq!(
+            body_kind,
+            BodyKind::None,
+            "1xx は 2xx ではないためトンネルにしない"
+        );
+        assert!(!decoder.is_tunnel());
 
-    let (head, body_kind) = decoder
-        .decode_headers()
-        .expect("結果は存在するはず (実装バグ)")
-        .expect("ストリーミングのデコードは成功するはず (実装バグ)");
-    assert_eq!(head.status_code(), 200);
-    assert_eq!(body_kind, BodyKind::Tunnel);
-    assert!(decoder.is_tunnel());
+        let (head, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+        assert_eq!(head.status_code(), final_status);
+        assert_eq!(
+            body_kind,
+            BodyKind::Tunnel,
+            "1xx の後の CONNECT {} 応答もトンネルになるはず",
+            final_status
+        );
+        assert!(decoder.is_tunnel());
+        assert_eq!(decoder.take_remaining(), b"tunnel");
+    }
 }
 
 /// decode() 一括 API でも 1xx の後に request_method を保持する

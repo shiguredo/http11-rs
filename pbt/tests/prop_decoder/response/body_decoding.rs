@@ -401,14 +401,11 @@ fn prop_response_roundtrip() -> noprop::TestResult {
 // CONNECT トンネルモードの PBT
 // ========================================
 
-/// CONNECT + 2xx (204 を除く) の全ステータスコードでトンネルモードになることを確認
+/// CONNECT + 2xx (204 を含む) の全ステータスコードでトンネルモードになることを確認
 ///
-/// 204 は除外する: RFC 9112 Section 6.3 の "in order of precedence" により
-/// item 1 (1xx/204/304 はボディなし) が item 2 (CONNECT 2xx はトンネル) より
-/// 優先されるため、CONNECT + 204 は `BodyKind::None` になる。
-///
-/// status == 204 のときはケース全体を棄却するため、valid-by-construction チェック
-/// (rejected_cases == 0) は付けない。
+/// RFC 9110 Section 9.3.6 の "Any 2xx" と RFC 9112 Section 6.3 item 2 により、
+/// 204 も 2xx としてトンネルモードになる。item 1 (204 はボディなし) はメッセージ
+/// ボディ長の規則であり、トンネル遷移を否定しない。
 #[test]
 fn prop_connect_all_2xx_tunnel() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("HTTP11_PBT_SEED")?;
@@ -416,9 +413,6 @@ fn prop_connect_all_2xx_tunnel() -> noprop::TestResult {
 
     runner.run(256, |ctx| {
         let status = noprop::sample_usize_in(ctx, 200..300) as u16;
-        if status == 204 {
-            ctx.reject_case();
-        }
         let mut decoder = ResponseDecoder::new();
         decoder.set_request_method("CONNECT");
 
@@ -434,17 +428,19 @@ fn prop_connect_all_2xx_tunnel() -> noprop::TestResult {
         assert_eq!(
             result.1,
             BodyKind::Tunnel,
-            "expected Tunnel for CONNECT {}",
+            "CONNECT {} 応答は Tunnel を期待",
             status
         );
         assert!(decoder.is_tunnel());
         Ok(())
     })?;
 
-    // このテストは status != 204 を前提とするため、status == 204 のケースを
-    // ctx.reject_case() で棄却している。ジェネレータは意図的に rejection を使う
-    // ため、valid-by-construction チェック (rejected_cases == 0) は付けない
-    // (204 は 100 値中 1 値なので棄却率は約 1% と低く、256 ケースの到達には影響しない)。
+    // ジェネレータは valid-by-construction であり、ケース棄却が発生しないことの検証
+    assert_eq!(
+        runner.stats().rejected_cases,
+        0,
+        "ジェネレータが valid-by-construction であること\n{runner}"
+    );
     Ok(())
 }
 
@@ -474,7 +470,11 @@ fn prop_1xx_ignores_invalid_te() -> noprop::TestResult {
             .decode_headers()
             .expect("結果は存在するはず (実装バグ)")
             .expect("レスポンスのデコードは成功するはず (実装バグ)");
-        assert_eq!(result.1, BodyKind::None, "1xx should have no body");
+        assert_eq!(
+            result.1,
+            BodyKind::None,
+            "1xx 応答は BodyKind::None になるはず"
+        );
         Ok(())
     })?;
 
@@ -559,13 +559,10 @@ fn prop_cl_comma_different_values_error() -> noprop::TestResult {
 // トンネルモードの PBT (decode エラー)
 // ========================================
 
-/// CONNECT 2xx (204 を除く) 後に decode() → エラー
+/// CONNECT 2xx (204 を含む) 後に decode() → エラー
 ///
-/// 204 は除外する: RFC 9112 Section 6.3 の "in order of precedence" により
-/// CONNECT + 204 は `BodyKind::None` になり、`decode()` はエラーにならない。
-///
-/// status == 204 のときはケース全体を棄却するため、valid-by-construction チェック
-/// (rejected_cases == 0) は付けない。
+/// 204 も 2xx として `BodyKind::Tunnel` になるため、`decode()` はトンネルモードの
+/// エラーを返す。
 #[test]
 fn prop_response_decode_tunnel_error() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("HTTP11_PBT_SEED")?;
@@ -573,9 +570,6 @@ fn prop_response_decode_tunnel_error() -> noprop::TestResult {
 
     runner.run(256, |ctx| {
         let status = noprop::sample_usize_in(ctx, 200..300) as u16;
-        if status == 204 {
-            ctx.reject_case();
-        }
         let mut decoder = ResponseDecoder::new();
         decoder.set_request_method("CONNECT");
 
@@ -585,17 +579,20 @@ fn prop_response_decode_tunnel_error() -> noprop::TestResult {
             .expect("レスポンスのデコードは成功するはず (実装バグ)");
 
         let result = decoder.decode();
-        assert!(result.is_err());
-        if let Err(Error::InvalidData(msg)) = result {
-            assert!(msg.contains("tunnel"));
-        }
+        assert!(
+            matches!(&result, Err(Error::InvalidData(msg)) if msg.contains("tunnel")),
+            "CONNECT {} 応答でトンネルモードの InvalidData を期待したが {result:?} だった",
+            status
+        );
         Ok(())
     })?;
 
-    // このテストは status != 204 を前提とするため、status == 204 のケースを
-    // ctx.reject_case() で棄却している。ジェネレータは意図的に rejection を使う
-    // ため、valid-by-construction チェック (rejected_cases == 0) は付けない
-    // (204 は 100 値中 1 値なので棄却率は約 1% と低く、256 ケースの到達には影響しない)。
+    // ジェネレータは valid-by-construction であり、ケース棄却が発生しないことの検証
+    assert_eq!(
+        runner.stats().rejected_cases,
+        0,
+        "ジェネレータが valid-by-construction であること\n{runner}"
+    );
     Ok(())
 }
 
@@ -603,22 +600,15 @@ fn prop_response_decode_tunnel_error() -> noprop::TestResult {
 // CONNECT 2xx で Transfer-Encoding / Content-Length が ResponseHead から消える
 // ========================================
 
-/// CONNECT への 2xx レスポンスでは Transfer-Encoding / Content-Length が
+/// CONNECT への 2xx (204 を含む) レスポンスでは Transfer-Encoding / Content-Length が
 /// ResponseHead.headers から消去される (RFC 9110 Section 9.3.6 MUST ignore)
-///
-/// RFC 9112 Section 6.3 の precedence により item 1 (1xx/204/304 はボディなし) が
-/// item 2 (CONNECT 2xx は Tunnel) より優先されるため、204 は範囲から除外する
-/// (CONNECT + 204 は `BodyKind::None`)。
 #[test]
 fn prop_connect_2xx_drops_te_cl_from_head() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("HTTP11_PBT_SEED")?;
     let mut runner = noprop::Runner::new(seed);
 
     runner.run(256, |ctx| {
-        let status = match noprop::sample_usize_in(ctx, 0..2) {
-            0 => noprop::sample_usize_in(ctx, 200..=203) as u16,
-            _ => noprop::sample_usize_in(ctx, 205..=299) as u16,
-        };
+        let status = noprop::sample_usize_in(ctx, 200..300) as u16;
         let cl = noprop::sample_u64_in(ctx, 0..1_000_000);
         let response = format!(
             "HTTP/1.1 {} OK\r\nTransfer-Encoding: chunked\r\nContent-Length: {}\r\n\r\n",
@@ -633,14 +623,40 @@ fn prop_connect_2xx_drops_te_cl_from_head() -> noprop::TestResult {
             .decode_headers()
             .expect("結果は存在するはず (実装バグ)")
             .expect("レスポンスのデコードは成功するはず (実装バグ)");
-        assert_eq!(body_kind, BodyKind::Tunnel);
-        assert_eq!(head.get_header("Transfer-Encoding"), None);
-        assert_eq!(head.get_header("Content-Length"), None);
-        assert!(!head.is_chunked());
+        assert_eq!(
+            body_kind,
+            BodyKind::Tunnel,
+            "CONNECT {} 応答 (Content-Length: {}) は Tunnel を期待",
+            status,
+            cl
+        );
+        assert_eq!(
+            head.get_header("Transfer-Encoding"),
+            None,
+            "CONNECT {} 応答 (Content-Length: {}) では Transfer-Encoding を除去するはず",
+            status,
+            cl
+        );
+        assert_eq!(
+            head.get_header("Content-Length"),
+            None,
+            "CONNECT {} 応答 (Content-Length: {}) では Content-Length を除去するはず",
+            status,
+            cl
+        );
+        assert!(
+            !head.is_chunked(),
+            "CONNECT {} 応答 (Content-Length: {}) は chunked ではないはず",
+            status,
+            cl
+        );
         assert_eq!(
             head.content_length()
-                .expect("レスポンスのデコードは成功するはず (実装バグ)"),
-            None
+                .expect("Content-Length ヘッダーの解析は成功するはず (実装バグ)"),
+            None,
+            "CONNECT {} 応答 (Content-Length: {}) の content_length() は None のはず",
+            status,
+            cl
         );
         Ok(())
     })?;
@@ -654,7 +670,7 @@ fn prop_connect_2xx_drops_te_cl_from_head() -> noprop::TestResult {
     Ok(())
 }
 
-/// CONNECT への 1xx / 3xx / 4xx / 5xx レスポンスでは
+/// CONNECT への 3xx / 4xx / 5xx レスポンスでは
 /// Content-Length が ResponseHead.headers に残る (Tunnel に遷移しないため)
 #[test]
 fn prop_connect_non_2xx_keeps_cl_in_head() -> noprop::TestResult {
@@ -686,7 +702,13 @@ fn prop_connect_non_2xx_keeps_cl_in_head() -> noprop::TestResult {
         // CL がそのまま残っていることだけを検証する。
         let _ = body_kind;
         let cl_str = cl.to_string();
-        assert_eq!(head.get_header("Content-Length"), Some(cl_str.as_str()));
+        assert_eq!(
+            head.get_header("Content-Length"),
+            Some(cl_str.as_str()),
+            "CONNECT {} 応答 (Content-Length: {}) では Content-Length が残るはず",
+            status,
+            cl
+        );
         Ok(())
     })?;
 
