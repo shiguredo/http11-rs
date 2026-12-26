@@ -26,6 +26,10 @@
   - CONNECT リクエストで 0 以外の Content-Length、Transfer-Encoding、空でないボディ、複数の Content-Length ヘッダー行を拒否する
   - `DuplicateContentLength` のエラーメッセージを値の不一致から重複全般に合わせる
   - @voluntas
+- [CHANGE] CONNECT への 204 応答の判定結果を `BodyKind::None` から `BodyKind::Tunnel` に変更し、`ResponseHead` から Content-Length / Transfer-Encoding を除去する
+  - 2026.4.0 で `determine_body_kind` の判定順序の変更により None になっていた挙動を、RFC 9110 Section 9.3.6 の "Any 2xx" と RFC 9112 Section 6.3 item 2 に合わせて Tunnel に戻す
+  - CONNECT + 204 で `decode()` はトンネルモードエラーになり、ストリーミング API の `is_tunnel()` / `take_remaining()` を使う契約になる
+  - @voluntas
 - [ADD] QUERY メソッド (RFC 10008) と Accept-Query ヘッダー (RFC 10008 Section 3 / RFC 9651 Structured Fields) のサポートを追加する
   - `Method::QUERY` 定数を追加する (safe, idempotent)
   - `accept_query::AcceptQuery` / `accept_query::MediaRangeItem` / `accept_query::AcceptQueryError` を追加する
@@ -99,6 +103,9 @@
   - `RequestDecoder` が CONNECT でも Content-Length / Transfer-Encoding を検証し、content を宣言する CONNECT を拒否する
   - ヘッダーのみと `Content-Length: 0` の CONNECT はトンネルモードに遷移する
   - デコーダーは RFC 9112 Section 6.3 item 5 の受信者向け例外として同一値の複数 Content-Length ヘッダー行とカンマ区切り `0, 0` を受理する
+  - @voluntas
+- [FIX] CONNECT への 204 応答が bodyless 判定に吸収されてトンネルにならないのを修正する
+  - CONNECT 2xx の判定を HEAD / 1xx / 204 / 304 の bodyless 判定より先に行い、204 でも Content-Length / Transfer-Encoding を無視して除去し、`BodyKind::Tunnel` を返す
   - @voluntas
 
 ### misc
