@@ -391,9 +391,12 @@ where
         .expect("head must be present when serve_request is called");
     let body_kind = state.body_kind.take();
 
-    // CONNECT は本サーバー (非 proxy) では未対応のため 501 Not Implemented を返す。
-    // RFC 9110 Section 9.3.6 に従い、decoder は CONNECT 受信時に Tunnel phase へ遷移し
-    // 以降の decode_headers() がエラーになるため、必ず接続を閉じる。
+    // 受理された CONNECT (ヘッダーのみ / Content-Length: 0) は本サーバー (非 proxy) では
+    // 未対応のため 501 Not Implemented を返す。RFC 9110 Section 9.3.6 に従い、decoder は
+    // 受理した CONNECT 受信時に Tunnel phase へ遷移し以降の decode_headers() がエラーに
+    // なるため、必ず接続を閉じる。受理されない CONNECT (content を宣言する場合や
+    // Content-Length / Transfer-Encoding が不正な場合) は decode_headers() が InvalidData
+    // を返し、接続クローズのみ行う (HTTP 400 応答は未実装)。
     if matches!(body_kind, Some(BodyKind::Tunnel)) {
         info!(
             method = %h.method(),

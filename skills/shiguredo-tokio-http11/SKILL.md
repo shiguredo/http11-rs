@@ -92,7 +92,7 @@ serve_http(listener, AppHandler, shutdown_signal(), config).await?;
 
 - `serve_http()` / `serve_https()` は `shutdown` の Future が完了するまで接続を受け付ける。完了後は実行中のタスクを `shutdown_timeout` まで待つ
 - Keep-Alive、`Connection: close`、リクエストボディの読み取り、`Expect: 100-continue` はサーバーが処理する
-- CONNECT リクエストはサーバーが 501 Not Implemented を返し、接続を閉じる
+- 受理された CONNECT (ヘッダーのみ / `Content-Length: 0`) はサーバーが 501 Not Implemented を返し、接続を閉じる。受理されない CONNECT (content を宣言する場合や Content-Length / Transfer-Encoding が不正な場合) はデコードエラーになり接続を閉じる (HTTP 400 応答は未実装)
 - `ServerConfig` のデフォルト値
   - `keep_alive_timeout`: 60 秒
   - `max_requests`: 1 接続あたり 1000
@@ -133,7 +133,7 @@ serve_proxy(listener, config, shutdown_signal()).await?;
   - absolute-form から origin-form への request-target 変換
   - `Expect: 100-continue` の応答
   - Upgrade リクエストと 101 Switching Protocols 後のトンネル転送
-- CONNECT はリバースプロキシの対象外で 405 を返す
+- 受理された CONNECT (ヘッダーのみ / `Content-Length: 0`) はリバースプロキシの対象外で 405 を返して接続を閉じる。受理されない CONNECT (content を宣言する場合や Content-Length / Transfer-Encoding が不正な場合) はデコードエラーになり接続を閉じる (HTTP 400 応答は未実装)
 - 起動時の `upstream_url` はスキーム、ホスト、ポートを解析する。不正な URL はエラーになる
 - graceful shutdown では新規接続を止め、実行中のタスクと接続プールを待ってから終了する
 

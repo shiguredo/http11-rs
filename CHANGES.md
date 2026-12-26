@@ -21,6 +21,11 @@
   - @voluntas
 - [CHANGE] 未使用だった `UriError::InvalidCharacter` を削除する
   - @voluntas
+- [CHANGE] `EncodeError` に `ConnectRequestWithContent` を再導入し、CONNECT リクエストに content を含むエンコードを拒否する
+  - 2026.1.1 で削除した variant を再導入し、CONNECT で content を宣言する Content-Length / Transfer-Encoding を受理する方針から拒否する方針へ変更する
+  - CONNECT リクエストで 0 以外の Content-Length、Transfer-Encoding、空でないボディ、複数の Content-Length ヘッダー行を拒否する
+  - `DuplicateContentLength` のエラーメッセージを値の不一致から重複全般に合わせる
+  - @voluntas
 - [ADD] QUERY メソッド (RFC 10008) と Accept-Query ヘッダー (RFC 10008 Section 3 / RFC 9651 Structured Fields) のサポートを追加する
   - `Method::QUERY` 定数を追加する (safe, idempotent)
   - `accept_query::AcceptQuery` / `accept_query::MediaRangeItem` / `accept_query::AcceptQueryError` を追加する
@@ -89,6 +94,11 @@
 - [FIX] HTTP-version の検証を厳格化し、大文字小文字の違いや複数桁の version で Host 必須をすり抜けられないようにする
   - HTTP の version は RFC 9112 Section 2.3 の `%s"HTTP" "/" DIGIT "." DIGIT` に完全一致する場合だけ受理する
   - RTSP と独自プロトコルの version 受理は維持し、Host 必須判定と version 検証を encoder / decoder で共通化する
+  - @voluntas
+- [FIX] CONNECT リクエストのフレーミング検証をバイパスするのを修正する
+  - `RequestDecoder` が CONNECT でも Content-Length / Transfer-Encoding を検証し、content を宣言する CONNECT を拒否する
+  - ヘッダーのみと `Content-Length: 0` の CONNECT はトンネルモードに遷移する
+  - デコーダーは RFC 9112 Section 6.3 item 5 の受信者向け例外として同一値の複数 Content-Length ヘッダー行とカンマ区切り `0, 0` を受理する
   - @voluntas
 
 ### misc

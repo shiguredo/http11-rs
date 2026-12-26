@@ -38,10 +38,12 @@ pub enum BodyKind {
     CloseDelimited,
     /// ボディなし
     None,
-    /// トンネルモード (CONNECT 2xx レスポンス用)
+    /// トンネルモード (content を持たない CONNECT リクエスト / CONNECT 2xx レスポンス用)
     ///
-    /// RFC 9112 Section 6.3: CONNECT メソッドへの 2xx レスポンスは
-    /// トンネルモードに切り替わり、Transfer-Encoding と Content-Length は無視される
+    /// RFC 9110 Section 9.3.6: CONNECT リクエストは content を持たず、受理された
+    /// CONNECT のヘッダー終端以降のバイト列はトンネルデータとして扱う。
+    /// RFC 9112 Section 6.3: CONNECT メソッドへの 2xx レスポンスはトンネルモードに
+    /// 切り替わり、Transfer-Encoding と Content-Length は無視される。
     Tunnel,
 }
 
@@ -1265,7 +1267,7 @@ pub(crate) enum TransferEncodingResult {
 ///
 /// 本実装は本リリース時点の RFC 9112 Section 6.3 と RFC 9110 Section 5.6.1.2 に
 /// 基づく。将来の RFC 改訂や erratum でフレーミング規則が変更される可能性がある。
-fn has_transfer_encoding_header(headers: &[(HeaderName, String)]) -> bool {
+pub(crate) fn has_transfer_encoding_header(headers: &[(HeaderName, String)]) -> bool {
     headers.iter().any(|(name, _)| name == "Transfer-Encoding")
 }
 
