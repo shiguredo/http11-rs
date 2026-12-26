@@ -112,6 +112,10 @@
   - レスポンスデコーダーが Transfer-Encoding の version 検査を CONNECT 2xx と bodyless 応答の判定より前に実行し、HTTP/1.0 の HEAD / 1xx / 204 / 304 / CONNECT 2xx の Transfer-Encoding も拒否する
   - 空の Transfer-Encoding もヘッダー存在として扱い、HTTP/1.1 以外の version では拒否する
   - @voluntas
+- [FIX] 304 応答でも Content-Length の ABNF 検証と値の異なる重複の検出を行う
+  - 304 の Content-Length 検証をスキップせず、`InvalidContentLengthValue` と `DuplicateContentLength` を返すようにする
+  - 304 ではボディ長との一致検証は行わず、HEAD 応答の `omit_body` と既存の 1xx / 204 / 205 の制約は維持する
+  - @voluntas
 
 ### misc
 

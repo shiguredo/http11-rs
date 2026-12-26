@@ -813,12 +813,127 @@ fn test_encode_response_304_content_length_representation_size_ok() {
     // RFC 9110 Section 8.6: 304 の Content-Length は表現長を示せる
     let res = Response::with_status(StatusCode::NOT_MODIFIED)
         .header(HeaderName::from_static(b"Content-Length"), "100")
-        .expect("エンコードは成功するはず (実装バグ)");
-    let encoded = encode_response(&res).expect("エンコードは成功するはず (実装バグ)");
-    let encoded_str = String::from_utf8_lossy(&encoded);
+        .expect("Content-Length の設定は成功するはず (実装バグ)");
+    for (label, result) in [
+        ("encode_response", encode_response(&res)),
+        ("encode_response_headers", encode_response_headers(&res)),
+        ("Response::encode", res.encode()),
+        ("Response::encode_headers", res.encode_headers()),
+    ] {
+        let encoded = result.expect("エンコードは成功するはず (実装バグ)");
+        let encoded_str = String::from_utf8_lossy(&encoded);
+        assert!(
+            encoded_str.contains("Content-Length: 100\r\n"),
+            "{label}: Content-Length が維持されるはず: {encoded_str:?}"
+        );
+        assert!(
+            encoded.ends_with(b"\r\n\r\n"),
+            "{label}: 304 はヘッダー終端で終わるはず: {encoded_str:?}"
+        );
+    }
+}
 
-    assert!(encoded_str.contains("Content-Length: 100\r\n"));
-    assert!(encoded_str.ends_with("\r\n\r\n"));
+/// 304 の Content-Length が 1*DIGIT 違反なら 4 経路すべてで拒否される
+#[test]
+fn test_encode_response_304_invalid_content_length_rejected() {
+    // RFC 9110 Section 8.6: Content-Length = 1*DIGIT
+    let res = Response::with_status(StatusCode::NOT_MODIFIED)
+        .header(HeaderName::from_static(b"Content-Length"), "abc")
+        .expect("Content-Length の設定は成功するはず (実装バグ)");
+    for (label, result) in [
+        ("encode_response", encode_response(&res)),
+        ("encode_response_headers", encode_response_headers(&res)),
+        ("Response::encode", res.encode()),
+        ("Response::encode_headers", res.encode_headers()),
+    ] {
+        match result {
+            Err(EncodeError::InvalidContentLengthValue { value }) => {
+                assert_eq!(value, "abc", "{label}: 不正な Content-Length 値が異なる");
+            }
+            other => {
+                panic!("{label}: InvalidContentLengthValue を期待したが {other:?} だった");
+            }
+        }
+    }
+}
+
+/// 304 の値の異なる重複 Content-Length は 4 経路すべてで拒否される
+#[test]
+fn test_encode_response_304_duplicate_content_length_with_different_values_rejected() {
+    // RFC 9110 Section 8.6 / Section 5.3: ABNF 違反と値の異なる重複を拒否する
+    let res = Response::with_status(StatusCode::NOT_MODIFIED)
+        .header(HeaderName::from_static(b"Content-Length"), "5")
+        .expect("Content-Length の設定は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Content-Length"), "10")
+        .expect("Content-Length の設定は成功するはず (実装バグ)");
+    for (label, result) in [
+        ("encode_response", encode_response(&res)),
+        ("encode_response_headers", encode_response_headers(&res)),
+        ("Response::encode", res.encode()),
+        ("Response::encode_headers", res.encode_headers()),
+    ] {
+        assert!(
+            matches!(result, Err(EncodeError::DuplicateContentLength)),
+            "{label}: 値の異なる重複 Content-Length は DuplicateContentLength になるはず: {result:?}"
+        );
+    }
+}
+
+/// 304 では非空ボディと一致しない Content-Length でも一致検証を行わない
+#[test]
+fn test_encode_response_304_body_length_mismatch_is_not_checked() {
+    // RFC 9112 Section 6.3 item 1: 304 はメッセージボディを持たない
+    let res = Response::with_status(StatusCode::NOT_MODIFIED)
+        .header(HeaderName::from_static(b"Content-Length"), "10")
+        .expect("Content-Length の設定は成功するはず (実装バグ)")
+        .body(b"hello".to_vec());
+    for (label, result) in [
+        ("encode_response", encode_response(&res)),
+        ("encode_response_headers", encode_response_headers(&res)),
+        ("Response::encode", res.encode()),
+        ("Response::encode_headers", res.encode_headers()),
+    ] {
+        let encoded =
+            result.expect("304 はボディ長と一致しない Content-Length でも成功するはず (実装バグ)");
+        let encoded_str = String::from_utf8_lossy(&encoded);
+        assert!(
+            encoded_str.contains("Content-Length: 10\r\n"),
+            "{label}: Content-Length が維持されるはず: {encoded_str:?}"
+        );
+        assert!(
+            encoded.ends_with(b"\r\n\r\n"),
+            "{label}: 304 はボディを出力しないはず: {encoded_str:?}"
+        );
+        assert!(
+            !encoded_str.contains("hello"),
+            "{label}: 304 のボディは出力されないはず: {encoded_str:?}"
+        );
+    }
+}
+
+/// 304 の Transfer-Encoding と Content-Length の共存は Content-Length 検証より先に拒否される
+#[test]
+fn test_encode_response_304_transfer_encoding_and_content_length_conflict() {
+    // RFC 9112 Section 6.2: Transfer-Encoding と Content-Length の同時送信は禁止
+    let res = Response::with_status(StatusCode::NOT_MODIFIED)
+        .header(HeaderName::from_static(b"Transfer-Encoding"), "chunked")
+        .expect("Transfer-Encoding の設定は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Content-Length"), "abc")
+        .expect("Content-Length の設定は成功するはず (実装バグ)");
+    for (label, result) in [
+        ("encode_response", encode_response(&res)),
+        ("encode_response_headers", encode_response_headers(&res)),
+        ("Response::encode", res.encode()),
+        ("Response::encode_headers", res.encode_headers()),
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(EncodeError::ConflictingTransferEncodingAndContentLength)
+            ),
+            "{label}: 304 の TE と CL の共存は ConflictingTransferEncodingAndContentLength になるはず: {result:?}"
+        );
+    }
 }
 
 #[test]

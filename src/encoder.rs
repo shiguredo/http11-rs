@@ -680,6 +680,44 @@ fn validate_content_length_headers(
     Ok(result)
 }
 
+/// レスポンスの Content-Length を検証する
+///
+/// Transfer-Encoding と Content-Length の共存は呼び出し側で拒否済みである。
+/// RFC 9110 Section 8.6 と Section 5.3 に従い、Content-Length の ABNF 検証と
+/// 値の異なる重複の検証を 304 を含むすべてのレスポンスで行う。
+/// 同一値の重複ヘッダー行は現在受理する (RFC 9110 Section 5.3 の送信者制約への
+/// 対応は別途行う)。
+/// `response_status_has_body` が true のステータス (1xx / 204 / 304 以外) では
+/// ボディ長との一致も検証する。`omit_body(true)` は HEAD 応答で Content-Length が
+/// 表現長を示すケースのため、body が空のときだけ一致検証をスキップする。
+/// body == None は body 長 0 として扱う。
+/// 304 は message body を持たない (RFC 9112 Section 6.3 item 1) ため、ABNF 検証と
+/// 値の異なる重複の検証だけを行い、ボディ長との一致検証は行わない。
+///
+/// 1xx / 204 の Content-Length 禁止と 205 の先頭 Content-Length が 0 であることは
+/// 呼び出し側で確認済みである。
+///
+/// 本実装は本リリース時点の RFC 9110 Section 5.3 / 8.6 と RFC 9112 Section 6.3 item 1 に
+/// 基づく。将来の RFC 改訂や erratum で規則が変更される可能性がある。
+fn validate_response_content_length(response: &Response) -> Result<(), EncodeError> {
+    let Some(header_value) = validate_content_length_headers(HttpHead::headers(response))? else {
+        return Ok(());
+    };
+    if !response_status_has_body(response.status_code()) {
+        return Ok(());
+    }
+    let body_not_omitted = !response.is_body_omitted();
+    let body_length = response.body_bytes().map(<[u8]>::len).unwrap_or(0) as u64;
+    let should_validate = body_not_omitted || body_length != 0;
+    if should_validate && header_value != body_length {
+        return Err(EncodeError::ContentLengthMismatch {
+            header_value,
+            body_length,
+        });
+    }
+    Ok(())
+}
+
 /// CONNECT リクエストのフレーミングを検証する
 ///
 /// 呼び出し側で Transfer-Encoding の構文検証と競合検出、Content-Length の ABNF 検証と
@@ -918,25 +956,10 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>, EncodeError> {
     let body_will_be_encoded =
         response_status_has_body(response.status_code()) && !response.is_body_omitted();
 
-    // Content-Length ヘッダーの ABNF 検証と body.len() との整合性を検証
-    // - 通常レスポンス: 常に一致必須
-    // - omit_body: true の場合は、body が空 (None または Some(vec![])) のときのみ検証をスキップ
-    //   (HEAD レスポンスで Content-Length が表現長を示すケース)
-    // - 1xx/204/304 は message body がないため、ここでは検証しない
-    // body == None は body 長 0 として扱う
-    if response_status_has_body(response.status_code())
-        && !response.has_header("Transfer-Encoding")
-        && let Some(header_value) = validate_content_length_headers(HttpHead::headers(response))?
-    {
-        let body_length = response.body_bytes().map(<[u8]>::len).unwrap_or(0) as u64;
-        let should_validate = body_will_be_encoded || body_length != 0;
-        if should_validate && header_value != body_length {
-            return Err(EncodeError::ContentLengthMismatch {
-                header_value,
-                body_length,
-            });
-        }
-    }
+    // Content-Length を検証する。304 でも ABNF 検証と値の異なる重複の検証を行い、
+    // ボディ長との一致検証は message body を持つステータスに限る
+    // (詳細は `validate_response_content_length` の doc を参照)。
+    validate_response_content_length(response)?;
 
     // RFC 9112 Section 6.1: Transfer-Encoding は HTTP/1.1 完全一致以外で拒否する
     validate_transfer_encoding_version(HttpHead::headers(response), HttpHead::version(response))?;
@@ -1258,27 +1281,10 @@ pub fn encode_response_headers(response: &Response) -> Result<Vec<u8>, EncodeErr
         return Err(EncodeError::ForbiddenContentLength { status_code: 205 });
     }
 
-    // Content-Length の値検証。encode_response 側と同等の常時検証を行う。
-    // TE がない場合のみ検証 (TE がある場合は chunked 送信が前提のためスキップ)。
-    // omit_body: true の場合は、body が空 (None または Some(vec![])) のときのみ検証を
-    // スキップする (HEAD レスポンスやヘッダー先行送信で Content-Length が表現長を
-    // 示すケース。encode_response 側と同じ条件)。
-    // body == None は body 長 0 として扱う。
-    let body_will_be_encoded =
-        response_status_has_body(response.status_code()) && !response.is_body_omitted();
-    if response_status_has_body(response.status_code())
-        && !response.has_header("Transfer-Encoding")
-        && let Some(header_value) = validate_content_length_headers(HttpHead::headers(response))?
-    {
-        let body_length = response.body_bytes().map(<[u8]>::len).unwrap_or(0) as u64;
-        let should_validate = body_will_be_encoded || body_length != 0;
-        if should_validate && header_value != body_length {
-            return Err(EncodeError::ContentLengthMismatch {
-                header_value,
-                body_length,
-            });
-        }
-    }
+    // Content-Length を検証する。304 でも ABNF 検証と値の異なる重複の検証を行い、
+    // ボディ長との一致検証は message body を持つステータスに限る
+    // (詳細は `validate_response_content_length` の doc を参照)。
+    validate_response_content_length(response)?;
 
     // RFC 9112 Section 6.1: Transfer-Encoding は HTTP/1.1 完全一致以外で拒否する
     validate_transfer_encoding_version(HttpHead::headers(response), HttpHead::version(response))?;

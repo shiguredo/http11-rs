@@ -59,6 +59,7 @@ let bytes = response.encode()?;
 - HTTP/1.1 リクエストには Host ヘッダーが必要。HTTP/1.0 では Host は任意だが、存在する場合の重複と不正値は拒否する
 - absolute-form の authority と Host の不一致、CONNECT の authority と Host の不一致、http/https URI の userinfo、空 host はエラーになる
 - `Transfer-Encoding` と `Content-Length` の同時指定は拒否する
+- Content-Length は `1*DIGIT` の ABNF と値の異なる重複を検証し、304 でも検証する。304 の Content-Length は仮想的な 200 応答の表現長として設定できるが、ボディ長との一致検証は行わない
 - HTTP/1.1 のリクエストでは chunked 以外の Transfer-Encoding を拒否する。chunked 指定時は body の有無に関係なく chunked フレーミングと終端チャンクを生成する
 - Transfer-Encoding は HTTP/1.1 完全一致以外の version では送信側 (`encode_request` / `encode_request_headers` / `encode_response` / `encode_response_headers`) も受信側 (レスポンスの HEAD / 1xx / 204 / 304 と CONNECT 2xx を含む) も拒否する
   - version 検査で拒否する場合のエンコーダーのエラーは `InvalidHeaderValue`、デコーダーは `InvalidData` を返し、空の Transfer-Encoding も拒否する
@@ -243,7 +244,12 @@ let decoder = RequestDecoder::with_limits(DecoderLimits::unlimited());
   - ステータスとボディ: `InvalidStatusCode { code }` / `InvalidReasonPhrase { phrase }` / `ForbiddenBodyFor205` / `ForbiddenContentLength { status_code }` / `ForbiddenTransferEncoding { status_code }` / `ContentLengthMismatch { header_value, body_length }`
   - フレーミング: `ConflictingTransferEncodingAndContentLength` / `ConnectRequestWithContent`
 
-`encode_request()` / `encode_response()` は Host の有無、Transfer-Encoding と Content-Length の競合、Content-Length とボディ長の一致、Transfer-Encoding の version 制約 (HTTP/1.1 完全一致以外は拒否)、request-target とメソッドの組み合わせ、CONNECT の content 禁止、1xx / 204 / 205 の制約を検証する。エラー種別を追加・変更した場合は、この一覧と `src/error.rs` を同時に更新する。
+`encode_request()` / `encode_response()` は Host の有無、Transfer-Encoding と Content-Length の競合、
+Content-Length の ABNF と値の異なる重複 (304 を含む)、レスポンスでは 1xx / 204 / 304 を除くステータスでの
+Content-Length とボディ長の一致 (HEAD 応答で `omit_body(true)` かつ body が空の場合はスキップ)、
+Transfer-Encoding の version 制約 (HTTP/1.1 完全一致以外は拒否)、request-target とメソッドの組み合わせ、
+CONNECT の content 禁止、1xx / 204 / 205 の制約を検証する。
+エラー種別を追加・変更した場合は、この一覧と `src/error.rs` を同時に更新する。
 
 ## 実装時に維持する不変条件
 
