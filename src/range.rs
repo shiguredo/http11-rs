@@ -386,14 +386,32 @@ impl ContentRange {
         }
     }
 
-    /// 範囲が満たせない場合の Content-Range (bytes */total)
-    pub fn unsatisfied(unit: &str, complete_length: u64) -> Self {
-        ContentRange {
+    /// 範囲が満たせない場合の Content-Range (`unit */total`)
+    ///
+    /// RFC 9110 Section 14.1: `range-unit = token`
+    /// RFC 9110 Section 14.4: `unsatisfied-range = "*/" complete-length`
+    /// RFC 9110 Section 5.6.2: `token = 1*tchar`
+    /// RFC 9110 Section 5.5: field-value に CR/LF を含めてはならない
+    ///
+    /// unit は token でなければならない。unit の大文字小文字は保持する。
+    ///
+    /// # Errors
+    ///
+    /// unit が空文字列の場合、または CR/LF、空白、`/` など tchar 以外の文字を含む場合は
+    /// `RangeError::InvalidUnit` を返す。
+    ///
+    /// 本実装は本リリース時点の RFC 9110 Section 14.1、Section 14.4、Section 5.6.2、Section 5.5 に基づく。
+    /// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
+    pub fn unsatisfied(unit: &str, complete_length: u64) -> Result<Self, RangeError> {
+        if !is_valid_token(unit) {
+            return Err(RangeError::InvalidUnit);
+        }
+        Ok(ContentRange {
             unit: unit.to_string(),
             start: None,
             end: None,
             complete_length: Some(complete_length),
-        }
+        })
     }
 
     /// 単位を取得

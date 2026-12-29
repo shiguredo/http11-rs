@@ -1,6 +1,7 @@
 //! Range のユニットテスト
 
 use shiguredo_http11::range::{AcceptRanges, ContentRange, Range, RangeError, RangeSpec};
+use shiguredo_http11::{HeaderName, Response, StatusCode};
 
 // ========================================
 // RangeError のテスト
@@ -170,6 +171,12 @@ fn test_content_range_parse_errors() {
     assert!(matches!(
         ContentRange::parse("bytes 0-0/0"),
         Err(RangeError::InvalidBounds)
+    ));
+
+    // 不正な単位 (RFC 9110 Section 14.1: range-unit = token)
+    assert!(matches!(
+        ContentRange::parse("bytes/foo */10"),
+        Err(RangeError::InvalidUnit)
     ));
 }
 
@@ -461,7 +468,8 @@ fn test_content_range_display() {
     let cr = ContentRange::new_bytes(0, 499, Some(1000));
     assert_eq!(cr.to_string(), "bytes 0-499/1000");
 
-    let cr = ContentRange::unsatisfied("bytes", 1000);
+    let cr = ContentRange::unsatisfied("bytes", 1000)
+        .expect("有効な範囲単位の構築は成功するはず (実装バグ)");
     assert_eq!(cr.to_string(), "bytes */1000");
 }
 
@@ -469,4 +477,71 @@ fn test_content_range_display() {
 fn test_accept_ranges_invalid_token() {
     assert!(AcceptRanges::parse("inv@lid").is_err());
     assert!(AcceptRanges::parse("bytes, inv@lid").is_err());
+}
+
+// ========================================
+// ContentRange::unsatisfied の検証テスト
+// ========================================
+
+#[test]
+fn test_content_range_unsatisfied_rejects_invalid_units() {
+    // RFC 9110 Section 14.1 の range-unit は token であり、空文字列と tchar 以外を拒否する
+    let invalid_units = [
+        "",                   // 空文字列
+        "bytes\r\nX-Evil: 1", // CR/LF 注入
+        "bytes 0-1/999",      // 空白とスラッシュによる構造破壊
+        "bytes/1",            // スラッシュ
+        "by tes",             // 空白
+        "bytes;",             // 非 tchar のセミコロン
+        "by\ttes",            // 非 tchar の HTAB
+        "bytes\0",            // 非 tchar の NUL
+        "日本語",             // 非 ASCII
+    ];
+
+    for unit in invalid_units {
+        let result = ContentRange::unsatisfied(unit, 10);
+        assert!(
+            matches!(&result, Err(RangeError::InvalidUnit)),
+            "{unit:?} は InvalidUnit で拒否されるはず (実装バグ): {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_content_range_unsatisfied_accepts_valid_units() {
+    // RFC 9110 Section 5.6.2 の tchar である *、-、. と、unit の大小文字保持を確認する
+    for unit in ["bytes", "items", "x-custom", "v1.2", "*", "BYTES"] {
+        let cr = ContentRange::unsatisfied(unit, 10)
+            .expect("有効な範囲単位の構築は成功するはず (実装バグ)");
+        assert_eq!(cr.unit(), unit);
+        assert!(cr.is_unsatisfied());
+        assert_eq!(cr.complete_length(), Some(10));
+        assert_eq!(cr.to_string(), format!("{unit} */10"));
+    }
+}
+
+#[test]
+fn test_response_content_range_unsatisfied_encode() {
+    // 有効な ContentRange は Response::header と encode() を通過する。
+    // CR/LF を含むヘッダー値の拒否は Response の既存検証で確認済み。
+    let cr = ContentRange::unsatisfied("x-custom", 10)
+        .expect("有効な範囲単位の構築は成功するはず (実装バグ)");
+    let response = Response::with_status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(HeaderName::from_static(b"Content-Range"), cr.to_string())
+        .expect("Content-Range の設定は成功するはず (実装バグ)")
+        .body(b"ok".to_vec());
+    let encoded = response
+        .encode()
+        .expect("レスポンスのエンコードは成功するはず (実装バグ)");
+    let encoded =
+        core::str::from_utf8(&encoded).expect("エンコード結果は UTF-8 であるはず (実装バグ)");
+    assert_eq!(
+        encoded.matches("Content-Range:").count(),
+        1,
+        "Content-Range は 1 行だけ出力されるはず: {encoded:?}"
+    );
+    assert!(
+        encoded.contains("\r\nContent-Range: x-custom */10\r\n"),
+        "Content-Range の値が期待と異なる: {encoded:?}"
+    );
 }
