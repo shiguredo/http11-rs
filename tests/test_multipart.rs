@@ -2,6 +2,45 @@
 
 use shiguredo_http11::multipart::{MultipartBuilder, MultipartError, MultipartParser, Part};
 
+/// 一括 feed で multipart をパースし、取得した Part と完了状態を返す
+fn parse_bulk_parts(boundary: &str, body: &[u8]) -> (Vec<Part>, bool) {
+    let mut parser =
+        MultipartParser::new(boundary).expect("マルチパートのパースは成功するはず (実装バグ)");
+    parser
+        .feed(body)
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+    let mut parts = Vec::new();
+    while let Some(part) = parser
+        .next_part()
+        .expect("マルチパートのパースは成功するはず (実装バグ)")
+    {
+        parts.push(part);
+    }
+    (parts, parser.is_finished())
+}
+
+/// 1 バイトずつ feed して各 feed 後に next_part を呼び、取得した Part と完了状態を返す
+fn parse_byte_by_byte_parts(boundary: &str, body: &[u8]) -> (Vec<Part>, bool) {
+    let mut parser =
+        MultipartParser::new(boundary).expect("マルチパートのパースは成功するはず (実装バグ)");
+    let mut parts = Vec::new();
+    for &b in body {
+        parser
+            .feed(&[b])
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        // 取れるところまで next_part を消費する
+        loop {
+            match parser.next_part() {
+                Ok(Some(part)) => parts.push(part),
+                Ok(None) => break,
+                Err(MultipartError::Incomplete) => break,
+                Err(e) => panic!("予期しないエラー: {:?}", e),
+            }
+        }
+    }
+    (parts, parser.is_finished())
+}
+
 // ========================================
 // MultipartError のテスト
 // ========================================
@@ -240,63 +279,157 @@ fn test_multipart_parser_part_then_end_boundary_at_tail() {
 //
 // この PBT 寄りのシナリオは `boundary_scan_offset` による再走査抑止が
 // 動作することを確認する。失敗時は `next_part` が Incomplete を返し、
-// feed 後に再開できることを保証する。
+// feed 後に再開できることを保証する。body だけでなく Part の全フィールドを
+// 比較し、パートヘッダーのキャッシュが次パートへ漏れないことも確認する。
 #[test]
 fn test_multipart_parser_byte_by_byte_feed_matches_bulk_feed() {
     let body = b"--boundary\r\n\
-        Content-Disposition: form-data; name=\"field1\"\r\n\r\n\
-        value1\r\n\
+        Content-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\
+        Content-Type: text/plain; charset=utf-8\r\n\
+        X-Custom-Header: custom-value\r\n\
+        \r\n\
+        line1\r\n\r\nline2\r\n\
         --boundary\r\n\
-        Content-Disposition: form-data; name=\"field2\"\r\n\r\n\
-        value2\r\n\
+        Content-Disposition: form-data; name=\"field2\"\r\n\
+        Content-Type: application/json\r\n\
+        \r\n\
+        {\"key\":\"value\"}\r\n\
         --boundary--\r\n";
 
-    // bulk parser (一括 feed)
-    let mut bulk =
-        MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
-    bulk.feed(body)
-        .expect("マルチパートのパースは成功するはず (実装バグ)");
-    let mut bulk_parts: Vec<Vec<u8>> = Vec::new();
-    while let Some(part) = bulk
-        .next_part()
-        .expect("マルチパートのパースは成功するはず (実装バグ)")
-    {
-        bulk_parts.push(part.body().to_vec());
-    }
+    let (bulk_parts, bulk_finished) = parse_bulk_parts("boundary", body);
+    let (bb_parts, bb_finished) = parse_byte_by_byte_parts("boundary", body);
 
-    // byte-by-byte parser (1 バイトずつ feed → 都度 next_part を試す)
-    let mut bb =
-        MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
-    let mut bb_parts: Vec<Vec<u8>> = Vec::new();
-    for &b in body {
-        bb.feed(&[b])
-            .expect("マルチパートのパースは成功するはず (実装バグ)");
-        // 取れるところまで next_part を消費する
-        loop {
-            match bb.next_part() {
-                Ok(Some(part)) => bb_parts.push(part.body().to_vec()),
-                Ok(None) => break,
-                Err(MultipartError::Incomplete) => break,
-                Err(e) => panic!("予期しないエラー: {:?}", e),
-            }
-        }
-    }
-    // 全 feed 後に追加で next_part を回して取得可能な part をすべて取り出す
-    while let Ok(Some(part)) = bb.next_part() {
-        bb_parts.push(part.body().to_vec());
-    }
-
+    assert_eq!(bulk_parts.len(), 2, "2 パートが取得できるはず (実装バグ)");
+    assert_eq!(
+        bulk_parts[0].name(),
+        Some("file"),
+        "1 パート目の name はキャッシュ対象の Content-Disposition から取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[0].filename(),
+        Some("a.txt"),
+        "1 パート目の filename は Content-Disposition から取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[0]
+            .content_type()
+            .and_then(|content_type| content_type.charset()),
+        Some("utf-8"),
+        "1 パート目の Content-Type の charset が取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[0].headers().len(),
+        1,
+        "1 パート目のその他のヘッダーが 1 件取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[0].headers()[0].0,
+        "X-Custom-Header",
+        "その他のヘッダー名が取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[0].headers()[0].1,
+        "custom-value",
+        "その他のヘッダー値が取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[0].body(),
+        b"line1\r\n\r\nline2",
+        "body に含まれる CRLF CRLF がボディとして保持されるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[1].name(),
+        Some("field2"),
+        "2 パート目の name は 1 パート目のキャッシュから漏れずに取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[1].filename(),
+        None,
+        "2 パート目に 1 パート目の filename が漏れないはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[1]
+            .content_type()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("application/json"),
+        "2 パート目の Content-Type は 1 パート目のキャッシュから漏れずに取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[1].headers().len(),
+        0,
+        "2 パート目に 1 パート目のその他のヘッダーが漏れないはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[1].body(),
+        b"{\"key\":\"value\"}",
+        "2 パート目の body が取得できるはず (実装バグ)"
+    );
     assert_eq!(
         bulk_parts, bb_parts,
-        "1 バイトずつ feed しても一括 feed と同じパース結果を得る想定"
+        "1 バイトずつ feed しても一括 feed と同じ Part 全体のパース結果を得るはず (実装バグ)"
     );
     assert!(
-        bulk.is_finished(),
-        "一括 feed 経路で終端境界まで処理した後は is_finished() == true"
+        bulk_finished,
+        "一括 feed 経路で終端境界まで処理した後は is_finished() == true になるはず (実装バグ)"
     );
     assert!(
-        bb.is_finished(),
-        "byte-by-byte 経路でも close-delimiter 末尾まで feed すれば is_finished() == true"
+        bb_finished,
+        "byte-by-byte 経路でも close-delimiter 末尾まで feed すれば is_finished() == true になるはず (実装バグ)"
+    );
+}
+
+// 大きなパートヘッダーを 1 バイトずつ feed しても、一括 feed と同じ Part を
+// 取得できることを確認する。ヘッダー終端の検出後、ボディ境界が揃うまで
+// 何度も next_part() を呼ぶため、パース済みヘッダーを保持しない実装では
+// 同じヘッダーを繰り返しパースすることになる。再パース回避の直接検証は
+// src/multipart.rs のモジュール内テストが担う。
+#[test]
+fn test_multipart_parser_fragmented_large_part_headers_match_bulk_feed() {
+    let boundary = "boundary";
+    let header_count: usize = 1000;
+    let mut body = Vec::new();
+    body.extend_from_slice(b"--boundary\r\n");
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"large\"\r\n");
+    for index in 0..header_count {
+        body.extend_from_slice(format!("X-Custom-{index}: value-{index}\r\n").as_bytes());
+    }
+    body.extend_from_slice(b"\r\nlarge-body\r\n--boundary--\r\n");
+
+    let (bulk_parts, bulk_finished) = parse_bulk_parts(boundary, &body);
+    let (bb_parts, bb_finished) = parse_byte_by_byte_parts(boundary, &body);
+
+    assert_eq!(
+        bulk_parts.len(),
+        1,
+        "パートは 1 件取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[0].name(),
+        Some("large"),
+        "大きなヘッダーのパート名が取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[0].headers().len(),
+        header_count,
+        "すべての追加ヘッダーが取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[0].body(),
+        b"large-body",
+        "大きなヘッダーに続くボディが取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts, bb_parts,
+        "大きなヘッダーを 1 バイトずつ feed しても一括 feed と同じ Part を得るはず (実装バグ)"
+    );
+    assert!(
+        bulk_finished,
+        "一括 feed 経路で終端境界まで処理した後は is_finished() == true になるはず (実装バグ)"
+    );
+    assert!(
+        bb_finished,
+        "byte-by-byte 経路でも close-delimiter 末尾まで feed すれば is_finished() == true になるはず (実装バグ)"
     );
 }
 

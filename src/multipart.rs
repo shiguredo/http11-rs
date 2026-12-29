@@ -200,6 +200,23 @@ impl Part {
     }
 }
 
+/// パース済みのパートヘッダー
+///
+/// パートボディの終端境界待ちの間に、同じヘッダーを再探索・再パースしないために
+/// 保持する。検証済みのヘッダーだけを格納し、パートを返すときはフィールドを Part へ
+/// move して新たな複製は行わない。
+#[derive(Debug, Clone)]
+struct ParsedPartHeaders {
+    /// Content-Disposition (必須検証済み)
+    content_disposition: ContentDisposition,
+    /// Content-Type
+    content_type: Option<ContentType>,
+    /// その他のヘッダー
+    headers: Vec<(String, String)>,
+    /// パートボディの開始位置 (`buffer` 内の絶対オフセット)
+    body_start: usize,
+}
+
 /// multipart パーサー
 #[derive(Debug, Clone)]
 pub struct MultipartParser {
@@ -221,10 +238,21 @@ pub struct MultipartParser {
     finished: bool,
     /// バッファ最大サイズ (デフォルト: 10MB)
     max_buffer_size: usize,
+    /// パース済みのパートヘッダー
+    ///
+    /// `InPart` でパートボディの終端境界待ちの `Incomplete` を返すときだけ `Some` で
+    /// 保持する。次回 `InPart` の先頭で `take()` し、Part を返す経路ではそのまま Part
+    /// へ move する。`Incomplete` 以外の戻り値に進む経路では保持されない。キャッシュ
+    /// 保持中はバッファを前詰めしないため、`body_start` は絶対オフセットとして有効な
+    /// ままである。`feed()` は成功・`BufferOverflow` 失敗を問わず、このキャッシュを
+    /// 破棄しない。
+    pending_part_headers: Option<ParsedPartHeaders>,
     /// part ヘッダー終端 (`\r\n\r\n`) 検索の再開位置 (絶対オフセット)
     ///
     /// 断片 feed ごとにヘッダー終端を先頭から再走査すると O(N²) になる。
-    /// 前回走査した末尾位置を保持し、次回はその位置から再開する。
+    /// 前回走査した末尾から `\r\n\r\n` の overlap 分 (3 バイト) を残した再開位置を
+    /// 保持し、次回はその位置から再開する。
+    /// パース済みヘッダーをキャッシュしている間は参照しない。
     header_scan_offset: usize,
     /// boundary 検索 (`first_delimiter` / `inner_delimiter`) の再開位置 (絶対オフセット)
     ///
@@ -235,8 +263,9 @@ pub struct MultipartParser {
     /// 生む。本フィールドにより断片入力時の再走査を haystack 末尾から
     /// `needle.len() - 1` 分の overlap のみに抑え、検索コストを線形化する。
     ///
-    /// 検索開始位置は `max(self.pos, self.boundary_scan_offset)` で算出する
-    /// (pos が前進した場合は scan_offset が古いオフセットを指していても無害)。
+    /// 検索開始位置は、`Initial` では `max(self.pos, self.boundary_scan_offset)`、
+    /// `InPart` のボディ境界検索では `max(body_start, self.boundary_scan_offset)` で
+    /// 算出する (pos が前進した場合は scan_offset が古いオフセットを指していても無害)。
     /// パートを切り出して状態遷移するときに `pos` 以上にリセットする。
     boundary_scan_offset: usize,
 }
@@ -306,6 +335,7 @@ impl MultipartParser {
             state: ParserState::Initial,
             finished: false,
             max_buffer_size: 10 * 1024 * 1024,
+            pending_part_headers: None,
             header_scan_offset: 0,
             boundary_scan_offset: 0,
         })
@@ -339,6 +369,86 @@ impl MultipartParser {
     /// パースが完了したかどうか
     pub fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    /// ヘッダー終端を探してパートヘッダーをパースする
+    ///
+    /// `header_search_start` から `\r\n\r\n` を探し、見つかった場合は検証済みの
+    /// パートヘッダーとボディ開始位置を返す。見つからなかった場合は `Ok(None)` を
+    /// 返し、`header_scan_offset` の更新は呼び出し側に任せる。
+    ///
+    /// `header_search_start` はヘッダー終端探索の再開位置であり、ヘッダー先頭では
+    /// ない。ヘッダー本体は `self.pos` から終端までをパースする。
+    /// `header_search_start >= self.pos` かつ `header_search_start <= self.buffer.len()` を
+    /// 前提とする。
+    fn parse_part_headers(
+        &self,
+        header_search_start: usize,
+    ) -> Result<Option<ParsedPartHeaders>, MultipartError> {
+        let view = &self.buffer[header_search_start..];
+        let Some(header_end_rel) = find_bytes(view, b"\r\n\r\n") else {
+            return Ok(None);
+        };
+
+        let header_end = header_search_start + header_end_rel;
+        let header_bytes = &self.buffer[self.pos..header_end];
+        let body_start = header_end + 4;
+
+        // ヘッダーをパース
+        let headers_str =
+            core::str::from_utf8(header_bytes).map_err(|_| MultipartError::InvalidHeader)?;
+
+        let mut content_disposition = None;
+        let mut content_type = None;
+        let mut headers = Vec::new();
+
+        for line in headers_str.split("\r\n") {
+            if line.is_empty() {
+                continue;
+            }
+            let (name, value) = line.split_once(':').ok_or(MultipartError::InvalidHeader)?;
+            let name = trim_ows(name);
+            let value = trim_ows(value);
+
+            // MIME part ヘッダーも HTTP の field-name / field-value と
+            // 同じ文字集合で検証し、不正な名前や制御文字を拒否する。
+            if !is_valid_header_name(name) || !is_valid_field_value(value) {
+                return Err(MultipartError::InvalidHeader);
+            }
+
+            if name.eq_ignore_ascii_case("Content-Disposition") {
+                content_disposition = Some(
+                    ContentDisposition::parse(value).map_err(|_| MultipartError::InvalidHeader)?,
+                );
+            } else if name.eq_ignore_ascii_case("Content-Type") {
+                content_type =
+                    Some(ContentType::parse(value).map_err(|_| MultipartError::InvalidHeader)?);
+            } else {
+                headers.push((name.to_string(), value.to_string()));
+            }
+        }
+
+        // RFC 7578 Section 4.2: 各パートは Content-Disposition ヘッダーを
+        // 含まなければならない (MUST)
+        let content_disposition =
+            content_disposition.ok_or(MultipartError::MissingContentDisposition)?;
+
+        // RFC 7578 Section 4.2: disposition type は "form-data" でなければならない (MUST)
+        if !content_disposition.is_form_data() {
+            return Err(MultipartError::InvalidContentDisposition);
+        }
+
+        // RFC 7578 Section 4.2: "name" パラメータを含まなければならない (MUST)
+        if content_disposition.name().is_none() {
+            return Err(MultipartError::MissingName);
+        }
+
+        Ok(Some(ParsedPartHeaders {
+            content_disposition,
+            content_type,
+            headers,
+            body_start,
+        }))
     }
 
     /// 次のパートを取得
@@ -398,8 +508,8 @@ impl MultipartParser {
                                 return Ok(None);
                             } else {
                                 // CRLF でも `--` でもない場合は RFC 2046 §5.1.1 違反。
-                                // 旧実装は L370-371 の `starts_with(b"\r\n")` スキップを
-                                // 経由してそのまま `InPart` に遷移していたが、これは
+                                // 旧実装は `starts_with(b"\r\n")` スキップを経由して
+                                // そのまま `InPart` に遷移していたが、これは
                                 // multipart parser differential の足場になっていた。
                                 return Err(MultipartError::InvalidPart);
                             }
@@ -420,146 +530,104 @@ impl MultipartParser {
                     }
                 }
                 ParserState::InPart => {
-                    // ヘッダーとボディの区切りを前回の走査位置から探す。
-                    // drain 後に offset が buffer 長を超える可能性に備えて clamp する。
-                    let header_start = if self.header_scan_offset > self.buffer.len() {
-                        self.pos
+                    // パース済みヘッダーがキャッシュされている場合は、ヘッダー終端の
+                    // 再探索と再パースをせず、ボディ境界の検索だけを再開する。先頭で
+                    // take するため、Incomplete 以外の戻り値へ進む場合はここで破棄される。
+                    let pending = if let Some(pending) = self.pending_part_headers.take() {
+                        pending
                     } else {
-                        self.pos.max(self.header_scan_offset)
-                    };
-                    let view = &self.buffer[header_start..];
-                    if let Some(header_end_rel) = find_bytes(view, b"\r\n\r\n") {
-                        let header_end = header_start + header_end_rel;
-                        let header_bytes = &self.buffer[self.pos..header_end];
-                        let body_start = header_end + 4;
-
-                        // ヘッダーをパース
-                        let headers_str = core::str::from_utf8(header_bytes)
-                            .map_err(|_| MultipartError::InvalidHeader)?;
-
-                        let mut content_disposition = None;
-                        let mut content_type = None;
-                        let mut headers = Vec::new();
-
-                        for line in headers_str.split("\r\n") {
-                            if line.is_empty() {
-                                continue;
-                            }
-                            let (name, value) =
-                                line.split_once(':').ok_or(MultipartError::InvalidHeader)?;
-                            let name = trim_ows(name);
-                            let value = trim_ows(value);
-
-                            // MIME part ヘッダーも HTTP の field-name / field-value と
-                            // 同じ文字集合で検証し、不正な名前や制御文字を拒否する。
-                            if !is_valid_header_name(name) || !is_valid_field_value(value) {
-                                return Err(MultipartError::InvalidHeader);
-                            }
-
-                            if name.eq_ignore_ascii_case("Content-Disposition") {
-                                content_disposition = Some(
-                                    ContentDisposition::parse(value)
-                                        .map_err(|_| MultipartError::InvalidHeader)?,
-                                );
-                            } else if name.eq_ignore_ascii_case("Content-Type") {
-                                content_type = Some(
-                                    ContentType::parse(value)
-                                        .map_err(|_| MultipartError::InvalidHeader)?,
-                                );
-                            } else {
-                                headers.push((name.to_string(), value.to_string()));
-                            }
-                        }
-
-                        // RFC 7578 Section 4.2: 各パートは Content-Disposition ヘッダーを
-                        // 含まなければならない (MUST)
-                        let content_disposition =
-                            content_disposition.ok_or(MultipartError::MissingContentDisposition)?;
-
-                        // RFC 7578 Section 4.2: disposition type は "form-data" でなければならない (MUST)
-                        if !content_disposition.is_form_data() {
-                            return Err(MultipartError::InvalidContentDisposition);
-                        }
-
-                        // RFC 7578 Section 4.2: "name" パラメータを含まなければならない (MUST)
-                        if content_disposition.name().is_none() {
-                            return Err(MultipartError::MissingName);
-                        }
-
-                        // 次の境界を探す。body_start は絶対オフセット、相対位置で検索。
-                        // 前回失敗位置 `boundary_scan_offset` から再開して断片
-                        // 入力時の O(N²·M) 再走査を回避する (body_start 以上に揃える)。
-                        let search_start = body_start.max(self.boundary_scan_offset);
-                        let body_view = &self.buffer[search_start..];
-                        if let Some(body_end_rel) = find_bytes(body_view, &self.inner_delimiter) {
-                            let body_end = search_start + body_end_rel;
-                            // パートのボディは所有権移転で 1 回だけコピーする
-                            let body = self.buffer[body_start..body_end].to_vec();
-
-                            // 終了境界または次パート区切りを判定。
-                            // 内部デリミタ直後に transport-padding (SP/HTAB) をスキップする。
-                            let after_delim = body_end + self.inner_delimiter.len();
-                            let mut padded = after_delim;
-                            while padded < self.buffer.len()
-                                && matches!(self.buffer[padded], b' ' | b'\t')
-                            {
-                                padded += 1;
-                            }
-                            if self.buffer.len() >= padded + 2 {
-                                if &self.buffer[padded..padded + 2] == b"--" {
-                                    self.finished = true;
-                                    self.state = ParserState::Finished;
-                                } else if &self.buffer[padded..padded + 2] == b"\r\n" {
-                                    self.pos = padded + 2;
-                                } else {
-                                    // RFC 2046 Section 5.1.1 違反
-                                    return Err(MultipartError::InvalidPart);
-                                }
-                            } else {
-                                // transport-padding の途中で buffer が尽きた。
-                                // 次回 feed 後に判定できるよう AfterInnerDelimiter に遷移する。
-                                self.pos = padded;
-                                self.state = ParserState::AfterInnerDelimiter;
-                            }
-                            // 次のパート検索は新しい開始位置から行うので scan_offset を pos に揃える
-                            self.boundary_scan_offset = self.pos;
-                            self.header_scan_offset = self.pos;
-
-                            // 累積コピー量を amortized O(N) に抑える前詰め
-                            // 発動条件は `pos` が物理バッファの過半を超えたときのみ
-                            if self.pos > self.buffer.len() / 2 {
-                                let drained = self.pos;
-                                self.buffer.drain(..drained);
-                                self.pos = 0;
-                                // 前詰めしたので scan_offset も同じだけ前に移動
-                                self.boundary_scan_offset =
-                                    self.boundary_scan_offset.saturating_sub(drained);
-                                self.header_scan_offset =
-                                    self.header_scan_offset.saturating_sub(drained);
-                            }
-
-                            return Ok(Some(Part {
-                                content_disposition: Some(content_disposition),
-                                content_type,
-                                headers,
-                                body,
-                            }));
-                        } else {
-                            // boundary が見つからなかった。haystack 末尾近くで
-                            // overlap が起きる可能性があるので `needle.len() - 1`
-                            // 分の overlap を残して次回再開位置を保存する。
-                            let overlap = self.inner_delimiter.len().saturating_sub(1);
-                            self.boundary_scan_offset =
-                                self.buffer.len().saturating_sub(overlap).max(body_start);
-                            // ヘッダーは既に見つかっているので、次回も同じ位置から
-                            // ヘッダー終端を探せるように pos に揃える。
-                            self.header_scan_offset = self.pos;
+                        // ヘッダーとボディの区切りを前回の走査位置から探す。
+                        // drain 時に header_scan_offset も補正しているため、必ず pos 以上かつ
+                        // buffer 長以下になる。
+                        let header_search_start = self.pos.max(self.header_scan_offset);
+                        let Some(pending) = self.parse_part_headers(header_search_start)? else {
+                            // ヘッダー終端 (CRLF CRLF) が見つからなかった。
+                            // 部分一致に備えて末尾 3 バイトを含む位置まで走査済みとして記録する。
+                            self.header_scan_offset =
+                                self.buffer.len().saturating_sub(3).max(self.pos);
                             return Err(MultipartError::Incomplete);
+                        };
+                        pending
+                    };
+
+                    // 次の境界を探す。body_start は絶対オフセット、相対位置で検索。
+                    // 前回失敗位置 `boundary_scan_offset` から再開して断片
+                    // 入力時の O(N²·M) 再走査を回避する (body_start 以上に揃える)。
+                    let body_start = pending.body_start;
+                    let search_start = body_start.max(self.boundary_scan_offset);
+                    let body_view = &self.buffer[search_start..];
+                    if let Some(body_end_rel) = find_bytes(body_view, &self.inner_delimiter) {
+                        let body_end = search_start + body_end_rel;
+                        // パートのボディは所有権移転で 1 回だけコピーする
+                        let body = self.buffer[body_start..body_end].to_vec();
+
+                        // 終了境界または次パート区切りを判定。
+                        // 内部デリミタ直後に transport-padding (SP/HTAB) をスキップする。
+                        let after_delim = body_end + self.inner_delimiter.len();
+                        let mut padded = after_delim;
+                        while padded < self.buffer.len()
+                            && matches!(self.buffer[padded], b' ' | b'\t')
+                        {
+                            padded += 1;
                         }
+                        if self.buffer.len() >= padded + 2 {
+                            if &self.buffer[padded..padded + 2] == b"--" {
+                                self.finished = true;
+                                self.state = ParserState::Finished;
+                            } else if &self.buffer[padded..padded + 2] == b"\r\n" {
+                                self.pos = padded + 2;
+                            } else {
+                                // RFC 2046 Section 5.1.1 違反。パース済みヘッダーは
+                                // この return で破棄し、既存の state / pos の挙動を維持する。
+                                return Err(MultipartError::InvalidPart);
+                            }
+                        } else {
+                            // transport-padding の途中で buffer が尽きた。
+                            // 次回 feed 後に判定できるよう AfterInnerDelimiter に遷移する。
+                            self.pos = padded;
+                            self.state = ParserState::AfterInnerDelimiter;
+                        }
+                        // 次のパート検索は新しい開始位置から行うので scan_offset を pos に揃える
+                        self.boundary_scan_offset = self.pos;
+                        self.header_scan_offset = self.pos;
+
+                        // 累積コピー量を amortized O(N) に抑える前詰め
+                        // 発動条件は `pos` が物理バッファの過半を超えたときのみ
+                        if self.pos > self.buffer.len() / 2 {
+                            let drained = self.pos;
+                            self.buffer.drain(..drained);
+                            self.pos = 0;
+                            // 前詰めしたので scan_offset も同じだけ前に移動
+                            self.boundary_scan_offset =
+                                self.boundary_scan_offset.saturating_sub(drained);
+                            self.header_scan_offset =
+                                self.header_scan_offset.saturating_sub(drained);
+                        }
+
+                        // キャッシュは clone せず Part のフィールドへ move する。
+                        let ParsedPartHeaders {
+                            content_disposition,
+                            content_type,
+                            headers,
+                            ..
+                        } = pending;
+
+                        return Ok(Some(Part {
+                            content_disposition: Some(content_disposition),
+                            content_type,
+                            headers,
+                            body,
+                        }));
                     } else {
-                        // ヘッダー終端 (CRLF CRLF) が見つからなかった。
-                        // 部分一致に備えて末尾 3 バイトを含む位置まで走査済みとして記録する。
-                        self.header_scan_offset = self.buffer.len().saturating_sub(3).max(self.pos);
+                        // boundary が見つからなかった。haystack 末尾近くで
+                        // overlap が起きる可能性があるので `needle.len() - 1`
+                        // 分の overlap を残して次回再開位置を保存する。
+                        let overlap = self.inner_delimiter.len().saturating_sub(1);
+                        self.boundary_scan_offset =
+                            self.buffer.len().saturating_sub(overlap).max(body_start);
+                        // 次のフィードで同じパース結果を使い回すため、パース済みヘッダーを
+                        // キャッシュへ戻す。ヘッダー終端の再探索は行わない。
+                        self.pending_part_headers = Some(pending);
                         return Err(MultipartError::Incomplete);
                     }
                 }
@@ -1164,5 +1232,156 @@ mod tests {
         assert_eq!(collected[1].name(), Some("field2"));
         assert_eq!(collected[1].body_str(), Some("value2"));
         assert!(parser.is_finished());
+    }
+
+    /// パートヘッダーを一度パースした後、ボディ境界待ちの `Incomplete` をまたいでも
+    /// ヘッダーを再探索・再パースしないことを確認する。
+    ///
+    /// 最初の `Incomplete` の後にバッファ内の生ヘッダーを書き換え、それでも
+    /// パース済みのヘッダーが返ることを確認する。再パースする実装では、ヘッダー
+    /// 終端を書き換えているため Part を返せず `Incomplete` のままになる。
+    #[test]
+    fn test_parser_reuses_cached_headers_after_incomplete() {
+        let mut parser = MultipartParser::new("boundary")
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        parser
+            .feed(
+                b"--boundary\r\n\
+                Content-Disposition: form-data; name=\"original\"; filename=\"a.txt\"\r\n\
+                Content-Type: text/plain; charset=utf-8\r\n\
+                X-Test: original\r\n\
+                \r\n\
+                body-prefix",
+            )
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+
+        // ヘッダー終端は検出済みだが、ボディ境界がまだないため Incomplete になる。
+        // この時点でパース済みヘッダーがキャッシュされている。
+        assert!(matches!(
+            parser.next_part(),
+            Err(MultipartError::Incomplete)
+        ));
+        assert!(
+            parser.pending_part_headers.is_some(),
+            "ボディ境界待ちの Incomplete ではパース済みヘッダーが保持されるはず (実装バグ)"
+        );
+
+        // キャッシュされたヘッダーが使われることを確認するため、生ヘッダーを
+        // 同じバイト長で書き換える。ヘッダー終端を消し、各フィールドの値も
+        // 元とは異なる値にする。バイト長を変えないため body_start はずれない。
+        let replace_same_length = |buffer: &mut Vec<u8>, from: &[u8], to: &[u8]| {
+            assert_eq!(
+                from.len(),
+                to.len(),
+                "書き換え前後のバイト長は同じであるはず (実装バグ)"
+            );
+            let position = find_bytes(buffer, from)
+                .expect("書き換え対象のヘッダーがバッファに存在するはず (実装バグ)");
+            buffer[position..position + from.len()].copy_from_slice(to);
+        };
+        replace_same_length(&mut parser.buffer, b"\r\n\r\n", b"\r\nX\n");
+        replace_same_length(
+            &mut parser.buffer,
+            b"name=\"original\"",
+            b"name=\"modified\"",
+        );
+        replace_same_length(
+            &mut parser.buffer,
+            b"filename=\"a.txt\"",
+            b"filename=\"b.txt\"",
+        );
+        replace_same_length(&mut parser.buffer, b"charset=utf-8", b"charset=ascii");
+        replace_same_length(&mut parser.buffer, b"X-Test: original", b"X-Test: modified");
+
+        // 残りのボディと終端境界を追加する。生ヘッダーからはヘッダー終端を
+        // 見つけられないが、キャッシュ済みの body_start からボディ境界を探せる。
+        parser
+            .feed(b"-suffix\r\n--boundary--\r\n")
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        let part = parser
+            .next_part()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("キャッシュ済みヘッダーを使ってパートを取得できるはず (実装バグ)");
+
+        assert_eq!(
+            part.name(),
+            Some("original"),
+            "キャッシュ済みの Content-Disposition の name が使われるはず (実装バグ)"
+        );
+        assert_eq!(
+            part.filename(),
+            Some("a.txt"),
+            "キャッシュ済みの Content-Disposition の filename が使われるはず (実装バグ)"
+        );
+        assert_eq!(
+            part.content_type()
+                .and_then(|content_type| content_type.charset()),
+            Some("utf-8"),
+            "キャッシュ済みの Content-Type が使われるはず (実装バグ)"
+        );
+        assert_eq!(
+            part.headers().len(),
+            1,
+            "キャッシュ済みのその他のヘッダーが 1 件取得できるはず (実装バグ)"
+        );
+        assert_eq!(
+            part.headers()[0].0,
+            "X-Test",
+            "キャッシュ済みのその他のヘッダー名が使われるはず (実装バグ)"
+        );
+        assert_eq!(
+            part.headers()[0].1,
+            "original",
+            "キャッシュ済みのその他のヘッダー値が使われるはず (実装バグ)"
+        );
+        assert_eq!(
+            part.body(),
+            b"body-prefix-suffix",
+            "キャッシュ済みの body_start からボディを取得できるはず (実装バグ)"
+        );
+        assert!(
+            parser.is_finished(),
+            "終端境界まで feed した後は is_finished() == true になるはず (実装バグ)"
+        );
+        assert!(
+            parser.pending_part_headers.is_none(),
+            "Part 返却後はパース済みヘッダーのキャッシュが空になるはず (実装バグ)"
+        );
+    }
+
+    /// キャッシュを保持した後の `InvalidPart` では、キャッシュが破棄されることを確認する。
+    #[test]
+    fn test_parser_drops_cached_headers_on_invalid_part() {
+        let mut parser = MultipartParser::new("boundary")
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        parser
+            .feed(
+                b"--boundary\r\n\
+                Content-Disposition: form-data; name=\"field\"\r\n\
+                \r\n\
+                value",
+            )
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        assert!(matches!(
+            parser.next_part(),
+            Err(MultipartError::Incomplete)
+        ));
+        assert!(
+            parser.pending_part_headers.is_some(),
+            "ボディ境界待ちの Incomplete ではパース済みヘッダーが保持されるはず (実装バグ)"
+        );
+
+        // inner_delimiter の直後が `--` でも CRLF でもない不正な入力にする。
+        parser
+            .feed(b"\r\n--boundaryXX\r\n")
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        assert!(
+            matches!(parser.next_part(), Err(MultipartError::InvalidPart)),
+            "不正な区切りは InvalidPart で拒否されるはず (実装バグ)"
+        );
+        assert!(
+            parser.pending_part_headers.is_none(),
+            "Incomplete 以外のエラー後はパース済みヘッダーのキャッシュが破棄されるはず (実装バグ)"
+        );
     }
 }

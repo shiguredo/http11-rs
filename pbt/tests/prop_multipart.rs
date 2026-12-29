@@ -765,12 +765,15 @@ fn prop_multipart_chunk_split_roundtrip() -> noprop::TestResult {
     runner.run(256, |ctx| {
         let name1 = valid_field_name(ctx);
         let value1 = valid_text_value(ctx);
+        let filename1 = valid_filename(ctx);
+        let content_type1 = valid_mime_type(ctx);
         let name2 = valid_field_name(ctx);
         let value2 = valid_text_value(ctx);
         let split = noprop::sample_usize_in(ctx, 1..200);
         let body = MultipartBuilder::with_boundary("boundary")
             .expect("マルチパートのパースは成功するはず (実装バグ)")
-            .text_field(&name1, &value1)
+            .file_field(&name1, &filename1, &content_type1, value1.as_bytes())
+            .expect("Content-Type の検証は成功するはず (実装バグ)")
             .text_field(&name2, &value2)
             .build();
 
@@ -779,12 +782,12 @@ fn prop_multipart_chunk_split_roundtrip() -> noprop::TestResult {
             .expect("マルチパートのパースは成功するはず (実装バグ)");
         bulk.feed(&body)
             .expect("マルチパートのパースは成功するはず (実装バグ)");
-        let mut bulk_parts: Vec<Vec<u8>> = Vec::new();
+        let mut bulk_parts: Vec<Part> = Vec::new();
         while let Some(part) = bulk
             .next_part()
             .expect("マルチパートのパースは成功するはず (実装バグ)")
         {
-            bulk_parts.push(part.body().to_vec());
+            bulk_parts.push(part);
         }
         assert!(bulk.is_finished());
 
@@ -795,10 +798,10 @@ fn prop_multipart_chunk_split_roundtrip() -> noprop::TestResult {
         split_parser
             .feed(&body[..split])
             .expect("マルチパートのパースは成功するはず (実装バグ)");
-        let mut split_parts: Vec<Vec<u8>> = Vec::new();
+        let mut split_parts: Vec<Part> = Vec::new();
         loop {
             match split_parser.next_part() {
-                Ok(Some(part)) => split_parts.push(part.body().to_vec()),
+                Ok(Some(part)) => split_parts.push(part),
                 Ok(None) => break,
                 Err(shiguredo_http11::multipart::MultipartError::Incomplete) => break,
                 Err(e) => panic!("予期しないエラー: {:?}", e),
@@ -811,10 +814,13 @@ fn prop_multipart_chunk_split_roundtrip() -> noprop::TestResult {
             .next_part()
             .expect("マルチパートのパースは成功するはず (実装バグ)")
         {
-            split_parts.push(part.body().to_vec());
+            split_parts.push(part);
         }
 
-        assert_eq!(&bulk_parts, &split_parts);
+        assert_eq!(
+            bulk_parts, split_parts,
+            "任意の境界で chunk 分割しても一括 feed と同じ Part 全体のパース結果を得るはず (実装バグ)"
+        );
         assert!(
             split_parser.is_finished(),
             "chunk-split 経路でも close-delimiter まで feed すれば is_finished() == true"
