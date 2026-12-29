@@ -442,7 +442,11 @@ impl<D: Decompressor> RequestDecoder<D> {
 
                         // request-target の形式判定と検証 (RFC 9112 Section 3.2)
                         let request_target_form = parse_request_target_form(parts[1])?;
-                        validate_request_target_for_method(parts[0], &request_target_form)?;
+                        validate_request_target_for_method(
+                            parts[0],
+                            parts[1],
+                            &request_target_form,
+                        )?;
 
                         // プロトコルバージョンの検証
                         if !is_valid_protocol_version(parts[2]) {

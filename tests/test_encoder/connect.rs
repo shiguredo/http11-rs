@@ -3,6 +3,7 @@
 //! - ヘッダーのみ、単一の Content-Length: 0、空ボディの受理
 //! - 空でないボディ、0 以外の Content-Length、Transfer-Encoding の拒否
 //! - 既存エラー種別の優先順位と Display の検証
+//! - authority-form の host と port の構造検証 (HTTP/1.0 の Host なし経路を含む)
 
 use shiguredo_http11::{
     EncodeError, HeaderName, Method, Request, encode_request, encode_request_headers,
@@ -355,5 +356,32 @@ fn test_encode_error_connect_and_duplicate_content_length_display() {
     assert_eq!(
         EncodeError::DuplicateContentLength.to_string(),
         "duplicate Content-Length headers (RFC 9110 Section 5.3 / 8.6)"
+    );
+}
+
+// ========================================
+// CONNECT authority-form の検証 (RFC 9112 Section 3.2.3)
+// ========================================
+
+/// HTTP/1.0 の CONNECT でも余分なコロンを含む target を拒否する
+#[test]
+fn test_encode_request_connect_rejects_extra_colons_without_host_http10() {
+    // HTTP/1.0 は Host ヘッダーを省略できるが、authority-form の host と port の
+    // 構造検証は省略しない
+    let req = Request::with_version(Method::CONNECT, "example.com:443:80", "HTTP/1.0")
+        .expect("リクエストの構築は成功するはず (実装バグ)");
+    assert!(
+        matches!(
+            encode_request(&req),
+            Err(EncodeError::InvalidRequestTarget { .. })
+        ),
+        "HTTP/1.0 の CONNECT でも余分なコロンは拒否されるはず"
+    );
+    assert!(
+        matches!(
+            encode_request_headers(&req),
+            Err(EncodeError::InvalidRequestTarget { .. })
+        ),
+        "HTTP/1.0 の CONNECT ヘッダーでも余分なコロンは拒否されるはず"
     );
 }

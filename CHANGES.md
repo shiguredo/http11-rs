@@ -132,6 +132,10 @@
   - ボディを許すステータスで Content-Length を明示すると length-delimited に変わる。`body=None` のまま `omit_body(false)` で 0 以外を指定すると、304 は受理、1xx / 204 / 205 は `ForbiddenContentLength`、それ以外は `ContentLengthMismatch` になる (表現長として送る場合は body 長と一致させるか `omit_body(true)` を使う)
   - `shiguredo_tokio_http11` server は HEAD 応答で `omit_body(true)` を自動設定し、ハンドラーが `body=None` を返しても `Content-Length: 0` を付与しない
   - @voluntas
+- [FIX] CONNECT の authority-form で余分なコロンを含む target を受理するのを修正する
+  - target 全体を `Host::parse` に渡して port を必須にし、decoder と encoder の両方で `example.com:443:80` や `[::1]:443:80` を拒否する
+  - 空 port と userinfo を含む CONNECT target の拒否も回帰テストで固定する
+  - @voluntas
 
 ### misc
 
