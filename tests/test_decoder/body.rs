@@ -1347,3 +1347,45 @@ fn test_unlimited_accepts_large_chunk_size() {
             .is_none()
     );
 }
+
+// ========================================
+// chunk size のエラーメッセージ制御文字エスケープ
+// ========================================
+
+/// chunk size 行に制御文字が含まれても `Error` の `Display` に生の制御文字が出ない
+///
+/// chunk size のパースエラー (`invalid chunk size: {}`) へ制御文字を到達させる。
+/// 行区切りは CRLF なので、CR と LF は行内に単独で現れる形で確認する。
+#[test]
+fn test_chunk_size_error_display_escapes_control_chars() {
+    for (input, expected) in [
+        ("\x1b[31m", "invalid data: invalid chunk size: \\u{1b}[31m"),
+        ("a\0b", "invalid data: invalid chunk size: a\\0b"),
+        ("a\rb", "invalid data: invalid chunk size: a\\rb"),
+        ("a\nb", "invalid data: invalid chunk size: a\\nb"),
+        ("a\u{80}b", "invalid data: invalid chunk size: a\\u{80}b"),
+        ("a\u{7f}b", "invalid data: invalid chunk size: a\\u{7f}b"),
+    ] {
+        let mut decoder = ResponseDecoder::new();
+        let response = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{input}\r\n");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let err = decoder
+            .progress()
+            .expect_err("chunk size の形式不正はエラーになるはず (実装バグ)");
+        assert_eq!(
+            err.to_string(),
+            expected,
+            "制御文字はエスケープ表記で表示されるはず: input={input:?}"
+        );
+        assert!(
+            !err.to_string().chars().any(|c| c.is_control()),
+            "Error の Display に生の制御文字が含まれてはならない: input={input:?}"
+        );
+    }
+}
