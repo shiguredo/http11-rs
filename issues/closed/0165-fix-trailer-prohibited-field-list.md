@@ -1,7 +1,7 @@
 # trailer 禁止フィールド一覧の不足を修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-29
 - Branch: feature/fix-trailer-prohibited-field-list
 - Polished: 2026-12-29
 
@@ -96,3 +96,28 @@ Cookie: a=b\r\n
 - `cargo test -p shiguredo_tokio_http11 --lib` と `cargo test -p shiguredo_tokio_http11 --no-run` が成功する。nginx を含む E2E テストはローカルで実行せず、CI の e2e-test で確認する。
 - 変更ファイルに対する `prek run --files <変更ファイル>` が成功する。
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する。
+
+## 解決方法
+
+- `src/trailer.rs` で、trailer 利用が明示的に許可されている 6 フィールド (`ETag`、`Accept-Ranges`、`Authentication-Info`、`Proxy-Authentication-Info`、`Content-Digest`、`Repr-Digest`) の一覧と、本ライブラリが既知とする 64 フィールドの一覧を追加した。
+  - 既知フィールドは RFC 9110 Section 18.4 Table 9 と obsoleted の `Content-MD5`、RFC 9112 Section 12.1 Table 1 の `Transfer-Encoding` / `Close` / `MIME-Version`、RFC 9111 Sections 5.1-5.5、RFC 6265 Sections 9.1-9.4、RFC 6266 Section 8.2、RFC 9530 Section 7.1、RFC 10008 Section 5.2 から構成する。`*` と `Close` も予約されたフィールド名として含める。
+  - `is_prohibited_trailer_field` は、既知フィールドのうち trailer 許可 6 フィールド以外を true、許可フィールドと未知の拡張フィールドを false とする。ASCII 大文字小文字を無視する。
+  - 公開シグネチャと `TrailerError` の variant は変更していない。`Trailer::parse` の doc に、禁止フィールドと予約されたフィールド名の根拠、送信側の `Trailer:` ヘッダー値の事前検証であること、認証系 2 フィールドの認証スキーム条件を利用側で確認することを追記した。モジュール doc と `TrailerError` の doc の RFC 帰属も修正した。
+- `src/decoder/body.rs` の `process_trailers` のコメントを、既定禁止、許可 6 フィールド、認証スキーム条件、未知の拡張フィールドの扱い、RFC の根拠、将来の RFC 改訂や erratum の可能性に合わせて更新した。
+  - `BodyProgress::Complete { trailers }` の doc に、認証系 2 フィールドのスキーム条件はデコーダーが判定せず、header へマージする利用側が確認することを追記した。
+  - `collect_declared_trailers` と未申告 trailer の扱いは変更していない。
+- `tests/test_trailer.rs` に、既存テストで確認していない禁止フィールド (RFC 9110 Table 9 の追加分、RFC 9112 / 9111 / 6265 / 6266 / 9530 / 10008)、許可 6 フィールド、予約されたフィールド名、`Cookie` のテストを追加した。
+  - `tests/test_decoder/body.rs` に、`Trailer: Cookie` と `Cookie: a=b` を拒否するテスト、`Trailer: ETag` と `ETag` を受理するテストを追加した。Cookie 拒否では `Error::InvalidData("prohibited trailer field: Cookie")` を確認する。
+  - 追加した禁止系テストと Cookie の decoder テストが修正前の `f92a415` で失敗し、許可系テストが成功することを一時 worktree で確認した。
+  - `pbt/tests/prop_trailer.rs` は新しい分類に合わせてコメントを更新し、ロジックは変更していない。`fuzz/fuzz_targets/fuzz_chunked_trailer.rs` は古い行番号参照をシンボル名に置き換えた。
+- `CHANGES.md` の `## develop` に `[FIX]` を追記した。予約されたフィールド名の拒否と、認証系 2 フィールドの条件も記載した。
+- 検証:
+  - `make fmt`、`make clippy`、`make check`、`cargo test --test test_trailer` (24 passed)、`cargo test --test test_decoder` (226 passed)、`cargo test -p pbt --test prop_trailer` (1 passed) が成功した。
+  - `cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib` (43 passed)、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイル単位の `prek run --files` が成功した。
+- nginx を含む E2E テストはローカルで実行せず CI の e2e-test で確認する。
+- review-diff-code を 3 周実施し、各周で重要な指摘を修正した。
+  - 1 周目: `process_trailers` コメントの完了条件不足、関数 doc の RFC 9112 節引用と予約名の不足、事前申告ホワイトリストの RFC 帰属誤り。
+  - 2 周目: `Trailer::parse` などの Trailer ヘッダー帰属の誤り。
+  - 3 周目: 新規テストのメッセージに `(実装バグ)` が欠けていた点。
+  - 3 周目後に A/B の最終確認を行い、致命的・重要な指摘は 0 件だった。
+- 残課題: 周辺の既存の事前申告ホワイトリストコメントの一部は、RFC 9110 Section 6.5.1 に帰属させる古い記述のままである。未申告 trailer の扱いを扱う 0139 の領域として、本 issue では変更していない。

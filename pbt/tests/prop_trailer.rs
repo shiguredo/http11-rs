@@ -25,13 +25,13 @@ fn token_string(ctx: &mut noprop::TestCaseContext, max_len: usize) -> String {
 
 /// trailer フィールド名として valid なトークン strategy
 ///
-/// `is_prohibited_trailer_field` で reject される名前 (RFC 9110 Section 6.5.1 の
-/// framing / routing / 認証 / リクエスト修飾子 / レスポンス制御 / 接続管理 /
-/// コンテンツ形式) はラウンドトリップに使えないため除外する。乱数で `te` や
-/// `expires` のような短い禁止名を踏むケースが Windows 環境などで顕在化していた。
+/// `is_prohibited_trailer_field` で reject される名前 (RFC 9110 Section 6.5.1 で
+/// trailer 利用が明示的に許可されていない既知の HTTP フィールド) はラウンドトリップに
+/// 使えないため除外する。乱数で `te` や `expires` のような短い禁止名を踏むケースが
+/// Windows 環境などで顕在化していた。
 ///
-/// 最も短い禁止名 `te` でも生成確率は約 1/33800 (長さ 1/8 × 文字 1/65 × 1/65) で
-/// あるため、max_attempts は 1000 で十分に収束する。
+/// この生成器が生成し得る最短の禁止名 `te` でも生成確率は十分に小さいため、
+/// max_attempts は 1000 で十分に収束する。
 fn allowed_trailer_token(ctx: &mut noprop::TestCaseContext, max_len: usize) -> String {
     noprop::sample_with_rejection(ctx, 1000, |ctx| {
         let s = token_string(ctx, max_len);
