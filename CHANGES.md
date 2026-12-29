@@ -160,6 +160,10 @@
   - 各パートの Content-Disposition / Content-Type は大文字小文字を無視して同名行の重複を検出し、`MultipartError::InvalidHeader` で拒否する
   - field-name の前後 OWS を除去せず token として検証し、パートヘッダー先頭および folding 継続行の SP / HTAB と colon 前の空白を拒否する
   - @voluntas
+- [FIX] multipart の最初の境界をプリアンブル中の行頭以外でも受理するのを修正する
+  - Initial 状態で最初の境界候補がバッファ先頭または CRLF 直後にある場合だけ境界として扱い、行頭でない候補はプリアンブルとして読み飛ばす
+  - `boundary_scan_offset` の overlap と、候補の直後が未到着の場合の再開位置管理は維持する
+  - @voluntas
 
 ### misc
 

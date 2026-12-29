@@ -1,7 +1,7 @@
 # multipart の最初の境界をプリアンブル中の行頭以外でも受理するのを修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-29
 - Branch: feature/fix-multipart-initial-boundary-line-start
 - Polished: 2026-12-29
 
@@ -47,7 +47,7 @@ Content-Disposition: form-data; name="x"\r\n
 
 - `preamble--boundary\r\n...` のように行頭でない `--boundary` は最初の境界として扱われない。
 - 行頭でない境界候補の後に有効な行頭境界がある場合、その有効な境界からパートをパースできる。行頭でない候補の後に終端境界だけがある場合は、パートを返さず `None` で終了する。行頭でない候補だけが含まれ、有効な境界がまだない場合は `Incomplete` を返す。
-- `preamble\r\n--boundary\r\n...` と先頭 `--boundary\r\n...` は従来どおり受理される。`preamble\r\n--boundary--\r\n` のように終端境界だけの場合も `None` で終了する。
+- 空 preamble (`\r\n--boundary\r\n...`)、`preamble\r\n--boundary\r\n...`、先頭 `--boundary\r\n...` は従来どおり受理される。`\r\n--boundary--\r\n` と `preamble\r\n--boundary--\r\n` のように終端境界だけの場合も `None` で終了する。
 - 行頭でない境界候補の後、行頭の境界候補の直後 2 バイトが未到着の状態で `Incomplete` を返し、追加 feed 後に同じ候補から再開してパートを取得できる。
 - 候補の絶対位置が `1` の入力 (`x--boundary...`) でも範囲外参照せず、その候補を行頭でないものとして扱う。`boundary_scan_offset` の再開位置と行頭でない候補の先頭が一致する 1 バイト feed でも、その候補を境界として受理しない。
 - 1 バイトずつ feed した場合と一括 feed した場合で、行頭でない候補を含む入力のパース結果が一致する。
@@ -58,3 +58,21 @@ Content-Disposition: form-data; name="x"\r\n
 - `cargo test -p shiguredo_tokio_http11 --lib` と `cargo test -p shiguredo_tokio_http11 --no-run` が成功する。nginx を含む E2E テストはローカルで実行せず、CI の e2e-test で確認する。
 - 変更ファイルに対する `prek run --files <変更ファイル>` が成功する。
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する。
+
+## 解決方法
+
+- `src/multipart.rs` の `ParserState::Initial` を候補探索ループに変更した。
+  - `search_start = max(self.pos, self.boundary_scan_offset)`、`candidate = search_start + rel_pos` の絶対位置で候補を扱う。
+  - `candidate == 0` または `candidate >= 2` かつ直前 2 バイトが `\r\n` の場合だけ行頭の境界として扱う。`candidate == 1` は行頭でないとして扱い、スライスの範囲外参照を避ける。
+  - 行頭でない候補はプリアンブルとして読み飛ばし、`candidate + 1` から次の候補を探す。delimiter は `--` で始まり boundary に CR/LF を含まないため、この前進で有効な候補を取りこぼさないことをコメントに記録した。
+  - 行頭候補の直後 2 バイトが未到着の場合は候補位置を `boundary_scan_offset` に保存して `Incomplete` を返す。行頭候補が見つからない場合は末尾の overlap を残して `Incomplete` を返す。`InPart` の検索、パートヘッダー検証、0162 のキャッシュ、transport-padding の受理範囲は変更していない。
+  - `boundary_scan_offset` の doc と `Initial` / `InPart` のコメントを再開位置の実態に合わせ、RFC 2046 Section 5.1.1 / RFC 7578 Section 4.1 と将来の RFC 改訂・erratum の可能性、リリース時点の根拠を明記した。
+- `tests/test_multipart.rs` に 5 テストを追加した。
+  - 行頭でない候補のスキップ、終端境界だけの場合の `None`、位置 `1` の候補、1 バイト feed での再開位置一致、候補直後の分割を確認する 3 テスト。修正前の `976f688` の一時 worktree で失敗することを確認した。
+  - 空 preamble / preamble 後の通常パートと終端境界のみを確認する 2 テスト。正常系の回帰防止であり、修正前後とも成功する。
+- `CHANGES.md` の `## develop` に `[FIX]` を追記した。
+- 検証:
+  - `make fmt`、`make clippy`、`make check`、`cargo test --test test_multipart` (50 passed)、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p pbt --test prop_multipart` (17 passed)、変更ファイル単位の `prek run --files` が成功した。
+  - `cargo test -p shiguredo_tokio_http11 --lib` と `cargo test -p shiguredo_tokio_http11 --no-run` が成功した。nginx を含む E2E テストはローカルで実行せず CI で確認する。
+- 性能: リポジトリ外の criterion で 2 回比較した。`multipart_bulk` 249.55 / 254.71 ns から 245.06 / 244.46 ns、`multipart_preamble_boundary` 248.25 / 246.64 ns から 250.37 / 247.31 ns、`multipart_fragmented_1part` 6.0083 / 6.0304 µs から 6.8878 / 6.8984 µs (約 +14%) だった。fragmented の差は Initial が 1 回しか実行されないことからコード配置やインライン化の影響と推測される。極端な遅延やメモリ増加は確認されず、現時点では許容した。
+- review-diff-code を 3 周実施した。1 周目は A 観点で正常系テスト不足、B 観点で RFC 根拠コメントの将来変更注記と `boundary_scan_offset` の doc の不一致の重要な指摘を受け、いずれも修正した。2 周目・3 周目は致命的・重要な指摘は 0 件だった。
