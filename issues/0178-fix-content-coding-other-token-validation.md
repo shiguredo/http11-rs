@@ -1,7 +1,7 @@
 # ContentCoding::Other の未検証トークンが as_str から出力されるのを修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-30
 - Branch: feature/change-content-coding-other-token-validation
 - Polished: 2026-12-29
 
@@ -74,3 +74,23 @@ assert_eq!(coding.as_str(), "gzip\r\nX-Evil: 1");
 - issues/closed/0161-fix-content-range-unit-injection.md
 - issues/0170-fix-client-content-encoding-chain.md
 - issues/0177-fix-server-accept-encoding-parser.md
+
+## 解決方法
+
+- `src/content_encoding.rs` に検証済みトークン型 `ContentCodingToken` を追加し、`ContentCoding::Other` の保持する値を `String` から `ContentCodingToken` に変更した。
+  - `ContentCodingToken::new` は RFC 9110 Section 5.6.2 の `token = 1*tchar` を `is_valid_token` で検証し、空文字列や CR/LF、NUL、空白、HTAB、`,`、`;`、`=`、非 ASCII を `ContentEncodingError::InvalidEncoding` で拒否する。有効なトークンは ASCII 小文字化して保持する。
+  - `as_str` と `Display` を実装し、検証済みのトークンだけを出力する。フィールドは非公開であり、公開バリアントからの直接構築でも検証を迂回できない。
+  - 0160 の `DispositionTypeToken` と共通の型は抽出せず、`content_encoding` モジュール内の型として実装した。
+- `parse_coding` は `ContentCodingToken::new` に統一し、空文字列の到達不能な `InvalidFormat` 分岐を削除した。`ContentEncodingError::InvalidFormat` と `Empty` の variant は API 互換のため残し、現在の実装では返す経路がないことを doc に追記した。
+  - `ContentEncoding::parse` の空リスト要素の無視、ASCII 小文字化、`x-custom` などの拡張コーディングの受理、既知コーディングの判定は変更していない。
+- `src/content_encoding.rs` の doc と `skills/shiguredo-http11/SKILL.md` の公開型一覧・不変条件を更新した。`CHANGES.md` の `## develop` に `[CHANGE]` (payload 型変更と `ContentCodingToken::new` / `as_str` への移行方法) と `[FIX]` を追記した。
+- `tests/test_content_encoding.rs` を更新した。`ContentCoding::Other(String)` を直接構築していた既存テスト 2 箇所を `ContentCodingToken::new` に変更し、トークン構築の拒否、正規化、`as_str`、`ContentEncoding::Display`、`ContentEncoding::parse` の既存挙動を確認する回帰テストを追加した。
+- 修正前の develop で `ContentCoding::Other("gzip\r\nX-Evil: 1")` の `as_str` が生の CR/LF を返すことを一時 worktree で確認した。追加テストは新しい型を参照するため、修正前はコンパイルエラーになる。
+- 検証:
+  - `make fmt`、`make clippy`、`make check`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib` (43 passed)、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイルに対する `prek run --files` が成功した。
+  - `cargo test --test test_content_encoding` (16 passed)、`cargo test --lib` (53 passed) が成功した。
+- nginx を含む E2E テストはローカルで実行せず、CI の e2e-test で確認する。
+- review-diff-code を 3 周実施し、各周で致命的・重要な指摘は 0 件だった。
+  - 1 周目: エラー型の doc、到達不能 variant の注記、`Other` に既知のコーディング名を入れた場合の注意、テストの重複削減、tchar 記号の受理例、assert メッセージの `(実装バグ)` を改善した。
+  - 2 周目: assert メッセージの `(実装バグ)` 漏れ、テスト doc の `Display` の型名、doc の限定表現、`InvalidEncoding` の用語統一、拒否テストのメッセージを改善した。
+  - 3 周目: 追加の修正なし。A/B とも致命的・重要な指摘は 0 件だった。
