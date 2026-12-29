@@ -462,10 +462,11 @@ pub(crate) fn escape_quotes(s: &str) -> String {
 ///
 /// `char::escape_debug` を文字単位で使い、C0 / C1 制御文字、DEL、行区切り
 /// (`U+2028` / `U+2029`)、引用符 (`"` / `'`)、バックスラッシュ、結合文字や
-/// variation selector などの印字されない Unicode を Rust のエスケープ表記
-/// (`\u{1b}`、`\0`、`\r`、`\n` など) に変換する。引用符とバックスラッシュを
-/// 除く印字可能な ASCII と、日本語 (NFC) などの印字可能な Unicode はそのまま
-/// 残す。前後に引用符は付けない。
+/// variation selector など `char::escape_debug` が印字可能と判定しない Unicode を
+/// Rust のエスケープ表記 (`\u{1b}`、`\0`、`\r`、`\n` など) に変換する。
+/// 引用符とバックスラッシュを除く印字可能な ASCII と、日本語 (NFC) などの
+/// `char::escape_debug` が印字可能と判定する Unicode はそのまま残す。
+/// 前後に引用符は付けない。
 ///
 /// `str::escape_debug` は基底文字に続く結合文字を印字可能として保持するため、
 /// 結合文字を確実にエスケープするには文字単位で `char::escape_debug` を適用する。

@@ -4,6 +4,7 @@
 //! - Host ヘッダーの存在 / 重複 / 形式検証 (RFC 9112 Section 3.2)
 //! - http / https URI の "://" 必須検証 (RFC 9110 Section 4.2)
 //! - ヘッダー値の制御文字拒否
+//! - エラーメッセージの制御文字エスケープと印字可能文字の保持
 //! - Content-Length パース (Unicode 空白拒否、`HttpHead::content_length` 厳格パース)
 //! - `RequestDecoder::default()` / `ResponseDecoder::default()` の挙動
 
@@ -623,13 +624,13 @@ fn test_request_line_error_display_escapes_control_chars() {
         let err = decoder
             .decode_headers()
             .expect_err("request line の形式不正はエラーになるはず (実装バグ)");
+        let display = err.to_string();
         assert_eq!(
-            err.to_string(),
-            expected,
+            display, expected,
             "制御文字はエスケープ表記で表示されるはず: input={input:?}"
         );
         assert!(
-            !err.to_string().chars().any(|c| c.is_control()),
+            !display.chars().any(|c| c.is_control()),
             "Error の Display に生の制御文字が含まれてはならない: input={input:?}"
         );
     }
@@ -707,13 +708,13 @@ fn test_status_line_error_display_escapes_control_chars() {
         let err = decoder
             .decode_headers()
             .expect_err("status line の形式不正はエラーになるはず (実装バグ)");
+        let display = err.to_string();
         assert_eq!(
-            err.to_string(),
-            expected,
+            display, expected,
             "制御文字はエスケープ表記で表示されるはず: input={input:?}"
         );
         assert!(
-            !err.to_string().chars().any(|c| c.is_control()),
+            !display.chars().any(|c| c.is_control()),
             "Error の Display に生の制御文字が含まれてはならない: input={input:?}"
         );
     }
@@ -751,14 +752,80 @@ fn test_status_code_error_display_escapes_control_chars() {
         let err = decoder
             .decode_headers()
             .expect_err("status code の形式不正はエラーになるはず (実装バグ)");
+        let display = err.to_string();
         assert_eq!(
-            err.to_string(),
-            expected,
+            display, expected,
             "制御文字はエスケープ表記で表示されるはず: input={input:?}"
         );
         assert!(
-            !err.to_string().chars().any(|c| c.is_control()),
+            !display.chars().any(|c| c.is_control()),
             "Error の Display に生の制御文字が含まれてはならない: input={input:?}"
+        );
+    }
+}
+
+/// status line の印字可能な文字はエスケープせずに残す
+#[test]
+fn test_status_line_error_display_keeps_printable_chars() {
+    for (input, expected) in [
+        (
+            "HTTP/1.1日本語",
+            "invalid data: invalid status line: HTTP/1.1日本語",
+        ),
+        (
+            "HTTP/1.1abc",
+            "invalid data: invalid status line: HTTP/1.1abc",
+        ),
+        (
+            "HTTP/1.1\"b",
+            "invalid data: invalid status line: HTTP/1.1\\\"b",
+        ),
+    ] {
+        let mut decoder = ResponseDecoder::new();
+        let data = format!("{input}\r\n\r\n");
+        decoder
+            .feed(data.as_bytes())
+            .expect("ヘッダーのデコードは成功するはず (実装バグ)");
+        let err = decoder
+            .decode_headers()
+            .expect_err("status line の形式不正はエラーになるはず (実装バグ)");
+        assert_eq!(
+            err.to_string(),
+            expected,
+            "印字可能な文字の扱いが異なる: input={input:?}"
+        );
+    }
+}
+
+/// status code の印字可能な文字はエスケープせずに残す
+#[test]
+fn test_status_code_error_display_keeps_printable_chars() {
+    for (input, expected) in [
+        (
+            "HTTP/1.1 abc OK",
+            "invalid data: invalid status line: invalid status code: abc",
+        ),
+        (
+            "HTTP/1.1 日本語 OK",
+            "invalid data: invalid status line: invalid status code: 日本語",
+        ),
+        (
+            "HTTP/1.1 a\"b OK",
+            "invalid data: invalid status line: invalid status code: a\\\"b",
+        ),
+    ] {
+        let mut decoder = ResponseDecoder::new();
+        let data = format!("{input}\r\n\r\n");
+        decoder
+            .feed(data.as_bytes())
+            .expect("ヘッダーのデコードは成功するはず (実装バグ)");
+        let err = decoder
+            .decode_headers()
+            .expect_err("status code の形式不正はエラーになるはず (実装バグ)");
+        assert_eq!(
+            err.to_string(),
+            expected,
+            "印字可能な文字の扱いが異なる: input={input:?}"
         );
     }
 }
