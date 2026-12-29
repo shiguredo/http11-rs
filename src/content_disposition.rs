@@ -7,7 +7,9 @@
 //! ## 使い方
 //!
 //! ```rust
-//! use shiguredo_http11::content_disposition::{ContentDisposition, DispositionType};
+//! use shiguredo_http11::content_disposition::{
+//!     ContentDisposition, DispositionType, DispositionTypeToken,
+//! };
 //!
 //! // attachment with filename
 //! let cd = ContentDisposition::parse("attachment; filename=\"example.txt\"").expect("Content-Disposition のパースは成功するはず (実装バグ)");
@@ -17,6 +19,11 @@
 //! // inline
 //! let cd = ContentDisposition::parse("inline").expect("Content-Disposition のパースは成功するはず (実装バグ)");
 //! assert_eq!(cd.disposition_type(), DispositionType::Inline);
+//!
+//! // 拡張 disposition-type
+//! let token = DispositionTypeToken::new("x-custom").expect("有効なトークンの構築は成功するはず (実装バグ)");
+//! let cd = ContentDisposition::new(DispositionType::Unknown(token));
+//! assert_eq!(cd.to_string(), "x-custom");
 //! ```
 
 use alloc::string::{String, ToString};
@@ -27,7 +34,7 @@ use crate::validate::{
     escape_quotes, from_hex_char, is_qdtext_char, is_quoted_pair_char, is_valid_token, trim_ows,
 };
 
-/// Content-Disposition パースエラー
+/// Content-Disposition のパースおよび disposition-type トークン構築エラー
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentDispositionError {
     /// 空の入力
@@ -73,6 +80,45 @@ impl fmt::Display for ContentDispositionError {
 
 impl core::error::Error for ContentDispositionError {}
 
+/// 検証済みの disposition-type トークン
+///
+/// RFC 6266 Section 4.1: `disp-ext-type = token`
+/// RFC 9110 Section 5.6.2: `token = 1*tchar`
+///
+/// 空文字列や tchar 以外の文字を含む値は構築できない。構築時に ASCII 小文字化する。
+/// トークンの検証と小文字化だけを行い、既知の disposition-type かどうかは判定しない。
+/// `inline` / `attachment` / `form-data` は `DispositionType` の既知 variant を使う。
+///
+/// 本実装は本リリース時点の RFC 6266 Section 4.1 と RFC 9110 Section 5.6.2 に基づく。
+/// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispositionTypeToken(String);
+
+impl DispositionTypeToken {
+    /// トークンを検証して作成
+    ///
+    /// RFC 9110 Section 5.6.2 の `token = 1*tchar` を満たさない場合は
+    /// `ContentDispositionError::InvalidDispositionType` を返す。
+    /// 入力は ASCII 小文字に正規化して保持する。
+    pub fn new(value: &str) -> Result<Self, ContentDispositionError> {
+        if !is_valid_token(value) {
+            return Err(ContentDispositionError::InvalidDispositionType);
+        }
+        Ok(Self(value.to_ascii_lowercase()))
+    }
+
+    /// ASCII 小文字化済みのトークン文字列を返す
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DispositionTypeToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Content-Disposition のパラメータ数上限
 ///
 /// 実用パラメータ数 (RFC 6266 = 7 程度) に十分な余裕として 32 を上限とする。
@@ -92,7 +138,9 @@ pub enum DispositionType {
     /// form-data: multipart/form-data のパート用
     FormData,
     /// 拡張 disposition-type (RFC 6266 準拠)
-    Unknown(String),
+    ///
+    /// 検証済みのトークンだけを保持する。
+    Unknown(DispositionTypeToken),
 }
 
 impl DispositionType {
@@ -101,20 +149,17 @@ impl DispositionType {
     /// RFC 6266 Section 4.1: 標準タイプ (inline, attachment, form-data) に加えて、
     /// 有効なトークンであれば拡張タイプとして受け入れる
     fn from_str(s: &str) -> Result<Self, ContentDispositionError> {
-        let lower = s.to_ascii_lowercase();
-        match lower.as_str() {
-            "inline" => Ok(DispositionType::Inline),
-            "attachment" => Ok(DispositionType::Attachment),
-            "form-data" => Ok(DispositionType::FormData),
-            _ => {
-                // 拡張 disposition-type: 有効なトークンであれば受け入れる
-                if is_valid_token(s) {
-                    Ok(DispositionType::Unknown(lower))
-                } else {
-                    Err(ContentDispositionError::InvalidDispositionType)
-                }
-            }
+        if s.eq_ignore_ascii_case("inline") {
+            return Ok(DispositionType::Inline);
         }
+        if s.eq_ignore_ascii_case("attachment") {
+            return Ok(DispositionType::Attachment);
+        }
+        if s.eq_ignore_ascii_case("form-data") {
+            return Ok(DispositionType::FormData);
+        }
+
+        Ok(DispositionType::Unknown(DispositionTypeToken::new(s)?))
     }
 }
 
@@ -124,7 +169,7 @@ impl fmt::Display for DispositionType {
             DispositionType::Inline => write!(f, "inline"),
             DispositionType::Attachment => write!(f, "attachment"),
             DispositionType::FormData => write!(f, "form-data"),
-            DispositionType::Unknown(s) => write!(f, "{}", s),
+            DispositionType::Unknown(token) => write!(f, "{}", token),
         }
     }
 }
@@ -239,6 +284,9 @@ impl ContentDisposition {
     }
 
     /// 新しい ContentDisposition を作成
+    ///
+    /// `DispositionType` は既知のタイプまたは検証済みトークンだけを保持するため、
+    /// ここで追加の検証は行わない。
     pub fn new(disposition_type: DispositionType) -> Self {
         ContentDisposition {
             disposition_type,
