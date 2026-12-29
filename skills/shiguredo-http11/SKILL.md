@@ -192,7 +192,7 @@ if let Some((_head, _body_kind)) = decoder.decode_headers()? {
 | `cache` | `CacheControl`, `Age`, `Expires` | RFC 9111 |
 | `conditional` | `IfMatch`, `IfNoneMatch`, `IfModifiedSince`, `IfUnmodifiedSince`, `IfRange` | RFC 9110 |
 | `content_disposition` | `ContentDisposition`, `DispositionType`, `DispositionTypeToken`, `ContentDispositionError` | RFC 6266 |
-| `content_encoding` | `ContentEncoding`, `ContentCoding` | RFC 9110 |
+| `content_encoding` | `ContentEncoding`, `ContentCoding`, `ContentCodingToken`, `ContentEncodingError` | RFC 9110 |
 | `content_language` | `ContentLanguage` | RFC 9110 |
 | `content_location` | `ContentLocation` | RFC 9110 |
 | `content_type` | `ContentType` | RFC 9110 |
@@ -212,6 +212,7 @@ if let Some((_head, _body_kind)) = decoder.decode_headers()? {
 
 - `ContentType::new` / `ContentType::with_parameter`、`Part::file`、`MultipartBuilder::file_field`、`SetCookie::with_domain` / `SetCookie::with_path` は入力を検証して `Result` を返す
 - `DispositionType::Unknown` は検証済みの `DispositionTypeToken` だけを保持する。`DispositionTypeToken::new` は空文字列や tchar 以外の文字を含む値を `ContentDispositionError::InvalidDispositionType` で拒否し、ASCII 大文字は小文字化して保持する
+- `ContentCoding::Other` は検証済みの `ContentCodingToken` だけを保持する。`ContentCodingToken::new` は空文字列や tchar 以外の文字を含む値を `ContentEncodingError::InvalidEncoding` で拒否し、ASCII 大文字は小文字化して保持する
 - rfc850-date を扱う `HttpDate::parse_rfc850`、`SetCookie::parse`、`Expires::parse`、`IfModifiedSince::parse`、`IfUnmodifiedSince::parse`、`IfRange::parse` は `reference_year: u16` を受け取る。現在年は呼び出し側が渡す
 - `SetCookie::parse` などの日付を含むヘッダーは、内部で `HttpDate::parse` が返す `DateError::Rfc850Date` を検知して `parse_rfc850` にフォールバックする
 - `UriError::InvalidCharacter` は存在しない。URI の文字種ごとのエラーは `InvalidPathCharacter` / `InvalidQueryCharacter` / `InvalidFragmentCharacter` などになる

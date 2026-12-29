@@ -1,6 +1,8 @@
 //! Content-Encoding のユニットテスト
 
-use shiguredo_http11::content_encoding::{ContentCoding, ContentEncoding, ContentEncodingError};
+use shiguredo_http11::content_encoding::{
+    ContentCoding, ContentCodingToken, ContentEncoding, ContentEncodingError,
+};
 
 // ========================================
 // ContentEncodingError のテスト
@@ -35,7 +37,9 @@ fn test_content_coding_as_str() {
     assert_eq!(ContentCoding::Deflate.as_str(), "deflate");
     assert_eq!(ContentCoding::Compress.as_str(), "compress");
     assert_eq!(ContentCoding::Identity.as_str(), "identity");
-    assert_eq!(ContentCoding::Other("br".to_string()).as_str(), "br");
+    let token =
+        ContentCodingToken::new("br").expect("有効なトークンの構築は成功するはず (実装バグ)");
+    assert_eq!(ContentCoding::Other(token).as_str(), "br");
 }
 
 // ========================================
@@ -124,7 +128,9 @@ fn parse_unknown() {
     let ce =
         ContentEncoding::parse("br").expect("Content-Encoding のパースは成功するはず (実装バグ)");
     assert_eq!(ce.encodings().len(), 1);
-    assert_eq!(ce.encodings()[0], ContentCoding::Other("br".to_string()));
+    let token =
+        ContentCodingToken::new("br").expect("有効なトークンの構築は成功するはず (実装バグ)");
+    assert_eq!(ce.encodings()[0], ContentCoding::Other(token));
 }
 
 #[test]
@@ -146,4 +152,105 @@ fn display() {
     let ce = ContentEncoding::parse("GZIP, Deflate")
         .expect("Content-Encoding のパースは成功するはず (実装バグ)");
     assert_eq!(ce.to_string(), "gzip, deflate");
+}
+
+// ========================================
+// 検証済みトークンのテスト
+// ========================================
+
+/// 空文字列や tchar 以外の文字を含むトークンは拒否される
+///
+/// RFC 9110 Section 5.6.2 の `token = 1*tchar` を満たさない値は
+/// `ContentEncodingError::InvalidEncoding` で拒否される。
+#[test]
+fn test_content_coding_token_new_rejects_invalid_token() {
+    for input in [
+        "",
+        "gzip\r\nX-Evil: 1",
+        "gzip\n",
+        "gzip\r",
+        "a\0b",
+        "g zip",
+        "g\tzip",
+        "g,zip",
+        "g;zip",
+        "g=zip",
+        "gzip; q=1",
+        "日本語",
+    ] {
+        let result = ContentCodingToken::new(input);
+        assert!(
+            matches!(result, Err(ContentEncodingError::InvalidEncoding)),
+            "tchar 以外を含む値は InvalidEncoding で拒否されるはず: input={input:?}"
+        );
+    }
+}
+
+/// 有効なトークンは受理され、ASCII 小文字に正規化される
+#[test]
+fn test_content_coding_token_new_normalizes_to_lowercase() {
+    for (input, expected) in [
+        ("gzip", "gzip"),
+        ("X-Custom", "x-custom"),
+        ("BR", "br"),
+        ("v1.2", "v1.2"),
+        ("x_custom", "x_custom"),
+    ] {
+        let token =
+            ContentCodingToken::new(input).expect("有効なトークンの構築は成功するはず (実装バグ)");
+        assert_eq!(
+            token.as_str(),
+            expected,
+            "ASCII 小文字に正規化されるはず: input={input:?}"
+        );
+        assert_eq!(token.to_string(), expected);
+    }
+}
+
+/// 未検証の CR/LF や構造文字が `ContentCoding::as_str` と `Display` から出力されない
+///
+/// 公開バリアント `ContentCoding::Other` は `ContentCodingToken` だけを保持する。
+/// トークン構築境界で拒否されるため、CR/LF、空白、`;`、`=` を含む値は
+/// `as_str` や `ContentEncoding::Display` のトークン部分に現れない。
+#[test]
+fn test_content_coding_other_outputs_only_valid_token() {
+    let token =
+        ContentCodingToken::new("X-Custom").expect("有効なトークンの構築は成功するはず (実装バグ)");
+    let coding = ContentCoding::Other(token);
+    assert_eq!(coding.as_str(), "x-custom");
+    for forbidden in ['\r', '\n', '\0', ' ', '\t', ',', ';', '='] {
+        assert!(
+            !coding.as_str().contains(forbidden),
+            "as_str に {forbidden:?} が含まれてはならない"
+        );
+    }
+
+    let ce = ContentEncoding::parse("GZIP, X-CUSTOM")
+        .expect("Content-Encoding のパースは成功するはず (実装バグ)");
+    assert_eq!(ce.to_string(), "gzip, x-custom");
+    for coding in ce.encodings() {
+        for forbidden in ['\r', '\n', '\0', ' ', '\t', ',', ';', '='] {
+            assert!(
+                !coding.as_str().contains(forbidden),
+                "トークン部分に {forbidden:?} が含まれてはならない: {:?}",
+                coding.as_str()
+            );
+        }
+    }
+}
+
+/// `ContentEncoding::parse` の受理と小文字化の既存挙動が維持される
+#[test]
+fn test_content_encoding_parse_keeps_custom_coding_behavior() {
+    let ce = ContentEncoding::parse("x-custom")
+        .expect("Content-Encoding のパースは成功するはず (実装バグ)");
+    assert_eq!(ce.encodings().len(), 1);
+    assert_eq!(ce.encodings()[0].as_str(), "x-custom");
+
+    let ce = ContentEncoding::parse("GZIP, X-CUSTOM")
+        .expect("Content-Encoding のパースは成功するはず (実装バグ)");
+    assert_eq!(ce.encodings().len(), 2);
+    assert!(ce.has_gzip());
+    assert_eq!(ce.encodings()[1].as_str(), "x-custom");
+    assert_eq!(ce.to_string(), "gzip, x-custom");
 }
