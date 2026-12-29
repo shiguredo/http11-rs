@@ -20,7 +20,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::validate::{
-    is_valid_protocol_version, is_valid_request_target, is_valid_token, requires_host_header,
+    escape_for_display, is_valid_protocol_version, is_valid_request_target, is_valid_token,
+    requires_host_header,
 };
 
 use super::body::{
@@ -412,7 +413,7 @@ impl<D: Decompressor> RequestDecoder<D> {
                         if parts.len() != 3 {
                             return Err(Error::InvalidData(alloc::format!(
                                 "invalid request line: {}",
-                                line
+                                escape_for_display(&line)
                             )));
                         }
 

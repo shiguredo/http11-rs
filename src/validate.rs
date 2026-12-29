@@ -1,4 +1,5 @@
 //! RFC 9110 / RFC 9112 / RFC 7826 / RFC 3986 のプロトコル要素検証（デコード・エンコード双方で使用）
+//! と、エラーメッセージへ埋め込む未信頼値の表示用エスケープ
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -453,6 +454,30 @@ pub(crate) fn escape_quotes(s: &str) -> String {
     result
 }
 
+/// エラーメッセージに埋め込む未信頼の入力をログ向けにエスケープする
+///
+/// デコーダーの `Error::Display` は tracing の `error = %e` などでログへ直接
+/// 出力される。未信頼の入力断片をそのまま埋め込むと、改行によるログ偽造
+/// (CWE-117) や ESC による端末制御シーケンスの注入 (CWE-150) を許すため、
+/// 制御文字を可視表現に変換してから埋め込む。
+///
+/// `char::escape_debug` を文字単位で使い、C0 / C1 制御文字、DEL、行区切り
+/// (`U+2028` / `U+2029`)、結合文字や variation selector など
+/// `char::escape_debug` が印字可能と判定しない Unicode を Rust のエスケープ表記
+/// (`\u{1b}`、`\0`、`\r`、`\n` など) に変換する。印字可能な ASCII のうち
+/// 引用符 (`"` / `'`) とバックスラッシュも `\"` / `\'` / `\\` にエスケープする。
+/// それ以外の印字可能な ASCII と、日本語 (NFC) などの `char::escape_debug` が
+/// 印字可能と判定する Unicode はそのまま残す。前後に引用符は付けない。
+///
+/// `str::escape_debug` は基底文字に続く結合文字を印字可能として保持するため、
+/// 結合文字を確実にエスケープするには文字単位で `char::escape_debug` を適用する。
+///
+/// 既存の `escape_quotes` は HTAB を除く CTL を SP に置換し C1 を素通しするため、
+/// ログに制御文字を残さないという本関数の目的には使えない。
+pub(crate) fn escape_for_display(input: &str) -> String {
+    input.chars().flat_map(char::escape_debug).collect()
+}
+
 /// OWS (Optional Whitespace) を前後から除去 (RFC 9110 Section 5.6.3)
 ///
 /// OWS = *( SP / HTAB )
@@ -595,5 +620,38 @@ mod tests {
         assert_eq!(escape_quotes("\0\\"), " \\\\");
         // CTL と正常文字の混在
         assert_eq!(escape_quotes("a\rb\nc"), "a b c");
+    }
+
+    #[test]
+    fn escape_for_display_escapes_control_chars() {
+        // C0 制御文字はエスケープ表記になる
+        assert_eq!(escape_for_display("\u{1b}[31m"), "\\u{1b}[31m");
+        assert_eq!(escape_for_display("\0"), "\\0");
+        assert_eq!(escape_for_display("\r"), "\\r");
+        assert_eq!(escape_for_display("\n"), "\\n");
+        assert_eq!(escape_for_display("\t"), "\\t");
+        // C1 制御文字と DEL もエスケープする
+        assert_eq!(escape_for_display("\u{7f}"), "\\u{7f}");
+        assert_eq!(escape_for_display("\u{80}\u{9f}"), "\\u{80}\\u{9f}");
+        // 行区切りと結合文字はエスケープする
+        assert_eq!(escape_for_display("\u{2028}"), "\\u{2028}");
+        assert_eq!(escape_for_display("\u{2029}"), "\\u{2029}");
+        assert_eq!(escape_for_display("か\u{3099}"), "か\\u{3099}");
+        assert_eq!(escape_for_display("日\u{fe00}"), "日\\u{fe00}");
+    }
+
+    #[test]
+    fn escape_for_display_keeps_printable_chars() {
+        // 引用符とバックスラッシュを除く印字可能な ASCII はそのまま残す
+        assert_eq!(escape_for_display("GET /abc?x=1"), "GET /abc?x=1");
+        assert_eq!(escape_for_display("GET /"), "GET /");
+        // 日本語 (NFC) はそのまま残す
+        assert_eq!(escape_for_display("日本語"), "日本語");
+        // 引用符とバックスラッシュはエスケープする
+        assert_eq!(escape_for_display("a\"b"), "a\\\"b");
+        assert_eq!(escape_for_display("a'b"), "a\\'b");
+        assert_eq!(escape_for_display("a\\b"), "a\\\\b");
+        // 前後に引用符を付けない
+        assert_eq!(escape_for_display("abc"), "abc");
     }
 }

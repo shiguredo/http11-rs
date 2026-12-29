@@ -170,6 +170,10 @@
   - `ETag`、`Accept-Ranges`、`Authentication-Info`、`Proxy-Authentication-Info`、`Content-Digest`、`Repr-Digest` は許可し、`Transfer-Encoding` などの RFC 9112 のフィールドや廃止フィールドも既知フィールドとして判定する。未知の拡張フィールドは従来どおり許可する
   - `Authentication-Info` / `Proxy-Authentication-Info` は認証スキームが明示的に許可する場合のみ trailer に置けるが、本ライブラリの判定はフィールド名のみで行う
   - @voluntas
+- [FIX] decoder の `Error` の `Display` に生の制御文字が含まれるのを修正する
+  - 不正な request line、status line、status code、chunk size の生値をエラーメッセージへ埋め込む際に、制御文字を `\u{1b}` などの可視表現にエスケープする
+  - 引用符とバックスラッシュは `\"` / `\'` / `\\` にエスケープし、それ以外の印字可能な ASCII と、`char::escape_debug` が印字可能と判定する日本語などの Unicode はそのまま残す。`Error` の variant と `Display` の枠組みは変更しない
+  - @voluntas
 
 ### misc
 

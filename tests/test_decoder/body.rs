@@ -9,6 +9,7 @@
 //! - chunked トレーラー (禁止フィールド、ホワイトリスト、サイズ / 行長制限)
 //! - chunked データ後の CRLF 分割到着
 //! - `peek_body_decompressed` の挙動
+//! - chunk size エラーメッセージの制御文字エスケープと印字可能文字の保持
 
 use shiguredo_http11::{
     BodyKind, BodyProgress, DecoderLimits, Error, HttpHead, RequestDecoder, ResponseDecoder,
@@ -1345,5 +1346,130 @@ fn test_unlimited_accepts_large_chunk_size() {
         result
             .expect("ボディのデコードは成功するはず (実装バグ)")
             .is_none()
+    );
+}
+
+// ========================================
+// chunk size のエラーメッセージ制御文字エスケープ
+// ========================================
+
+/// chunk size 行に制御文字が含まれても `Error` の `Display` に生の制御文字が出ない
+///
+/// chunk size のパースエラー (`invalid chunk size: {}`) へ制御文字を到達させる。
+/// 行区切りは CRLF なので、CR と LF は行内に単独で現れる形で確認する。
+#[test]
+fn test_chunk_size_error_display_escapes_control_chars() {
+    for (input, expected) in [
+        ("\x1b[31m", "invalid data: invalid chunk size: \\u{1b}[31m"),
+        ("a\0b", "invalid data: invalid chunk size: a\\0b"),
+        ("a\rb", "invalid data: invalid chunk size: a\\rb"),
+        ("a\nb", "invalid data: invalid chunk size: a\\nb"),
+        ("a\u{80}b", "invalid data: invalid chunk size: a\\u{80}b"),
+        ("a\u{7f}b", "invalid data: invalid chunk size: a\\u{7f}b"),
+    ] {
+        let mut decoder = ResponseDecoder::new();
+        let response = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{input}\r\n");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let err = decoder
+            .progress()
+            .expect_err("chunk size の形式不正はエラーになるはず (実装バグ)");
+        let display = err.to_string();
+        assert_eq!(
+            display, expected,
+            "制御文字はエスケープ表記で表示されるはず: input={input:?} (実装バグ)"
+        );
+        assert!(
+            !display.chars().any(|c| c.is_control()),
+            "Error の Display に生の制御文字が含まれてはならない: input={input:?} (実装バグ)"
+        );
+    }
+}
+
+/// chunk size の印字可能な文字はエスケープせずに残す
+#[test]
+fn test_chunk_size_error_display_keeps_printable_chars() {
+    for (input, expected) in [
+        ("xyz", "invalid data: invalid chunk size: xyz"),
+        ("5x", "invalid data: invalid chunk size: 5x"),
+        ("日本語", "invalid data: invalid chunk size: 日本語"),
+        ("a\"b", "invalid data: invalid chunk size: a\\\"b"),
+    ] {
+        let mut decoder = ResponseDecoder::new();
+        let response = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{input}\r\n");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let err = decoder
+            .progress()
+            .expect_err("chunk size の形式不正はエラーになるはず (実装バグ)");
+        assert_eq!(
+            err.to_string(),
+            expected,
+            "印字可能な文字の扱いが異なる: input={input:?} (実装バグ)"
+        );
+    }
+}
+
+/// chunk size の chunk-ext あり経路でも制御文字をエスケープする
+#[test]
+fn test_chunk_size_error_display_escapes_control_chars_with_chunk_ext() {
+    for (input, expected) in [
+        ("a\x1b;ext", "invalid data: invalid chunk size: a\\u{1b}"),
+        ("a\0;ext", "invalid data: invalid chunk size: a\\0"),
+    ] {
+        let mut decoder = ResponseDecoder::new();
+        let response = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{input}\r\n");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let err = decoder
+            .progress()
+            .expect_err("chunk size の形式不正はエラーになるはず (実装バグ)");
+        let display = err.to_string();
+        assert_eq!(
+            display, expected,
+            "制御文字の扱いが異なる: input={input:?} (実装バグ)"
+        );
+        assert!(
+            !display.chars().any(|c| c.is_control()),
+            "Error の Display に生の制御文字が含まれてはならない: input={input:?} (実装バグ)"
+        );
+    }
+}
+
+/// chunk size のオーバーフロー経路では印字可能な 16 進数字をそのまま表示する
+#[test]
+fn test_chunk_size_error_display_overflow_keeps_hex_digits() {
+    let input = "FFFFFFFFFFFFFFFFF";
+    let mut decoder = ResponseDecoder::new();
+    let response = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{input}\r\n");
+    decoder
+        .feed(response.as_bytes())
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    let err = decoder
+        .progress()
+        .expect_err("chunk size のオーバーフローはエラーになるはず (実装バグ)");
+    assert_eq!(
+        err.to_string(),
+        format!("invalid data: invalid chunk size: {input}"),
+        "16 進数字はそのまま表示されるはず (実装バグ)"
     );
 }

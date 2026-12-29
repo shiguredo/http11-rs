@@ -14,7 +14,9 @@ use crate::response::Response;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::validate::{is_valid_protocol_version, is_valid_reason_phrase, is_valid_status_code};
+use crate::validate::{
+    escape_for_display, is_valid_protocol_version, is_valid_reason_phrase, is_valid_status_code,
+};
 
 use super::body::{
     BodyDecoder, BodyKind, BodyProgress, TransferEncodingResult, collect_declared_trailers,
@@ -589,7 +591,7 @@ impl<D: Decompressor> ResponseDecoder<D> {
                         if parts.len() < 2 {
                             return Err(Error::InvalidData(alloc::format!(
                                 "invalid status line: {}",
-                                line
+                                escape_for_display(&line)
                             )));
                         }
 
@@ -599,7 +601,7 @@ impl<D: Decompressor> ResponseDecoder<D> {
                         if parts[1].len() != 3 || !parts[1].bytes().all(|b| b.is_ascii_digit()) {
                             return Err(Error::InvalidData(alloc::format!(
                                 "invalid status line: invalid status code: {}",
-                                parts[1]
+                                escape_for_display(parts[1])
                             )));
                         }
 
@@ -614,7 +616,7 @@ impl<D: Decompressor> ResponseDecoder<D> {
                         let status_code: u16 = parts[1].parse().map_err(|_| {
                             Error::InvalidData(alloc::format!(
                                 "invalid status line: invalid status code: {}",
-                                parts[1]
+                                escape_for_display(parts[1])
                             ))
                         })?;
                         if !is_valid_status_code(status_code) {
@@ -659,7 +661,7 @@ impl<D: Decompressor> ResponseDecoder<D> {
                             let status_code: u16 = parts[1].parse().map_err(|_| {
                                 Error::InvalidData(alloc::format!(
                                     "invalid status code: {}",
-                                    parts[1]
+                                    escape_for_display(parts[1])
                                 ))
                             })?;
                             let version = parts[0].to_string();

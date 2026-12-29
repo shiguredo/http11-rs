@@ -13,8 +13,8 @@ use crate::limits::DecoderLimits;
 use crate::request_target::{RequestTargetForm, detect_scheme, validate_connect_authority_form};
 use crate::trailer::is_prohibited_trailer_field;
 use crate::validate::{
-    is_pchar_or_slash, is_query_char, is_sub_delim_byte, is_token_char, is_unreserved_byte,
-    is_valid_field_value, is_valid_header_name, is_valid_token, trim_ows,
+    escape_for_display, is_pchar_or_slash, is_query_char, is_sub_delim_byte, is_token_char,
+    is_unreserved_byte, is_valid_field_value, is_valid_header_name, is_valid_token, trim_ows,
 };
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -427,7 +427,7 @@ impl BodyDecoder {
 
             // chunk-size は 1 文字以上の HEXDIG で始まらなければならない
             if hex_end == 0 {
-                let display = String::from_utf8_lossy(size_bytes);
+                let display = escape_for_display(&String::from_utf8_lossy(size_bytes));
                 return Err(Error::InvalidData(alloc::format!(
                     "invalid chunk size: {}",
                     display
@@ -441,7 +441,7 @@ impl BodyDecoder {
                     // chunk-ext がある場合: HEXDIG と ";" の間は BWS (SP / HTAB) のみ許容
                     // RFC 9112 Section 7.1.1: chunk-ext = *( BWS ";" ... )
                     if !trailing.iter().all(|&b| b == b' ' || b == b'\t') {
-                        let display = String::from_utf8_lossy(size_bytes);
+                        let display = escape_for_display(&String::from_utf8_lossy(size_bytes));
                         return Err(Error::InvalidData(alloc::format!(
                             "invalid chunk size: {}",
                             display
@@ -449,7 +449,7 @@ impl BodyDecoder {
                     }
                 } else {
                     // chunk-ext がない場合: chunk-size の後は CRLF のみ (BWS は不可)
-                    let display = String::from_utf8_lossy(size_bytes);
+                    let display = escape_for_display(&String::from_utf8_lossy(size_bytes));
                     return Err(Error::InvalidData(alloc::format!(
                         "invalid chunk size: {}",
                         display
@@ -462,7 +462,10 @@ impl BodyDecoder {
             let size_str = core::str::from_utf8(hex_bytes)
                 .map_err(|_| Error::InvalidData("invalid chunk size: not ASCII".to_string()))?;
             let chunk_size = u64::from_str_radix(size_str, 16).map_err(|_| {
-                Error::InvalidData(alloc::format!("invalid chunk size: {}", size_str))
+                Error::InvalidData(alloc::format!(
+                    "invalid chunk size: {}",
+                    escape_for_display(size_str)
+                ))
             })?;
 
             // chunk-ext の ABNF 検証 (RFC 9112 Section 7.1.1)

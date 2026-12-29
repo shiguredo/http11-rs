@@ -1,7 +1,7 @@
 # decoder の Error Display に生の制御文字が含まれるのを修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-29
 - Branch: feature/fix-decoder-error-display-control-chars
 - Polished: 2026-12-29
 
@@ -47,3 +47,29 @@ GET /\x1b[31m\r\n\r\n
 - `make fmt`、`make clippy`、`make check`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib`、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイルに対する `prek run --files <変更ファイル>` が成功する。
 - nginx を含む E2E テストはローカルで実行せず、CI の e2e-test で確認する。
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する。
+
+## 解決方法
+
+- `src/validate.rs` に `pub(crate) fn escape_for_display(input: &str) -> String` を追加した。`input.chars().flat_map(char::escape_debug).collect()` で、C0 / C1 制御文字、DEL、行区切り (`U+2028` / `U+2029`)、引用符 (`"` / `'`)、バックスラッシュ、結合文字や variation selector などを Rust のエスケープ表記に変換する。前後に引用符は付けない。
+  - `str::escape_debug` は基底文字に続く結合文字を印字可能として保持するため、文字単位で `char::escape_debug` を適用する。`str::escape_debug` のこの挙動は MSRV の rustc 1.95.0 で確認した。
+  - 既存の `escape_quotes` は HTAB を除く CTL を SP に置換し C1 を素通しするため、ログに制御文字を残さない用途には使わず、別関数とした。
+- 次の生値埋め込みで `escape_for_display` を通すようにした。
+  - `src/decoder/request.rs` の `decode_headers` の `invalid request line: {}`
+  - `src/decoder/response.rs` の `decode_headers` の `invalid status line: {}`、`invalid status line: invalid status code: {}` (2 箇所)、`invalid status code: {}`
+  - `src/decoder/body.rs` の `process_chunked_size` の `invalid chunk size: {}` (4 箇所)
+  - 防御的で通常到達しない 2 箇所と、ASCII 16 進数字のみの `size_str` の埋め込みも統一した。
+  - `Error` の variant と `Display` の実装は変更していない。メッセージ文字列の組み立て時だけを変えた。
+- `tests/test_decoder/head.rs` に request line、status line、status code の回帰テストを追加した。制御文字のエスケープ (ESC、NUL、C1 制御文字、DEL) と、印字可能な ASCII と日本語がそのまま残ること、引用符とバックスラッシュがエスケープされることを確認する。
+- `tests/test_decoder/body.rs` に chunk size の回帰テストを追加した。ESC、NUL、CR、LF、C1 制御文字、DEL のエスケープと、印字可能な文字の保持、chunk-ext あり経路とオーバーフロー経路を確認する。
+- `src/validate.rs` の単体テストに `escape_for_display` のテストを追加した。
+- 追加したテストが修正前の `f662459` で失敗し、修正後に成功することを一時 worktree で確認した。
+- `CHANGES.md` の `## develop` に `[FIX]` を追記した。
+- 検証:
+  - `make fmt`、`make clippy`、`make check`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib` (43 passed)、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイルに対する `prek run --files` が成功した。
+  - `cargo test --lib` (53 passed)、`cargo test --test test_decoder` (236 passed) が成功した。
+- nginx を含む E2E テストはローカルで実行せず、CI の e2e-test で確認する。
+- review-diff-code を 3 周実施し、各周で致命的・重要な指摘は 0 件だった。
+  - 1 周目: doc の表現と印字可能文字の保持テスト、chunk-ext とオーバーフロー経路のテスト、トピック一覧、`err.to_string()` の二重呼び出しを改善した。
+  - 2 周目: chunk size の日本語保持テスト、テスト名と内容の整理、新規 assert メッセージの `(実装バグ)`、`validate.rs` の doc、`U+2029` と variation selector の単体テスト、CHANGES の引用符の扱いを改善した。
+  - 3 周目: CHANGES の「日本語 (NFC)」の表現を実態に合わせた。3 周目後に A/B の最終確認を行い、指摘は 0 件だった。
+- 残課題: `tokio-http11/src/client/decompressor.rs` の `unsupported Content-Encoding: {}` にも未信頼の Content-Encoding 値が埋め込まれ、C1 制御文字がログに出る経路が残る。本 issue は decoder の `Error` に限定しているため変更していない。また、method 名や trailer 名の埋め込みは検証済み token のみだが `escape_for_display` は通していない。
