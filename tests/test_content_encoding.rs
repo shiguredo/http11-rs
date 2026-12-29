@@ -181,7 +181,7 @@ fn test_content_coding_token_new_rejects_invalid_token() {
         let result = ContentCodingToken::new(input);
         assert!(
             matches!(result, Err(ContentEncodingError::InvalidEncoding)),
-            "tchar 以外を含む値は InvalidEncoding で拒否されるはず (実装バグ): input={input:?}"
+            "空文字列や tchar 以外を含む値は InvalidEncoding で拒否されるはず (実装バグ): input={input:?}"
         );
     }
 }
@@ -202,13 +202,17 @@ fn test_content_coding_token_new_normalizes_to_lowercase() {
         assert_eq!(
             token.as_str(),
             expected,
-            "ASCII 小文字に正規化されるはず: input={input:?}"
+            "ASCII 小文字に正規化されるはず (実装バグ): input={input:?}"
         );
-        assert_eq!(token.to_string(), expected);
+        assert_eq!(
+            token.to_string(),
+            expected,
+            "Display は正規化済みトークンを返すはず (実装バグ): input={input:?}"
+        );
     }
 }
 
-/// 有効なトークンだけが `ContentCoding::as_str` と `Display` から出力される
+/// 有効なトークンだけが `ContentCoding::as_str` と `ContentEncoding::Display` から出力される
 ///
 /// 公開バリアント `ContentCoding::Other` は `ContentCodingToken` だけを保持する。
 /// トークン構築境界で拒否されるため、CR/LF、空白、`;`、`=` を含む値は

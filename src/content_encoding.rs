@@ -26,14 +26,14 @@ pub enum ContentEncodingError {
     /// 空の入力
     ///
     /// 現在の `ContentEncoding::parse` は空の値を空リストとして受理するため、
-    /// この variant を返す経路はない。公開 API の互換性のため残している。
+    /// 現在の実装ではこの variant を返す経路はない。公開 API の互換性のため残している。
     Empty,
     /// 不正な形式
     ///
     /// 空のリスト要素は `ContentEncoding::parse` が無視するため、
-    /// この variant を返す経路はない。公開 API の互換性のため残している。
+    /// 現在の実装ではこの variant を返す経路はない。公開 API の互換性のため残している。
     InvalidFormat,
-    /// 不正なエンコーディングトークン
+    /// 不正なコーディング トークン
     ///
     /// `ContentEncoding::parse` と `ContentCodingToken::new` が、RFC 9110
     /// Section 5.6.2 の `token = 1*tchar` を満たさない値に対して返す。
