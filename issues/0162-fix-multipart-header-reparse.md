@@ -1,7 +1,7 @@
 # MultipartParser が断片入力ごとにパートヘッダーを再パースするのを修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-29
 - Branch: feature/fix-multipart-header-reparse
 - Polished: 2026-12-29
 
@@ -68,3 +68,19 @@
 - `cargo test -p shiguredo_tokio_http11 --lib` と `cargo test -p shiguredo_tokio_http11 --no-run` が成功する。nginx を含む E2E テストはローカルで実行せず、CI の e2e-test で確認する。
 - 変更ファイルに対する `prek run --files <変更ファイル>` が成功する。
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する。
+
+## 解決方法
+
+- `src/multipart.rs` の `MultipartParser` に private な `pending_part_headers: Option<ParsedPartHeaders>` を追加した。
+  - `ParsedPartHeaders` は検証済みの `ContentDisposition`、`Option<ContentType>`、その他のヘッダー、`body_start` を保持する。パートヘッダーを一度パースした後、ボディ境界待ちの `Incomplete` ではキャッシュを保持し、次回 `InPart` で `take()` してボディ境界検索だけを再開する。キャッシュ保持中は `\r\n\r\n` の `find_bytes` 自体を実行しない。
+- ボディ境界検索は `max(body_start, boundary_scan_offset)` から再開し、見つからない場合は `inner_delimiter.len() - 1` の overlap を残して `boundary_scan_offset` を更新する。`Incomplete` 以外の戻り値へ進む経路では take 済みのキャッシュを保持しない。Part 返却時は clone せず `ParsedPartHeaders` の各フィールドを Part へ move する。`feed()` は成功・`BufferOverflow` 失敗を問わずキャッシュを破棄しない。
+- ヘッダー探索・パース・必須検証を private な `parse_part_headers` に分離し、キャッシュが `None` のときだけ呼ぶようにした。`drain` 時に `header_scan_offset` を補正する既存の不変条件を維持し、キャッシュ保持中は新たに `drain` しない。
+- `src/multipart.rs` の `#[cfg(test)] mod tests` に、最初の `Incomplete` 後に `parser.buffer` の生ヘッダーを同じバイト長で書き換え（`\r\n\r\n` を `\r\nX\n` に置換し、name / filename / charset / その他ヘッダーも別値に変更）、残りを `feed` して書き換え前のキャッシュ済みヘッダーを持つ Part が返ることを確認するテストを追加した。
+  - このテストは修正前の develop ではヘッダー終端を再探索して `Incomplete` のまま失敗し、修正後に成功することを一時 worktree で確認した。キャッシュが `Incomplete` 時に `Some`、Part 返却後と `InvalidPart` 後に `None` になることも確認する。
+- `tests/test_multipart.rs` の既存 byte-by-byte テストを `Vec<Part>` 比較に強化し、Content-Disposition の name / filename、Content-Type、その他のヘッダー、body の `\r\n\r\n` を含む 2 パートを比較する。2 パート目の各フィールドも直接検証する。1000 行程度のヘッダーを 1 バイトずつ feed する回帰テストを追加した。テストの 1 バイト feed ループは `parse_bulk_parts` / `parse_byte_by_byte_parts` に共通化した。
+- `pbt/tests/prop_multipart.rs::prop_multipart_chunk_split_roundtrip` を `Vec<Part>` 比較に変更し、`file_field` を含めて filename と Content-Type も比較対象にした。
+- 性能チェック: リポジトリ外の criterion で 4 KB ヘッダー + 8 KB ボディを 128 バイトずつ feed する経路を比較した。`multipart_fragmented_1part` は 202.56 µs から約 5.94〜6.02 µs (-97%) になった。単発の `multipart_bulk` は約 +1〜+4%、`multipart_preamble_boundary` は約 +6% だった。
+  - 同じ条件で develop を再計測しても bulk 243.68 ns / preamble 241.89 ns に対して最終コードは約 254〜256 ns で、約 10〜14 ns の増加だった。断片入力の削減幅と比べて小さく、極端な遅延・メモリ増加はないと判断する。ヘッダーの一時保持は `Incomplete` の間だけで、Part 返却時に move する。
+- 検証: `make fmt`、`make clippy`、`make check`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib`、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイル単位の `prek run --files` が成功した。
+- nginx を含む E2E テストはローカルで実行せず、CI で確認する。fuzz は issue の対象外方針に従い、ターゲットを変更していない。
+- review-diff-code を 3 周実施し、各周 2 観点で致命的・重要な指摘は 0 件だった。2 周目の B 観点の初回レビュアーが失敗したため再実行し、最終差分は A/B の追加確認でも致命的・重要な指摘なしだった。
