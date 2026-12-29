@@ -172,7 +172,7 @@
   - @voluntas
 - [FIX] decoder の `Error` の `Display` に生の制御文字が含まれるのを修正する
   - 不正な request line、status line、status code、chunk size の生値をエラーメッセージへ埋め込む際に、制御文字を `\u{1b}` などの可視表現にエスケープする
-  - 引用符とバックスラッシュを除く印字可能な ASCII と日本語 (NFC) はそのまま残し、`Error` の variant と `Display` の枠組みは変更しない
+  - 引用符とバックスラッシュは `\"` / `\\` にエスケープし、それ以外の印字可能な ASCII と日本語 (NFC) はそのまま残す。`Error` の variant と `Display` の枠組みは変更しない
   - @voluntas
 
 ### misc

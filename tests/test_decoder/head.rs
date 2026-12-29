@@ -627,11 +627,11 @@ fn test_request_line_error_display_escapes_control_chars() {
         let display = err.to_string();
         assert_eq!(
             display, expected,
-            "制御文字はエスケープ表記で表示されるはず: input={input:?}"
+            "制御文字はエスケープ表記で表示されるはず: input={input:?} (実装バグ)"
         );
         assert!(
             !display.chars().any(|c| c.is_control()),
-            "Error の Display に生の制御文字が含まれてはならない: input={input:?}"
+            "Error の Display に生の制御文字が含まれてはならない: input={input:?} (実装バグ)"
         );
     }
 }
@@ -671,7 +671,7 @@ fn test_request_line_error_display_keeps_printable_chars() {
         assert_eq!(
             err.to_string(),
             expected,
-            "印字可能な文字の扱いが異なる: input={input:?}"
+            "印字可能な文字の扱いが異なる: input={input:?} (実装バグ)"
         );
     }
 }
@@ -711,11 +711,11 @@ fn test_status_line_error_display_escapes_control_chars() {
         let display = err.to_string();
         assert_eq!(
             display, expected,
-            "制御文字はエスケープ表記で表示されるはず: input={input:?}"
+            "制御文字はエスケープ表記で表示されるはず: input={input:?} (実装バグ)"
         );
         assert!(
             !display.chars().any(|c| c.is_control()),
-            "Error の Display に生の制御文字が含まれてはならない: input={input:?}"
+            "Error の Display に生の制御文字が含まれてはならない: input={input:?} (実装バグ)"
         );
     }
 }
@@ -755,11 +755,11 @@ fn test_status_code_error_display_escapes_control_chars() {
         let display = err.to_string();
         assert_eq!(
             display, expected,
-            "制御文字はエスケープ表記で表示されるはず: input={input:?}"
+            "制御文字はエスケープ表記で表示されるはず: input={input:?} (実装バグ)"
         );
         assert!(
             !display.chars().any(|c| c.is_control()),
-            "Error の Display に生の制御文字が含まれてはならない: input={input:?}"
+            "Error の Display に生の制御文字が含まれてはならない: input={input:?} (実装バグ)"
         );
     }
 }
@@ -792,7 +792,7 @@ fn test_status_line_error_display_keeps_printable_chars() {
         assert_eq!(
             err.to_string(),
             expected,
-            "印字可能な文字の扱いが異なる: input={input:?}"
+            "印字可能な文字の扱いが異なる: input={input:?} (実装バグ)"
         );
     }
 }
@@ -825,7 +825,7 @@ fn test_status_code_error_display_keeps_printable_chars() {
         assert_eq!(
             err.to_string(),
             expected,
-            "印字可能な文字の扱いが異なる: input={input:?}"
+            "印字可能な文字の扱いが異なる: input={input:?} (実装バグ)"
         );
     }
 }

@@ -1,4 +1,5 @@
 //! RFC 9110 / RFC 9112 / RFC 7826 / RFC 3986 のプロトコル要素検証（デコード・エンコード双方で使用）
+//! と、エラーメッセージへ埋め込む未信頼値の表示用エスケープ
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -461,18 +462,18 @@ pub(crate) fn escape_quotes(s: &str) -> String {
 /// 制御文字を可視表現に変換してから埋め込む。
 ///
 /// `char::escape_debug` を文字単位で使い、C0 / C1 制御文字、DEL、行区切り
-/// (`U+2028` / `U+2029`)、引用符 (`"` / `'`)、バックスラッシュ、結合文字や
-/// variation selector など `char::escape_debug` が印字可能と判定しない Unicode を
-/// Rust のエスケープ表記 (`\u{1b}`、`\0`、`\r`、`\n` など) に変換する。
-/// 引用符とバックスラッシュを除く印字可能な ASCII と、日本語 (NFC) などの
-/// `char::escape_debug` が印字可能と判定する Unicode はそのまま残す。
-/// 前後に引用符は付けない。
+/// (`U+2028` / `U+2029`)、結合文字や variation selector など
+/// `char::escape_debug` が印字可能と判定しない Unicode を Rust のエスケープ表記
+/// (`\u{1b}`、`\0`、`\r`、`\n` など) に変換する。印字可能な ASCII のうち
+/// 引用符 (`"` / `'`) とバックスラッシュも `\"` / `\'` / `\\` にエスケープする。
+/// それ以外の印字可能な ASCII と、日本語 (NFC) などの `char::escape_debug` が
+/// 印字可能と判定する Unicode はそのまま残す。前後に引用符は付けない。
 ///
 /// `str::escape_debug` は基底文字に続く結合文字を印字可能として保持するため、
 /// 結合文字を確実にエスケープするには文字単位で `char::escape_debug` を適用する。
 ///
-/// 既存の `escape_quotes` は CTL を SP に置換し C1 を素通しするため、ログに
-/// 制御文字を残さないという本関数の目的には使えない。
+/// 既存の `escape_quotes` は HTAB を除く CTL を SP に置換し C1 を素通しするため、
+/// ログに制御文字を残さないという本関数の目的には使えない。
 pub(crate) fn escape_for_display(input: &str) -> String {
     input.chars().flat_map(char::escape_debug).collect()
 }
@@ -634,7 +635,9 @@ mod tests {
         assert_eq!(escape_for_display("\u{80}\u{9f}"), "\\u{80}\\u{9f}");
         // 行区切りと結合文字はエスケープする
         assert_eq!(escape_for_display("\u{2028}"), "\\u{2028}");
+        assert_eq!(escape_for_display("\u{2029}"), "\\u{2029}");
         assert_eq!(escape_for_display("か\u{3099}"), "か\\u{3099}");
+        assert_eq!(escape_for_display("日\u{fe00}"), "日\\u{fe00}");
     }
 
     #[test]
