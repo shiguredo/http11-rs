@@ -1,7 +1,7 @@
 # ContentRange::unsatisfied の範囲単位検証不足によるヘッダー注入を修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-29
 - Branch: feature/change-content-range-unsatisfied-unit-validation
 - Polished: 2026-12-29
 
@@ -82,3 +82,16 @@ assert_eq!(cr.to_string(), "bytes 0-1/999 */10");
 - issues/closed/0160-fix-content-disposition-unknown-type-injection.md
 - issues/0178-fix-content-coding-other-token-validation.md
 - issues/0167-fix-range-plus-sign.md
+
+## 解決方法
+
+- `src/range.rs` の `ContentRange::unsatisfied` を `Result<Self, RangeError>` に変更し、`is_valid_token(unit)` で範囲単位を検証するようにした。不正な単位は既存の `RangeError::InvalidUnit` を返す。unit の大文字小文字は保持し、`Display`、`unit()`、`is_unsatisfied()`、`complete_length()` の既存挙動は変更していない。
+- `ContentRange::parse` と `ContentRange::new_bytes` のシグネチャと挙動は変更していない。`ContentRange` のフィールドは非公開で、公開構築経路は `parse`、`new_bytes`、`unsatisfied` の 3 つだけであり、`unsatisfied` の検証で不正な単位を持つ `ContentRange` を公開 API から構築できなくなった。
+  `unsatisfied` の doc に `# Errors` と RFC 9110 Section 14.1 / 14.4 / 5.6.2 / 5.5 の根拠、将来の RFC 改訂で規則が変わる可能性を追記した。
+- `tests/test_range.rs` に、空文字列、CR/LF、空白、`/`、`;`、HTAB、NUL、非 ASCII の単位を `RangeError::InvalidUnit` で拒否すること、`bytes`、`items`、`x-custom`、`v1.2`、`*`、`BYTES` を受理し unit の大小文字を保持すること、416 応答で `Response::header` と `encode()` を経由して `Content-Range: x-custom */10` が 1 行出力されることを追加した。
+  `ContentRange::parse` の不正 unit テストも追加した。既存の `ContentRange::unsatisfied` 呼び出し 4 箇所 (tests 1 箇所、PBT 3 箇所) を `Result` 対応に更新した。
+- `CHANGES.md` の `## develop` に `[CHANGE]` と `[FIX]` を追記した。`[CHANGE]` には戻り値の変更、`RangeError::InvalidUnit`、大小文字保持、`?` / `expect` への移行方法、`ContentRange::parse` と `new_bytes` の不変を、`[FIX]` には不正な範囲単位による Content-Range ヘッダー注入修正を記載した。
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --test test_range`、`cargo test -p pbt --test prop_range`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib`、`cargo test -p shiguredo_tokio_http11 --no-run` が成功した。
+  変更ファイル単位の `prek run --files` も成功した。nginx を含む E2E テストは CI で確認する。
+- `/review-diff-code` を 3 周実施し、致命的・重要な指摘は 0 件だった。1 周目と 2 周目の改善提案のうち、doc の RFC 引用と `# Errors` の文意、拒否・受理テストの追加、`ContentRange::parse` の不正 unit テスト、Response 統合テストの 416 化、テストの専用セクション化とコメントを反映した。任意の有効 token を生成する PBT、`unsatisfied` を直接対象にする fuzz、SKILL.md の Result API 一覧への追記は必須でないため見送った。
+- 性能チェック: リポジトリ外の criterion 比較で、ContentRange の parse は約 +2.5% (約 0.75 ns)、display は約 -0.3% だった。parse の実装は変更しておらず、`unsatisfied` の検証追加によるコード配置または測定ノイズと判断する。`unsatisfied` の追加コストは範囲単位の token 走査 1 回のみで、文字列割り当ては従来と同じ 1 回、保持メモリの増加もない。

@@ -41,6 +41,10 @@
   - `DispositionType::Unknown` をパターンマッチしていた利用者は `DispositionTypeToken::as_str()` で文字列を取得する。`DispositionTypeToken::new` は入力した ASCII 大文字を小文字化して保持する
   - `ContentDisposition::parse` の受理挙動と ASCII 小文字化、`Part::new` のシグネチャは変更しない
   - @voluntas
+- [CHANGE] `ContentRange::unsatisfied` の戻り値を `Result<Self, RangeError>` に変更する
+  - unit を RFC 9110 Section 14.1 と Section 5.6.2 の token として検証し、不正な単位は `RangeError::InvalidUnit` を返す。unit の大文字小文字は保持する
+  - 呼び出し側は `?` または `expect` で `Result` を処理する。`ContentRange::parse` と `ContentRange::new_bytes` のシグネチャは変更しない
+  - @voluntas
 - [ADD] QUERY メソッド (RFC 10008) と Accept-Query ヘッダー (RFC 10008 Section 3 / RFC 9651 Structured Fields) のサポートを追加する
   - `Method::QUERY` 定数を追加する (safe, idempotent)
   - `accept_query::AcceptQuery` / `accept_query::MediaRangeItem` / `accept_query::AcceptQueryError` を追加する
@@ -144,6 +148,9 @@
   - @voluntas
 - [FIX] `DispositionType::Unknown` の未検証トークンによる Content-Disposition ヘッダー注入を修正する
   - `Display for DispositionType` と `ContentDisposition::new` 経由の `Display` から CR/LF や `;`、`=` を含む未検証トークンを出力できなくする
+  - @voluntas
+- [FIX] `ContentRange::unsatisfied` の未検証の範囲単位による Content-Range ヘッダー注入を修正する
+  - `ContentRange::unsatisfied` で範囲単位を token として検証し、CR/LF、空白、`/`、空文字列、その他の非 tchar を `RangeError::InvalidUnit` で拒否する
   - @voluntas
 
 ### misc

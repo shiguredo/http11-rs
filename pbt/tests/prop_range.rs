@@ -566,7 +566,8 @@ fn prop_content_range_is_unsatisfied() -> noprop::TestResult {
         );
 
         // 満たせない場合
-        let cr_unsatisfied = ContentRange::unsatisfied("bytes", total);
+        let cr_unsatisfied = ContentRange::unsatisfied("bytes", total)
+            .expect("有効な範囲単位の構築は成功するはず (実装バグ)");
         assert!(
             cr_unsatisfied.is_unsatisfied(),
             "満たせない範囲は is_unsatisfied() が true になること",
@@ -591,7 +592,8 @@ fn prop_content_range_unsatisfied() -> noprop::TestResult {
 
     runner.run(256, |ctx| {
         let total = noprop::sample_u64_in(ctx, 100..10000);
-        let cr = ContentRange::unsatisfied("bytes", total);
+        let cr = ContentRange::unsatisfied("bytes", total)
+            .expect("有効な範囲単位の構築は成功するはず (実装バグ)");
 
         assert_eq!(cr.unit(), "bytes", "単位が bytes であること");
         assert!(cr.start().is_none(), "開始位置がないこと");
@@ -623,7 +625,8 @@ fn prop_content_range_unsatisfied_display_roundtrip() -> noprop::TestResult {
 
     runner.run(256, |ctx| {
         let total = noprop::sample_u64_in(ctx, 100..10000);
-        let cr = ContentRange::unsatisfied("bytes", total);
+        let cr = ContentRange::unsatisfied("bytes", total)
+            .expect("有効な範囲単位の構築は成功するはず (実装バグ)");
         let displayed = cr.to_string();
         let reparsed =
             ContentRange::parse(&displayed).expect("Range のパースは成功するはず (実装バグ)");
