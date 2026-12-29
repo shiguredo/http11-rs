@@ -407,23 +407,50 @@ impl MultipartParser {
                 continue;
             }
             let (name, value) = line.split_once(':').ok_or(MultipartError::InvalidHeader)?;
-            let name = trim_ows(name);
             let value = trim_ows(value);
 
-            // MIME part ヘッダーも HTTP の field-name / field-value と
-            // 同じ文字集合で検証し、不正な名前や制御文字を拒否する。
-            if !is_valid_header_name(name) || !is_valid_field_value(value) {
+            // field-name は RFC 9110 Section 5.6.2 の token として検証する。HTTP の
+            // field-name 検証と同じ token に揃えるためであり、RFC 5322 Section 3.6.8 の
+            // ftext より厳しい意図的な制限である。field-value も RFC 9110 Section 5.5 の
+            // 文字集合で検証し、不正な名前や制御文字を拒否する。
+            // RFC 5322 Section 2.2 / 3.6.8 は field-name の直後に `:` を置き、
+            // field-name に SP / HTAB を含めない。本パーサーは folding (Section 2.2.3) を
+            // unfolded 形式へ展開する処理を実装せず、行頭 WSP の行を独立ヘッダーとして
+            // 受理しない。折り返しヘッダーを別フィールドと誤解釈するのを避けるためである。
+            // RFC 5322 Section 4 は obsolete syntax の受理を MUST とするが、本パーサーは
+            // Section 4.2 の obs-FWS と Section 4.5.8 の colon 前の空白を意図的に受理しない。
+            // 本実装は本リリース時点の RFC 5322 / RFC 9110 に基づく。将来の RFC 改訂や
+            // erratum で規則が変更される可能性がある。
+            if !is_valid_header_name(name) {
+                return Err(MultipartError::InvalidHeader);
+            }
+            if !is_valid_field_value(value) {
                 return Err(MultipartError::InvalidHeader);
             }
 
             if name.eq_ignore_ascii_case("Content-Disposition") {
+                // Content-Disposition は単一値として公開する。重複行を先勝ち・後勝ちで
+                // 解釈すると受信者ごとに結果が変わるため、同じ値の重複も拒否する。
+                if content_disposition.is_some() {
+                    return Err(MultipartError::InvalidHeader);
+                }
                 content_disposition = Some(
                     ContentDisposition::parse(value).map_err(|_| MultipartError::InvalidHeader)?,
                 );
             } else if name.eq_ignore_ascii_case("Content-Type") {
+                // Content-Type も単一値として公開する。大文字小文字を無視した同名行の
+                // 重複を拒否する。
+                if content_type.is_some() {
+                    return Err(MultipartError::InvalidHeader);
+                }
                 content_type =
                     Some(ContentType::parse(value).map_err(|_| MultipartError::InvalidHeader)?);
             } else {
+                // その他のパートヘッダーは同名の重複も出現順に保持する。RFC 7578
+                // Section 4.8 は Content-Type / Content-Disposition / 限定的に認められる
+                // Content-Transfer-Encoding 以外のヘッダーを無視することを MUST とするが、
+                // Part::headers が全出現を返す既存の公開挙動を維持し、無視の判断は
+                // 呼び出し側に委ねる。
                 headers.push((name.to_string(), value.to_string()));
             }
         }

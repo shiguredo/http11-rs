@@ -145,6 +145,9 @@ let encoder = ResponseEncoder::with_compressor(MyCompressor::new());
   - 上限はデコーダーごとに変更可能
 - 既知の制限事項
   - obs-text の非 UTF-8 バイト列はヘッダー値として拒否
+  - multipart のパートヘッダーは folding (行頭 SP / HTAB の継続行) を展開せず拒否し、field-name と colon の間の空白も拒否する (RFC 5322 Section 2.2.3 の folding と Section 4.5.8 の obsolete syntax を受理しない意図的な厳格化)
+  - multipart の field-name は RFC 9110 Section 5.6.2 の token として検証し、RFC 5322 Section 3.6.8 の ftext では許容される一部の文字を拒否する
+  - multipart の Content-Type / Content-Disposition / 限定的に認められる Content-Transfer-Encoding 以外のパートヘッダーも `Part::headers` に保持して公開する (RFC 7578 Section 4.8 の MUST ignore との既知の差分)。`MultipartBuilder` は `Part::headers` をそのまま再出力する
 
 ## Tokio 統合ライブラリ
 

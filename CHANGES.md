@@ -156,6 +156,10 @@
   - パートヘッダー終端を検出してパースした後、ボディ境界待ちの `Incomplete` の間はパース済みヘッダーを保持し、ヘッダー終端の再探索と再パースを行わない
   - ボディ境界検索はキャッシュ済みの `body_start` と既存の `boundary_scan_offset` から再開する。Part 返却時はキャッシュ済みヘッダーを Part へ move し、`next_part()` が `Incomplete` 以外の戻り値を返す経路ではキャッシュを保持したままにしない
   - @voluntas
+- [FIX] multipart のパートヘッダーで重複した Content-Disposition / Content-Type と行頭空白を受理するのを修正する
+  - 各パートの Content-Disposition / Content-Type は大文字小文字を無視して同名行の重複を検出し、`MultipartError::InvalidHeader` で拒否する
+  - field-name の前後 OWS を除去せず token として検証し、パートヘッダー先頭および folding 継続行の SP / HTAB と colon 前の空白を拒否する
+  - @voluntas
 
 ### misc
 
