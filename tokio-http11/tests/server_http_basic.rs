@@ -113,6 +113,26 @@ async fn head_root_returns_no_body() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn head_body_none_does_not_add_content_length() {
+    ensure_curl();
+    let server = spawn_http_server().await;
+
+    let out = run_curl(["-sS", "-I", &server.http_url("/head-no-content-length")]).await;
+    assert_eq!(out.status, 0, "curl 実行が失敗: stderr={}", out.stderr);
+
+    let headers = out.stdout_string();
+    assert!(
+        headers.starts_with("HTTP/1.1 200"),
+        "ヘッダーが想定外: {headers}"
+    );
+    assert_eq!(
+        find_header(&headers, "Content-Length"),
+        None,
+        "HEAD の body=None 応答に Content-Length が付与された: {headers}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn post_echo_returns_request_body() {
     ensure_curl();
     let server = spawn_http_server().await;

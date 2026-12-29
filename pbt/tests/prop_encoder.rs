@@ -1,9 +1,9 @@
 //! エンコーダーのプロパティテスト
 
 use shiguredo_http11::{
-    EncodeError, HeaderName, Method, Request, RequestEncoder, Response, ResponseEncoder,
-    StatusCode, encode_chunk, encode_chunks, encode_request, encode_request_headers,
-    encode_response, encode_response_headers,
+    BodyKind, EncodeError, HeaderName, Method, Request, RequestEncoder, Response, ResponseDecoder,
+    ResponseEncoder, StatusCode, encode_chunk, encode_chunks, encode_request,
+    encode_request_headers, encode_response, encode_response_headers,
 };
 use std::cell::Cell;
 
@@ -349,6 +349,95 @@ fn prop_encode_response_basic() -> noprop::TestResult {
         runner.stats().rejected_cases,
         0,
         "ジェネレータが valid-by-construction であること\n{runner}"
+    );
+    Ok(())
+}
+
+/// body=None のレスポンスはボディを許すステータスで Content-Length: 0 を自動付与する
+#[test]
+fn prop_encode_response_body_none_framing() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("HTTP11_PBT_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+    let saw_205 = Cell::new(0usize);
+    let saw_content_length = Cell::new(0usize);
+    let saw_no_content_length = Cell::new(0usize);
+
+    runner.run(256, |ctx| {
+        // 既存の status_code ジェネレータは 205 を含まないため、205 を含む明示的な集合を使う。
+        let status = noprop::sample_choice(ctx, &[100u16, 101, 200, 204, 205, 304, 400, 500]);
+        let res = Response::new(status, "OK").expect("エンコードは成功するはず (実装バグ)");
+        let via_free = encode_response(&res).expect("エンコードは成功するはず (実装バグ)");
+        let via_method = res.encode().expect("エンコードは成功するはず (実装バグ)");
+
+        // body=None は CL/TE なしなので、1xx / 204 / 304 以外では Content-Length: 0 が
+        // 自動付与され、ヘッダー終端で終わる (ボディは出力されない)。
+        let status_has_body = !((100..200).contains(&status) || status == 204 || status == 304);
+        let expected = if status_has_body {
+            format!("HTTP/1.1 {status} OK\r\nContent-Length: 0\r\n\r\n")
+        } else {
+            format!("HTTP/1.1 {status} OK\r\n\r\n")
+        };
+        assert_eq!(
+            via_free,
+            expected.as_bytes(),
+            "ステータス {status}: body=None のフレーミングが期待と異なる"
+        );
+        assert_eq!(
+            via_method, via_free,
+            "ステータス {status}: Response::encode は encode_response と同じ出力になるはず"
+        );
+
+        // close-delimited にならないことを直接確認するため、デコーダーのボディ種別も見る
+        let mut decoder = ResponseDecoder::new();
+        decoder
+            .feed(&via_free)
+            .expect("デコードは成功するはず (実装バグ)");
+        let (_head, body_kind) = decoder
+            .decode_headers()
+            .expect("デコードは成功するはず (実装バグ)")
+            .expect("ヘッダーが揃っているはず (実装バグ)");
+        if status_has_body {
+            assert!(
+                matches!(body_kind, BodyKind::ContentLength(0)),
+                "ステータス {status}: body=None は ContentLength(0) になるはず: {body_kind:?}"
+            );
+        } else {
+            assert!(
+                matches!(body_kind, BodyKind::None),
+                "ステータス {status}: ボディなしステータスは BodyKind::None になるはず: {body_kind:?}"
+            );
+        }
+
+        if status == 205 {
+            saw_205.set(saw_205.get() + 1);
+        }
+        if status_has_body {
+            saw_content_length.set(saw_content_length.get() + 1);
+        } else {
+            saw_no_content_length.set(saw_no_content_length.get() + 1);
+        }
+        Ok(())
+    })?;
+
+    // 205 と Content-Length 自動付与有無の両方を検証したことを確認する
+    assert!(
+        saw_205.get() > 0,
+        "205 のケースが一度も生成されていない\n{runner}"
+    );
+    assert!(
+        saw_content_length.get() > 0,
+        "Content-Length: 0 を自動付与するステータスのケースが一度も生成されていない\n{runner}"
+    );
+    assert!(
+        saw_no_content_length.get() > 0,
+        "Content-Length を自動付与しないステータスのケースが一度も生成されていない\n{runner}"
+    );
+
+    // ジェネレータは valid-by-construction であり、ケース棄却が発生しないことの検証
+    assert_eq!(
+        runner.stats().rejected_cases,
+        0,
+        "ジェネレータは valid-by-construction であること\n{runner}"
     );
     Ok(())
 }

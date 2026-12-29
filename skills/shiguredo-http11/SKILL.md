@@ -79,7 +79,26 @@ let bytes = response.encode()?;
 - デコーダーは CONNECT リクエストでヘッダーのみと `Content-Length: 0` を受理する。RFC 9112 Section 6.3 item 5 の受信者向け例外として同一値の複数 Content-Length ヘッダー行とカンマ区切り `0, 0` も受理し、Transfer-Encoding と 0 以外の Content-Length を拒否する。重複 Content-Length の受理は送信側 (エンコーダー) が RFC 9110 Section 5.3 に従って拒否するのと非対称だが意図的である
 - HTTP/1.1 のレスポンスでは chunked 以外の Transfer-Encoding を close-delimited として扱い、body を生のまま送る。1xx / 204 は Transfer-Encoding と Content-Length を拒否し、205 は非空ボディと Transfer-Encoding を拒否する
 - 空の reason phrase は `Response::new` / `Response::with_version` で許容する
-- HEAD 応答で body を送らない場合は `omit_body(true)` を使う。1xx / 204 / 304 の body はエンコーダーが自動的に抑止する
+- レスポンスの `body=None` は `encode_response` / `Response::encode` で、ボディを許すステータス (1xx / 204 / 304 以外。205 を含む) かつ Content-Length / Transfer-Encoding なし、
+  `omit_body(true)` でない場合に `Content-Length: 0` を自動付与する。`body=None` は「ボディを送る意図がない」のまま維持され、`body_bytes()` では `Some(vec![])` と区別できるが、
+  ボディを許すステータスのワイヤ上はどちらも `Content-Length: 0` になる
+- `encode_response_headers` / `Response::encode_headers` は Content-Length を自動付与しない。`body=None` 200 でも Content-Length を付与しない点が `encode_response` と異なる。既存の Content-Length は `encode_response` と同じ検証を受ける (1xx / 204 の禁止、205 の 0 以外の禁止と 304 の例外を含む)
+- 205 は RFC 9110 Section 15.3.6 で content 生成が禁止されており、既存実装は Content-Length を 0 に限定する。
+  Content-Length / Transfer-Encoding がなく `omit_body(true)` でない `body=None` では、205 でも `Content-Length: 0` を自動付与する。
+  1xx / 204 / 304 は自動付与しない (1xx / 204 は Content-Length 禁止、304 は手動 Content-Length を仮想的な 200 応答の表現長として受理する)
+- `omit_body(true)` は body が `None` または `Some(vec![])` のとき Content-Length の自動付与と chunked 終端チャンク出力を抑止し、既存の Content-Length の保持と手動設定を許可する。
+  body が非空なら Content-Length は body 長から自動付与される。1xx / 204 / 205 / 304 の既存の禁止・制限は優先される
+- HEAD 応答で body を送らない場合は `omit_body(true)` を使う。1xx / 204 / 304 の body はエンコーダーが自動的に抑止する。
+  HEAD 応答をデコードして再エンコードする場合は呼び出し側が常に `omit_body(true)` を設定する。
+  未設定時の挙動は次のとおり (1xx / 204 / 205 / 304 の既存の検証と制限は優先される)。
+  Content-Length / Transfer-Encoding がなければボディを許すステータス (1xx / 204 / 304 以外。205 を含む) では `Content-Length: 0` を自動付与し、1xx / 204 / 304 では付与しない。
+  既存の Content-Length N は 1xx / 204 なら `ForbiddenContentLength`、205 なら前後の OWS を除いた値が `0` なら受理・それ以外は `ForbiddenContentLength`、304 なら ABNF / 重複ヘッダー行の検証のみで受理する。
+  それ以外のボディを許すステータスで N != 0 の場合は `ContentLengthMismatch` になる。
+  Transfer-Encoding は 1xx / 204 / 205 なら `ForbiddenTransferEncoding`、304 なら終端チャンクを出力せず、それ以外のボディを許すステータスでは chunked なら終端チャンクを出力する (chunked 以外は close-delimited のまま body を出力しない)。
+  `omit_body(true)` なら chunked 終端チャンク出力を抑止し、body が空なら Content-Length の自動付与も抑止し、body が非空なら body 長から自動付与する。
+  ボディを許すステータスと 304 では既存の Content-Length を保持でき、手動で表現長を設定できる (1xx / 204 / 205 / 304 の既存の禁止・制限は優先される)
+- CONNECT 2xx 応答は RFC 9110 Section 9.3.6 により Transfer-Encoding / Content-Length を送信できない。
+  再エンコードでは `encode_response_headers` を使うか、body が空 (`None` または `Some(vec![])`) の場合は `omit_body(true)` で自動付与を避け、呼び出し側が両ヘッダーを持たないことを保証する
 
 ### 共通の型
 

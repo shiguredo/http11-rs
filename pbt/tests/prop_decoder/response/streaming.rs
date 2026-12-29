@@ -256,9 +256,9 @@ fn prop_multiple_responses_same_decoder() -> noprop::TestResult {
         let mut decoder = ResponseDecoder::new();
 
         for code in &status_codes {
-            // body == None だと status_has_body 系コード (200/300/...) で
-            // close-delimited になり decode() が EOF 待ちになるため、
-            // 明示的に空ボディを指定して Content-Length: 0 を確保する。
+            // body=Some(vec![]) を指定して Content-Length: 0 を明示する経路を検証する。
+            // body=None でも encode_response がボディを許すステータス (1xx / 204 / 304 以外) で
+            // Content-Length: 0 を自動付与するため close-delimited にはならない。
             // 1xx/204/304 では status_has_body=false により Content-Length は付かないが、
             // body=Some(vec![]) でもエンコーダーは body バイトを出力しないため問題ない。
             let response = Response::new(*code, "OK")
@@ -368,8 +368,9 @@ fn prop_decode_multiple_responses_keep_alive() -> noprop::TestResult {
         let mut decoder = ResponseDecoder::new();
 
         // 全レスポンスを一度にバッファに入れる
-        // body == None だと status_has_body 系コードで close-delimited になるため、
-        // 明示的に空ボディを指定する。
+        // body=Some(vec![]) を指定して Content-Length: 0 を明示する経路を検証する。
+        // body=None でもボディを許すステータスでは encode_response が Content-Length: 0 を
+        // 自動付与するため close-delimited にはならない。
         let mut all_data = Vec::new();
         for code in &status_codes {
             let response = Response::new(*code, "OK")

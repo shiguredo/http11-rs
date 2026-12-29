@@ -342,16 +342,16 @@ fn prop_response_roundtrip() -> noprop::TestResult {
             (100..200).contains(&status) || status == 204 || status == 205 || status == 304;
 
         if status_forbids_body {
-            // 205 は status_has_body=true かつボディ禁止のため、
-            // close-delimited を避けるには Content-Length: 0 を明示する必要がある。
+            // 205 は body=None でも encode_response が Content-Length: 0 を自動付与するが、
+            // body=Some(vec![]) を明示的に設定する経路も検証する。
             // 1xx/204/304 は status_has_body=false なので body 設定不要。
             body_forbidden_seen.set(body_forbidden_seen.get() + 1);
             if status == 205 {
                 response = response.body(Vec::new());
             }
         } else {
-            // body=None のままだと close-delimited になるため、空でも明示的に
-            // body() を呼んで Content-Length: 0 を付与する。
+            // body=None でも encode_response が Content-Length: 0 を自動付与するようになったが、
+            // body=Some(data) を設定して Content-Length 経路も検証する。
             body_allowed_seen.set(body_allowed_seen.get() + 1);
             response = response.body(body_data.clone());
         }

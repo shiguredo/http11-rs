@@ -100,9 +100,9 @@ pub enum EncodeError {
     /// RFC 9112 Section 6.2: 送信者は Transfer-Encoding を含むメッセージに
     /// Content-Length を含めてはならない (MUST NOT)
     ConflictingTransferEncodingAndContentLength,
-    /// 1xx / 204 レスポンスで Transfer-Encoding が設定されている
-    /// RFC 9112 Section 6.1: サーバーは 1xx または 204 レスポンスに
-    /// Transfer-Encoding を含めてはならない (MUST NOT)
+    /// 1xx / 204 / 205 レスポンスで Transfer-Encoding が設定されている
+    /// 1xx / 204 は RFC 9112 Section 6.1 で Transfer-Encoding を含めてはならない (MUST NOT)。
+    /// 205 は RFC 9110 Section 15.3.6 の content 禁止に基づく本実装の制約として拒否する
     ForbiddenTransferEncoding {
         /// 対象レスポンスのステータスコード
         status_code: u16,
@@ -180,9 +180,10 @@ pub enum EncodeError {
     /// 本実装は本リリース時点の RFC 9110 Section 5.3 / 8.6 / 9.3.6 に基づく。将来の
     /// RFC 改訂や erratum で規則が変更される可能性がある。
     ConnectRequestWithContent,
-    /// 1xx / 204 レスポンスで Content-Length が設定されている
-    /// RFC 9110 Section 8.6: サーバーは 1xx または 204 レスポンスに
-    /// Content-Length を含めてはならない (MUST NOT)
+    /// 1xx / 204 / 205 レスポンスで Content-Length が拒否されている
+    /// 1xx / 204 は RFC 9110 Section 8.6 で Content-Length を含めてはならない (MUST NOT)。
+    /// 205 は RFC 9110 Section 15.3.6 の content 禁止に基づく本実装の制約として、
+    /// 0 以外の Content-Length を拒否する
     ForbiddenContentLength {
         /// 対象レスポンスのステータスコード
         status_code: u16,
@@ -255,11 +256,18 @@ impl fmt::Display for EncodeError {
                 )
             }
             EncodeError::ForbiddenTransferEncoding { status_code } => {
-                write!(
-                    f,
-                    "Transfer-Encoding not allowed for {} response (RFC 9112 Section 6.1)",
-                    status_code
-                )
+                if *status_code == 205 {
+                    write!(
+                        f,
+                        "Transfer-Encoding not allowed for 205 response (RFC 9110 Section 15.3.6 content prohibition; implementation restriction)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Transfer-Encoding not allowed for {} response (RFC 9112 Section 6.1)",
+                        status_code
+                    )
+                }
             }
             EncodeError::InvalidMethod { method } => {
                 write!(f, "invalid method: {:?}", method)
@@ -308,11 +316,18 @@ impl fmt::Display for EncodeError {
                 )
             }
             EncodeError::ForbiddenContentLength { status_code } => {
-                write!(
-                    f,
-                    "Content-Length not allowed for {} response (RFC 9110 Section 8.6)",
-                    status_code
-                )
+                if *status_code == 205 {
+                    write!(
+                        f,
+                        "Content-Length other than 0 not allowed for 205 response (RFC 9110 Section 15.3.6 content prohibition; implementation restriction)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Content-Length not allowed for {} response (RFC 9110 Section 8.6)",
+                        status_code
+                    )
+                }
             }
             EncodeError::ContentLengthMismatch {
                 header_value,
