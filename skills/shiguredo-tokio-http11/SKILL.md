@@ -106,7 +106,7 @@ serve_http(listener, AppHandler, shutdown_signal(), config).await?;
   - `encoding_header()` は `x-gzip` などを正規化する
   - 対応するエンコーディングがない場合は `EncodingChoice::NotAcceptable` になる。406 を返すかはハンドラー側で決める
 - HTTP-date の整形には `server::date::format_http_date(timestamp)` を使う。値は Unix 時刻の秒
-- HEAD リクエストへの応答でボディを送らない場合は、`Response::omit_body(true)` を使う
+- HEAD リクエストへの応答では、サーバーが `omit_body(true)` を自動設定してボディ送信を抑止する。`body=None` の HEAD 応答では `Content-Length` を自動付与しないため、GET と同じヘッダーを返す場合はハンドラーが `Content-Length` を設定する
 
 ## リバースプロキシ
 

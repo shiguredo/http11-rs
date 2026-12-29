@@ -13,26 +13,49 @@ use alloc::vec::Vec;
 /// HTTP レスポンス
 ///
 /// `body` フィールドは「ボディなし」と「明示的な空ボディ」を区別する。
-/// - `None`: ボディを送る意図がない (`Content-Length` を自動付与しない)
-/// - `Some(vec![])`: 明示的に空ボディ (`Content-Length: 0` を自動付与)
-/// - `Some(data)`: 通常のボディ (`Content-Length: N` を自動付与)
+/// - `None`: ボディを送る意図がない。`encode_response` ではボディを許すステータス
+///   (1xx / 204 / 304 以外。205 を含む) で、Content-Length と Transfer-Encoding がなく、
+///   `omit_body(true)` でない場合に `Content-Length: 0` を自動付与する
+///   (`body_bytes()` では `Some(vec![])` と区別できるが、ボディを許すステータスのワイヤ上は
+///   どちらも `Content-Length: 0` になる)
+/// - `Some(vec![])`: 明示的に空ボディ。`encode_response` では `None` と同じ条件で
+///   `Content-Length: 0` を自動付与する (1xx / 204 / 304 と `omit_body(true)` では付与しない。
+///   条件は `encode_response` の doc を参照する)
+/// - `Some(data)`: 通常のボディ。`encode_response` では Content-Length と Transfer-Encoding が
+///   なく、ボディを許すステータス (1xx / 204 / 304 以外) なら `omit_body(true)` でも body 長から
+///   `Content-Length: N` を自動付与する。205 の非空ボディは `ForbiddenBodyFor205` になる
+///
+/// `encode_response_headers` は Content-Length を自動付与しない。ヘッダーとボディを
+/// 別に送る用途では `body=None` 200 でも Content-Length を付与しない。既存の Content-Length は
+/// `encode_response` と同じ検証を受ける (1xx / 204 の禁止、205 の 0 以外の禁止と
+/// 304 の例外を含む。詳細は `encode_response` の doc を参照する)。
 ///
 /// `omit_body` は body の有無とは直交する。HEAD レスポンスのように
 /// メッセージボディを送らない場合に使う
 /// (RFC 9110 Section 9.3.2 / RFC 9110 Section 6.4.1)。
 /// `Content-Length` は表現長として残す。
 ///
+/// HEAD 応答をデコードして再エンコードする場合は、呼び出し側が常に
+/// `omit_body(true)` を設定する。設定しない場合、ボディを許すステータス
+/// (1xx / 204 / 304 以外。205 を含む) では Content-Length / Transfer-Encoding に応じて
+/// `Content-Length: 0` の自動付与、`ContentLengthMismatch`、chunked の終端チャンク出力が
+/// 起きる。1xx / 204 / 205 / 304 の既存の検証と制限は優先される。
+/// CONNECT への 2xx 応答は RFC 9110 Section 9.3.6 により Transfer-Encoding と
+/// Content-Length を含めてはならないため、再エンコードでは `encode_response_headers` を
+/// 使うか、body が空 (`None` または `Some(vec![])`) の場合は `omit_body(true)` を使って
+/// 自動付与を避け、両ヘッダーを持たないことを保証する。
+///
 /// 注: 1xx/204/304 はエンコーダーが自動的にボディを抑止するため
 /// `omit_body` の設定は不要。
 /// 注: 304 は 1xx/204 と異なり Transfer-Encoding / Content-Length ヘッダーの
-/// 設定が拒否されないが、ボディ送出自体は抑止される (encoder.rs の
-/// `response_status_has_body` が false を返す)。
+/// 設定が拒否されないが、ボディ送出自体は抑止される (条件は `encode_response` の doc を
+/// 参照する)。
 /// 304 の Content-Length はエンコード時に ABNF 検証と重複ヘッダー行の検証が行われる
 /// (RFC 9110 Section 8.6 / Section 5.3)。ボディ長との一致検証は行われない
 /// (RFC 9112 Section 6.3 item 1)。
-/// 本実装は本リリース時点の RFC 9110 Section 8.6 / Section 5.3 と
-/// RFC 9112 Section 6.3 item 1 に基づく。将来の RFC 改訂や erratum で規則が
-/// 変更される可能性がある。
+/// 本実装は本リリース時点の RFC 9110 Section 5.3 / 8.6 / 9.3.2 / 9.3.6 / 15.3.6 と
+/// RFC 9112 Section 6.1 / 6.3 item 1 に基づく。将来の RFC 改訂や erratum で規則が
+/// 変更される可能性がある。詳細は `encode_response` の doc を参照する。
 /// また encoder 側への移譲が検討されており、将来撤去される可能性がある。
 ///
 /// 全フィールドは非公開で、構築時バリデーション付きの `new` / `with_version` /
@@ -250,11 +273,16 @@ impl Response {
     ///
     /// `body` に非空データが設定されている場合、Content-Length は
     /// body 長から自動付与される (ただしボディ実体は送信されない)。
-    /// `body: Some(vec![])` の場合は Content-Length の自動付与も抑止される
-    /// (encoder.rs `should_auto_emit_content_length_for_response` 参照)。
+    /// `body: Some(vec![])` の場合は Content-Length の自動付与も抑止される。
     /// `body: None` の場合は Content-Length の自動付与も抑止される。
     /// 任意の Content-Length を指定したい場合は、本メソッド呼び出し後に
     /// `header("Content-Length", value)?` で手動設定する。
+    /// HEAD 応答をデコードして再エンコードする場合は常に本メソッドを true で呼ぶ。
+    /// `body=None` のまま `omit_body(false)` で再エンコードすると、ボディを許すステータスでは
+    /// Content-Length / Transfer-Encoding に応じて `Content-Length: 0` の自動付与、
+    /// `ContentLengthMismatch`、chunked の終端チャンク出力が起きる。
+    /// 1xx / 204 / 205 / 304 の既存の検証と制限は優先される。
+    /// 詳細は `encode_response` の doc を参照する。
     pub fn omit_body(mut self, omit: bool) -> Self {
         self.omit_body = omit;
         self
@@ -283,8 +311,13 @@ impl Response {
 
     /// ボディを設定 (ビルダーパターン)
     ///
-    /// 空 `Vec` を渡した場合は「明示的な空ボディ」として扱われ、
-    /// エンコード時に `Content-Length: 0` が自動付与される。
+    /// 空 `Vec` を渡した場合は「明示的な空ボディ」として扱われ、`encode_response` では
+    /// ボディを許すステータスで Content-Length と Transfer-Encoding がなく
+    /// `omit_body(true)` でない場合に `Content-Length: 0` が自動付与される
+    /// (1xx / 204 / 304 と `omit_body(true)` では付与しない)。
+    /// `body=None` でも `encode_response` はボディを許すステータスで Content-Length と
+    /// Transfer-Encoding がなく `omit_body(true)` でない場合に `Content-Length: 0` を
+    /// 自動付与するため、`body=None` と `Some(vec![])` のワイヤ上の区別はなくなる。
     pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
         self.body = Some(body.into());
         self
@@ -296,9 +329,13 @@ impl Response {
     /// ボディを取り消す場合に使用する。
     ///
     /// 注: `omit_body(true)` (ボディ送信抑止) とは異なる操作である。
-    /// `without_body()` は body フィールド自体を None にする (Content-Length 自動付与なし)。
-    /// `omit_body(true)` は body は保持したままメッセージボディの送信のみ抑止する
-    /// (HEAD レスポンスで Content-Length を残しつつボディを送らない用途)。
+    /// `without_body()` は body フィールド自体を None にする。`encode_response` では
+    /// ボディを許すステータスで Content-Length と Transfer-Encoding がなく
+    /// `omit_body(true)` でない場合に `Content-Length: 0` を自動付与するため、
+    /// `body=None` と `Some(vec![])` のワイヤ上の区別はなくなる。
+    /// `omit_body(true)` は body は保持したままメッセージボディの送信のみ抑止する。
+    /// 自動付与の条件と既存 Content-Length の検証は `encode_response` の doc を参照する。
+    /// HEAD レスポンスで Content-Length を残しつつボディを送らない用途に使う。
     pub fn without_body(mut self) -> Self {
         self.body = None;
         self
@@ -366,8 +403,13 @@ impl Response {
 
     /// ボディを設定 (mutator)
     ///
-    /// 空 `Vec` を渡した場合は「明示的な空ボディ」として扱われ、
-    /// エンコード時に `Content-Length: 0` が自動付与される。
+    /// 空 `Vec` を渡した場合は「明示的な空ボディ」として扱われ、`encode_response` では
+    /// ボディを許すステータスで Content-Length と Transfer-Encoding がなく
+    /// `omit_body(true)` でない場合に `Content-Length: 0` が自動付与される
+    /// (1xx / 204 / 304 と `omit_body(true)` では付与しない)。
+    /// `body` を `None` に戻す場合は `clear_body()` を使う。`body=None` でも
+    /// `encode_response` はボディを許すステータスで Content-Length と Transfer-Encoding がなく
+    /// `omit_body(true)` でない場合に `Content-Length: 0` を自動付与する。
     pub fn set_body(&mut self, body: impl Into<Vec<u8>>) -> &mut Self {
         self.body = Some(body.into());
         self
@@ -375,8 +417,11 @@ impl Response {
 
     /// ボディを削除 (mutator)
     ///
-    /// `body` を `None` に設定する。明示的に空ボディ (`Content-Length: 0`) を
-    /// 設定したい場合は `set_body(Vec::new())` を使うこと。
+    /// `body` を `None` に設定する。`body_bytes()` では `None` になり、明示的な空ボディ
+    /// `Some(vec![])` とは区別される。
+    /// ただし `encode_response` では、ボディを許すステータスで Content-Length と
+    /// Transfer-Encoding がなく `omit_body(true)` でない場合に `Content-Length: 0` を
+    /// 自動付与するため、ボディを許すステータスのワイヤ上では `set_body(Vec::new())` と同じ出力になる。
     pub fn clear_body(&mut self) -> &mut Self {
         self.body = None;
         self
@@ -390,6 +435,9 @@ impl Response {
     /// (HEAD レスポンスで Content-Length を送信できる根拠は RFC 9110 Section 8.6:
     /// MUST NOT send Content-Length unless its field value equals the decimal number
     /// of octets that would have been sent in the content if the same request had used GET)。
+    /// 本フラグを true にすると、メッセージボディの送信と chunked 終端チャンク出力を
+    /// 抑止する。body が空 (`None` または `Some(vec![])`) のときは Content-Length の
+    /// 自動付与も抑止する。
     pub fn set_omit_body(&mut self, omit: bool) -> &mut Self {
         self.omit_body = omit;
         self

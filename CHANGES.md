@@ -30,6 +30,11 @@
   - 2026.4.0 で `determine_body_kind` の判定順序の変更により None になっていた挙動を、RFC 9110 Section 9.3.6 の "Any 2xx" と RFC 9112 Section 6.3 item 2 に合わせて Tunnel に戻す
   - CONNECT + 204 で `decode()` はトンネルモードエラーになり、ストリーミング API の `is_tunnel()` / `take_remaining()` を使う契約になる
   - @voluntas
+- [CHANGE] レスポンスの `body=None` を `encode_response` でエンコードしたとき、ボディを許すステータスで `Content-Length: 0` を自動付与する
+  - 対象は 1xx / 204 / 304 以外のステータスで、Content-Length と Transfer-Encoding がなく、`omit_body(true)` でもない場合
+  - `body=None` と `Some(vec![])` のワイヤ上の区別がなくなる。`encode_response_headers` は変更しない
+  - HEAD 応答を直接エンコードする場合は呼び出し側が `omit_body(true)` を設定する必要がある。`shiguredo_tokio_http11` server は HEAD 応答で `omit_body(true)` を自動設定する。body=None の CONNECT 2xx 応答では `omit_body(true)` または `encode_response_headers` で Content-Length の自動付与を避け、Transfer-Encoding / Content-Length ヘッダーを持たないことを保証する必要がある
+  - @voluntas
 - [ADD] QUERY メソッド (RFC 10008) と Accept-Query ヘッダー (RFC 10008 Section 3 / RFC 9651 Structured Fields) のサポートを追加する
   - `Method::QUERY` 定数を追加する (safe, idempotent)
   - `accept_query::AcceptQuery` / `accept_query::MediaRangeItem` / `accept_query::AcceptQueryError` を追加する
@@ -119,6 +124,13 @@
 - [FIX] 送信側で同一値の Content-Length を重複行として出力しないよう修正する
   - `validate_content_length_headers` が値の一致・不一致を問わず Content-Length ヘッダー行の重複を `DuplicateContentLength` で拒否する
   - リクエストとレスポンスの 4 関数すべてに適用し、CONNECT の重複行チェックを共通検証に統合する
+  - @voluntas
+- [FIX] `body=None` のレスポンス (ボディを許すステータス) が close-delimited になるのを修正する
+  - Content-Length と Transfer-Encoding がなく `omit_body(true)` でもない場合、ボディを許すステータスで `Content-Length: 0` を自動付与し、keep-alive を維持できるようにする
+  - 205 は RFC 9110 Section 15.3.6 の content 禁止と既存の Content-Length 0 制限に合わせて `Content-Length: 0` を付与する。1xx / 204 / 304 と `omit_body(true)` では自動付与しない
+  - 既存の `body=None` 応答 (200 などのボディを許すステータス) を close-delimited として使っていた場合は、`encode_response_headers` を Content-Length / Transfer-Encoding なしで使うか、HTTP/1.1 かつ 205 以外では `Transfer-Encoding` に chunked 以外の coding を明示し、呼び出し側が接続を close する
+  - ボディを許すステータスで Content-Length を明示すると length-delimited に変わる。`body=None` のまま `omit_body(false)` で 0 以外を指定すると、304 は受理、1xx / 204 / 205 は `ForbiddenContentLength`、それ以外は `ContentLengthMismatch` になる (表現長として送る場合は body 長と一致させるか `omit_body(true)` を使う)
+  - `shiguredo_tokio_http11` server は HEAD 応答で `omit_body(true)` を自動設定し、ハンドラーが `body=None` を返しても `Content-Length: 0` を付与しない
   - @voluntas
 
 ### misc

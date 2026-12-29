@@ -245,6 +245,35 @@ fn test_encode_response_headers_ignores_body() {
     assert!(!encoded_str.contains("hello world"));
 }
 
+/// encode_response_headers / Response::encode_headers は 200 body=None で Content-Length を自動付与しない
+#[test]
+fn test_encode_response_headers_body_none_does_not_add_content_length() {
+    // encode_response_headers は Content-Length を自動付与しない点が
+    // encode_response の body=None 自動 Content-Length: 0 付与と異なる
+    let res = Response::with_status(StatusCode::OK);
+    for (label, encoded) in [
+        (
+            "encode_response_headers",
+            encode_response_headers(&res).expect("エンコードは成功するはず (実装バグ)"),
+        ),
+        (
+            "Response::encode_headers",
+            res.encode_headers()
+                .expect("エンコードは成功するはず (実装バグ)"),
+        ),
+    ] {
+        let encoded_str = String::from_utf8_lossy(&encoded);
+        assert!(
+            !encoded_str.contains("Content-Length"),
+            "{label}: body=None 200 で Content-Length を自動付与しないはず: {encoded_str}"
+        );
+        assert!(
+            encoded_str.ends_with("\r\n\r\n"),
+            "{label}: ヘッダー終端で終わるはず: {encoded_str}"
+        );
+    }
+}
+
 /// encode_request_headers で Content-Length が 1*DIGIT でない場合はエラー
 #[test]
 fn test_encode_request_headers_content_length_not_digit() {
@@ -379,6 +408,34 @@ fn test_encode_response_205_empty_body_ok() {
     let res = Response::with_status(StatusCode::RESET_CONTENT);
     let result = encode_response(&res);
     assert!(result.is_ok());
+}
+
+/// 205 body=None + omit_body(true) では Content-Length を自動付与しない
+#[test]
+fn test_encode_response_205_body_none_omit_body_does_not_add_content_length() {
+    // 205 は RFC 9110 Section 15.3.6 の content 禁止と既存の Content-Length 0 制限に従うが、
+    // omit_body(true) かつ body=None の場合は Content-Length の自動付与を抑止する
+    let res = Response::with_status(StatusCode::RESET_CONTENT).omit_body(true);
+    for (label, encoded) in [
+        (
+            "encode_response",
+            encode_response(&res).expect("エンコードは成功するはず (実装バグ)"),
+        ),
+        (
+            "Response::encode",
+            res.encode().expect("エンコードは成功するはず (実装バグ)"),
+        ),
+    ] {
+        let encoded_str = String::from_utf8_lossy(&encoded);
+        assert!(
+            !encoded_str.contains("Content-Length"),
+            "{label}: 205 body=None + omit_body(true) で Content-Length を自動付与しないはず: {encoded_str}"
+        );
+        assert!(
+            encoded_str.ends_with("\r\n\r\n"),
+            "{label}: ヘッダー終端で終わるはず: {encoded_str}"
+        );
+    }
 }
 
 #[test]
@@ -754,10 +811,59 @@ fn test_encode_request_content_length_mismatch() {
 #[test]
 fn test_encode_response_omit_body_without_content_length_does_not_add_header() {
     // omit_body: true かつ body が空の場合、自動で Content-Length を追加しない
+    // エンコーダーはリクエストメソッドを持たないため、CONNECT 2xx 相当の
+    // Response::with_status(StatusCode::OK).omit_body(true) の経路も本テストでカバーする。
+    // ResponseDecoder は CONNECT 2xx を BodyKind::Tunnel にし decode() がエラーになるため、
+    // デコード済みの CONNECT 2xx Response を公開 API から再エンコードするテストは作れない。
     let res = Response::with_status(StatusCode::OK).omit_body(true);
     let encoded = encode_response(&res).expect("エンコードは成功するはず (実装バグ)");
     let encoded_str = String::from_utf8_lossy(&encoded);
     assert!(!encoded_str.contains("Content-Length"));
+}
+
+/// Content-Length 付き HEAD 応答のデコード再エンコード
+#[test]
+fn test_encode_response_head_with_content_length_requires_omit_body() {
+    // HEAD 応答の Content-Length は GET 相当の表現長 (RFC 9110 Section 8.6)。
+    // デコーダーは HEAD 応答のボディを受信しないため Response.body は None になる。
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
+    let mut decoder = ResponseDecoder::new();
+    decoder.set_request_method("HEAD");
+    decoder
+        .feed(raw)
+        .expect("デコードは成功するはず (実装バグ)");
+    let res = decoder
+        .decode()
+        .expect("デコードは成功するはず (実装バグ)")
+        .expect("レスポンスが完了しているはず (実装バグ)");
+    assert!(
+        res.body_bytes().is_none(),
+        "HEAD 応答の body は None のはず"
+    );
+    assert_eq!(res.get_header("Content-Length"), Some("100"));
+
+    // omit_body(true) で再エンコードすると表現長 100 を保持し、ボディを出力しない
+    let res_omitted = res.clone().omit_body(true);
+    let encoded = res_omitted
+        .encode()
+        .expect("エンコードは成功するはず (実装バグ)");
+    let encoded_str = String::from_utf8_lossy(&encoded);
+    assert!(encoded_str.contains("Content-Length: 100\r\n"));
+    assert!(encoded.ends_with(b"\r\n\r\n"));
+
+    // omit_body(false) のまま再エンコードすると body=None の長さ 0 と Content-Length 100 の
+    // 一致検証で ContentLengthMismatch になる
+    let result = encode_response(&res);
+    assert!(
+        matches!(
+            result,
+            Err(EncodeError::ContentLengthMismatch {
+                header_value: 100,
+                body_length: 0,
+            })
+        ),
+        "HEAD 応答を omit_body なしで再エンコードすると ContentLengthMismatch になるはず: {result:?}"
+    );
 }
 
 #[test]
@@ -788,6 +894,35 @@ fn test_encode_response_omit_body_does_not_encode_body() {
     assert!(encoded_str.contains("Content-Length: 5\r\n"));
     assert!(encoded_str.ends_with("\r\n\r\n"));
     assert!(!encoded_str.ends_with("hello"));
+}
+
+#[test]
+fn test_encode_response_omit_body_with_non_empty_body_auto_content_length() {
+    // omit_body(true) でも body が非空なら body 長から Content-Length を自動付与する。
+    // ボディ実体は送信しない。
+    let res = Response::with_status(StatusCode::OK)
+        .body(b"hello".to_vec())
+        .omit_body(true);
+    for (label, encoded) in [
+        (
+            "encode_response",
+            encode_response(&res).expect("エンコードは成功するはず (実装バグ)"),
+        ),
+        (
+            "Response::encode",
+            res.encode().expect("エンコードは成功するはず (実装バグ)"),
+        ),
+    ] {
+        let encoded_str = String::from_utf8_lossy(&encoded);
+        assert!(
+            encoded_str.contains("Content-Length: 5\r\n"),
+            "{label}: omit_body(true) でも非空 body 長から Content-Length を自動付与するはず: {encoded_str}"
+        );
+        assert!(
+            encoded.ends_with(b"\r\n\r\n"),
+            "{label}: ボディを出力せずヘッダー終端で終わるはず: {encoded_str}"
+        );
+    }
 }
 
 #[test]
@@ -1015,7 +1150,7 @@ fn test_encode_response_205_with_non_empty_body_error() {
 #[test]
 fn test_encode_response_omit_body_with_explicit_empty_body_does_not_add_content_length() {
     // omit_body=true かつ body=Some(vec![]) のケースで Content-Length を自動付与しない
-    // (encoder の (omit_body, body_len) == (true, Some(0)) 分岐を固定)
+    // (encoder の omit_body=true かつ空ボディの判定を固定)
     let res = Response::with_status(StatusCode::OK)
         .body(Vec::new())
         .omit_body(true);
@@ -1023,6 +1158,41 @@ fn test_encode_response_omit_body_with_explicit_empty_body_does_not_add_content_
     let s = String::from_utf8_lossy(&encoded);
     assert!(!s.contains("Content-Length"));
     assert!(s.ends_with("\r\n\r\n"));
+}
+
+#[test]
+fn test_encode_error_205_display() {
+    // 205 の Transfer-Encoding / Content-Length 拒否は RFC 9110 Section 15.3.6 に基づく
+    let te = EncodeError::ForbiddenTransferEncoding { status_code: 205 }.to_string();
+    assert!(
+        te.contains("RFC 9110 Section 15.3.6"),
+        "205 の Transfer-Encoding エラー表示が想定外: {te}"
+    );
+    let cl = EncodeError::ForbiddenContentLength { status_code: 205 }.to_string();
+    assert!(
+        cl.contains("RFC 9110 Section 15.3.6"),
+        "205 の Content-Length エラー表示が想定外: {cl}"
+    );
+    assert!(
+        !te.contains("RFC 9112 Section 6.1"),
+        "205 の Transfer-Encoding エラー表示に旧帰属が残っている: {te}"
+    );
+    assert!(
+        !cl.contains("RFC 9110 Section 8.6"),
+        "205 の Content-Length エラー表示に旧帰属が残っている: {cl}"
+    );
+
+    // 1xx / 204 の既存の帰属は維持する
+    let te_204 = EncodeError::ForbiddenTransferEncoding { status_code: 204 }.to_string();
+    assert!(
+        te_204.contains("RFC 9112 Section 6.1"),
+        "204 の Transfer-Encoding エラー表示が想定外: {te_204}"
+    );
+    let cl_204 = EncodeError::ForbiddenContentLength { status_code: 204 }.to_string();
+    assert!(
+        cl_204.contains("RFC 9110 Section 8.6"),
+        "204 の Content-Length エラー表示が想定外: {cl_204}"
+    );
 }
 
 #[test]

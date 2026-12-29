@@ -89,17 +89,27 @@ fn response_status_has_body(status_code: u16) -> bool {
 }
 
 /// `encode_response` で Content-Length を自動付与するか判定
+///
+/// ボディを許すステータス (1xx / 204 / 304 以外。205 を含む) で、Content-Length と
+/// Transfer-Encoding がなく、次のいずれかに該当する場合に true を返す:
+/// - `omit_body(false)` の場合。`body=None` でも `Content-Length: 0` を自動付与し、
+///   Content-Length も Transfer-Encoding もない応答が close-delimited になるのを避ける
+///   (RFC 9110 Section 8.6 / RFC 9112 Section 6.3 item 8)
+/// - `body` が `Some(非空)` の場合。`omit_body(true)` でも body 長から自動付与する
+///
+/// 逆に `omit_body(true)` かつ body が `None` または `Some(vec![])` の場合は false を
+/// 返す (HEAD 応答で表現長を手動設定する経路に配慮する)。
+/// `encode_response_headers` は本判定を使わず Content-Length を自動付与しない。
+///
+/// 本実装は本リリース時点の RFC 9110 Section 8.6 と RFC 9112 Section 6.3 item 8 に
+/// 基づく。将来の RFC 改訂や erratum で規則が変更される可能性がある。
 fn should_auto_emit_content_length_for_response(response: &Response) -> bool {
     let status_has_body = response_status_has_body(response.status_code());
     let body_len = response.body_bytes().map(<[u8]>::len);
     status_has_body
         && !response.has_header("Content-Length")
         && !response.has_header("Transfer-Encoding")
-        && match (response.is_body_omitted(), body_len) {
-            (_, None) => false,
-            (true, Some(0)) => false,
-            (_, Some(_)) => true,
-        }
+        && (!response.is_body_omitted() || body_len.is_some_and(|len| len > 0))
 }
 
 /// `encode_request` の出力容量を `checked_add` で見積もる
@@ -888,22 +898,73 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>, EncodeError> {
 ///
 /// # Transfer-Encoding
 ///
-/// `Transfer-Encoding: chunked` が指定されている場合、body の有無に関わらず
-/// chunked フレーミング (終端チャンクを含む) でエンコードする。
-/// chunked 以外の Transfer-Encoding が指定されている場合、body は
-/// close-delimited として生のまま送られるため、呼び出し側がレスポンス後に
-/// 接続を close する責務を持つ。
+/// 1xx / 204 / 304 と `omit_body(true)` ではボディを送信しないため、body も終端チャンクも
+/// 出力しない。Transfer-Encoding は 1xx / 204 では RFC 9112 Section 6.1 により禁止され、
+/// 205 では RFC 9110 Section 15.3.6 の content 禁止に基づく既存実装の制約として拒否する。
+/// それ以外の経路では、`Transfer-Encoding: chunked` が指定されていれば body の有無に
+/// 関わらず chunked フレーミング (終端チャンクを含む) でエンコードし、chunked 以外の
+/// Transfer-Encoding なら body を close-delimited として生のまま送る。chunked 以外の
+/// Transfer-Encoding では呼び出し側がレスポンス後に接続を close する責務を持つ。
 /// Transfer-Encoding ヘッダーは HTTP/1.1 完全一致以外の version では拒否する
 /// (RFC 9112 Section 6.1)。
 /// 1xx / 204 / 空ボディの 205 の禁止は version 検査より先に判定し、
 /// 205 の非空ボディは `ForbiddenBodyFor205` が先行する。
 ///
+/// # Content-Length の自動付与
+///
+/// Content-Length と Transfer-Encoding がなく、ボディを許すステータス
+/// (1xx / 204 / 304 以外。205 を含む) で `omit_body(true)` でない場合、
+/// `body=None` でも `Content-Length: 0` を自動付与する (RFC 9110 Section 8.6 の SHOULD)。
+/// `body=None` は「ボディを送る意図がない」のまま維持されるが、ボディを許すステータスの
+/// ワイヤ上では `body=Some(vec![])` と同じ `Content-Length: 0` になる。
+/// 1xx / 204 / 304 は Content-Length を自動付与しない。205 は content 禁止
+/// (RFC 9110 Section 15.3.6) と既存実装の Content-Length 0 制限に合わせて
+/// `Content-Length: 0` を付与する。
+/// `omit_body(true)` かつ body が `None` または `Some(vec![])` の場合は自動付与しない。
+/// `body=Some(非空)` なら `omit_body(true)` でも body 長から自動付与する。
+///
+/// # HEAD 応答の再エンコード
+///
+/// エンコーダーはリクエストメソッドの情報を持たないため、HEAD 応答をデコードして
+/// 再エンコードする場合は呼び出し側が常に `omit_body(true)` を設定する。
+/// `omit_body(true)` を設定しない場合、Content-Length / Transfer-Encoding の有無と
+/// ステータスによって次のように変わる (1xx / 204 / 205 / 304 の既存の検証と制限は優先される):
+/// - Content-Length も Transfer-Encoding もない場合、1xx / 204 / 304 では
+///   `Content-Length` を自動付与しない。それ以外のボディを許すステータス (205 を含む) では
+///   `Content-Length: 0` を自動付与する。HEAD 応答の Content-Length は GET 相当の
+///   表現長でなければならない (RFC 9110 Section 8.6) ため、表現長が 0 でない場合は誤りになる。
+/// - 既存の Content-Length N がある場合、1xx / 204 では `ForbiddenContentLength`、
+///   205 では前後の OWS を除いた値が `0` なら受理・それ以外は `ForbiddenContentLength`、304 では
+///   ABNF 検証と重複ヘッダー行の検証のみで受理する。それ以外のボディを許すステータスでは、
+///   N = 0 なら一致検証を通過し、N != 0 なら `omit_body(false)` の一致検証で
+///   `ContentLengthMismatch` になる。
+/// - Transfer-Encoding がある場合、1xx / 204 / 205 では `ForbiddenTransferEncoding`、
+///   304 ではボディを送信しないため終端チャンクを出力しない。
+///   それ以外のボディを許すステータスでは chunked なら終端チャンクを出力し、
+///   chunked 以外なら close-delimited のまま body を出力しない。
+///
+/// `omit_body(true)` を設定した場合は chunked 終端チャンク出力を抑止し、body が空
+/// (`None` または `Some(vec![])`) なら Content-Length の自動付与も抑止し、body が非空なら
+/// body 長から自動付与する。ボディを許すステータスと 304 では既存の Content-Length を
+/// 保持または手動設定できる。1xx / 204 では Content-Length が禁止、205 の非空ボディは
+/// `ForbiddenBodyFor205`、205 では前後の OWS を除いた Content-Length が `0` の場合のみ許可、205 の Transfer-Encoding は
+/// 禁止のままである。
+///
 /// # CONNECT 2xx レスポンスについて
 ///
-/// RFC 9112 Section 6.1 / RFC 9110 Section 8.6 により、CONNECT リクエストへの
-/// 2xx レスポンスには Transfer-Encoding / Content-Length を含めてはならない (MUST NOT)。
+/// RFC 9110 Section 9.3.6 により、CONNECT リクエストへの 2xx レスポンスには
+/// Transfer-Encoding / Content-Length を含めてはならない (MUST NOT)。
+/// Content-Length については Section 8.6、Transfer-Encoding については
+/// RFC 9112 Section 6.1 にも同趣旨の規定がある。
 /// しかし、エンコーダーはリクエストメソッドの情報を持たないため、この制約は
-/// 呼び出し側アプリケーションの責務とする。
+/// 呼び出し側アプリケーションの責務とする。CONNECT 2xx の `body=None` レスポンスを
+/// 再エンコードする場合は、呼び出し側が `omit_body(true)` または
+/// `encode_response_headers` で Content-Length の自動付与を避け、
+/// Transfer-Encoding / Content-Length ヘッダーを持たないことを保証する。
+///
+/// 本実装は本リリース時点の RFC 9110 Section 8.6 / 9.3.6 / 15.3.6 と
+/// RFC 9112 Section 6.1 / 6.3 に基づく。将来の RFC 改訂や erratum で規則が
+/// 変更される可能性がある。
 pub fn encode_response(response: &Response) -> Result<Vec<u8>, EncodeError> {
     // フィールドバリデーション
     validate_response_fields(response)?;
@@ -942,7 +1003,11 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>, EncodeError> {
         if response.has_header("Transfer-Encoding") {
             return Err(EncodeError::ForbiddenTransferEncoding { status_code: 205 });
         }
-        // RFC 9110 Section 8.6: 205 の Content-Length は 0 のみ許可
+        // RFC 9110 Section 15.3.6: 205 は content を生成してはならない。
+        // 既存実装は 205 の Content-Length を 0 に限定する
+        // (RFC 9110 Section 8.6 に 205 固有の Content-Length 制約はない)。
+        // 本実装は本リリース時点の RFC 9110 Section 15.3.6 に基づく。
+        // 将来の RFC 改訂や erratum で規則が変更される可能性がある。
         // OWS は SP / HTAB のみ (RFC 9110 Section 5.6.3) なので trim_ows を使う。
         // str::trim() は NBSP (U+00A0) 等の Unicode 空白も除去するため、
         // 防御層の一貫性を確保する目的で trim_ows に統一する。
@@ -982,13 +1047,9 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>, EncodeError> {
     }
 
     // Content-Length 自動付与
-    // RFC 9112: keep-alive を維持するために Content-Length または Transfer-Encoding が必要
-    // 1xx/204/304 はボディがないため Content-Length を追加しない
-    // 205 は RFC 9110 Section 15.3.6 でボディ生成禁止だが、受信者のメッセージ長決定規則のため
-    // body が Some(vec![]) なら Content-Length: 0 を付与する (close-delimited にならないようにする)
-    // body == None ならボディ長を表現できないため自動付与しない
-    // omit_body: true かつ body が空 (None または Some(vec![])) の場合も自動付与しない
-    // (HEAD レスポンスで表現長が不明なケースに配慮)
+    // body=None でもボディを許すステータスでは Content-Length: 0 を付与し、
+    // 1xx / 204 / 304 と omit_body(true) + 空ボディでは付与しない
+    // (詳細は `should_auto_emit_content_length_for_response` の doc を参照する)。
     // 容量見積もりと判定ロジックを統一するため、`should_auto_emit_content_length_for_response`
     // を介して判定する (条件がずれると過小確保で再確保が発生する)
     if should_auto_emit_content_length_for_response(response) {
@@ -1044,6 +1105,11 @@ impl Response {
     /// 構築時バリデーションで弾かれる構文上の不正値を含まない Response でも、
     /// 意味論的な RFC 違反 (Content-Length 不一致、1xx/204 への Transfer-Encoding 等)
     /// は encode 時に検出され `Err` を返す。
+    ///
+    /// `body=None` のレスポンスでは、ボディを許すステータスかつ Content-Length /
+    /// Transfer-Encoding なし、`omit_body(true)` でない場合に `Content-Length: 0` を
+    /// 自動付与する。詳細と HEAD / CONNECT 2xx の再エンコード注意は `encode_response` の
+    /// doc を参照。
     ///
     /// RFC 9112 Section 6.1: 1xx / 204 レスポンスに Transfer-Encoding を含めてはならない
     /// RFC 9112 Section 6.2: Transfer-Encoding と Content-Length は同時に送信してはならない
@@ -1232,15 +1298,28 @@ pub fn encode_request_headers(request: &Request) -> Result<Vec<u8>, EncodeError>
 /// RFC 9112 Section 6.2: Transfer-Encoding と Content-Length は同時に送信してはならない
 /// Transfer-Encoding ヘッダーは HTTP/1.1 完全一致以外の version では拒否する
 /// (RFC 9112 Section 6.1)。
-/// 1xx / 204 / 205 の禁止は version 検査より先に判定する。205 はボディを見ないため
-/// `ForbiddenTransferEncoding` になる。
+/// 1xx / 204 / 205 の禁止は version 検査より先に判定する。1xx / 204 は RFC 9112 Section 6.1、
+/// 205 は RFC 9110 Section 15.3.6 の content 禁止に基づく本実装の制約として
+/// Transfer-Encoding を拒否する。205 はボディを見ないため `ForbiddenTransferEncoding` になる。
+///
+/// 本関数は Content-Length を自動付与しない。`body=None` 200 でも Content-Length を
+/// 付与しない点が `encode_response` の `body=None` 自動付与と異なる。
+/// 既存の Content-Length は `encode_response` と同じ検証を受ける (1xx / 204 の禁止、
+/// 205 の 0 以外の禁止と 304 の例外を含む。詳細は `encode_response` の doc を参照する)。
 ///
 /// # CONNECT 2xx レスポンスについて
 ///
-/// RFC 9112 Section 6.1 / RFC 9110 Section 8.6 により、CONNECT リクエストへの
-/// 2xx レスポンスには Transfer-Encoding / Content-Length を含めてはならない (MUST NOT)。
-/// しかし、エンコーダーはリクエストメソッドの情報を持たないため、この制約は
-/// 呼び出し側アプリケーションの責務とする。
+/// RFC 9110 Section 9.3.6 により、CONNECT リクエストへの 2xx レスポンスには
+/// Transfer-Encoding / Content-Length を含めてはならない (MUST NOT)。
+/// Content-Length については Section 8.6、Transfer-Encoding については
+/// RFC 9112 Section 6.1 にも同趣旨の規定がある。
+/// 本関数は Content-Length を自動付与しないが、既存の Transfer-Encoding /
+/// Content-Length ヘッダーはそのまま出力するため、呼び出し側が両方を持たないことを
+/// 保証する。
+///
+/// 本実装は本リリース時点の RFC 9110 Section 8.6 / 9.3.6 / 15.3.6 と
+/// RFC 9112 Section 6.1 / 6.3 に基づく。将来の RFC 改訂や erratum で規則が
+/// 変更される可能性がある。
 pub fn encode_response_headers(response: &Response) -> Result<Vec<u8>, EncodeError> {
     // フィールドバリデーション
     validate_response_fields(response)?;
@@ -1270,12 +1349,17 @@ pub fn encode_response_headers(response: &Response) -> Result<Vec<u8>, EncodeErr
         });
     }
 
-    // RFC 9110 Section 15.3.6: 205 Reset Content の Transfer-Encoding 禁止
+    // 205 は RFC 9110 Section 15.3.6 の content 禁止に基づく既存実装の制約として
+    // Transfer-Encoding を拒否する (RFC 9112 Section 6.1 の禁止対象は 1xx / 204 と CONNECT 2xx)。
     if response.status_code() == 205 && response.has_header("Transfer-Encoding") {
         return Err(EncodeError::ForbiddenTransferEncoding { status_code: 205 });
     }
 
-    // RFC 9110 Section 8.6: 205 の Content-Length は 0 のみ許可
+    // RFC 9110 Section 15.3.6: 205 は content を生成してはならない。
+    // 既存実装は 205 の Content-Length を 0 に限定する
+    // (RFC 9110 Section 8.6 に 205 固有の Content-Length 制約はない)。
+    // 本実装は本リリース時点の RFC 9110 Section 15.3.6 に基づく。
+    // 将来の RFC 改訂や erratum で規則が変更される可能性がある。
     // OWS は SP / HTAB のみ (RFC 9110 Section 5.6.3) なので trim_ows を使う。
     // str::trim() は NBSP (U+00A0) 等の Unicode 空白も除去するため、
     // 防御層の一貫性を確保する目的で trim_ows に統一する。
@@ -1335,6 +1419,8 @@ impl Response {
     /// ヘッダーのみをエンコード (Chunked Transfer Encoding 用)
     ///
     /// RFC 違反のヘッダー組み合わせがある場合は encode 時に検出され `Err` を返す。
+    /// Content-Length は自動付与しない。詳細は `encode_response_headers` の doc を
+    /// 参照する。
     ///
     /// RFC 9112 Section 6.1: 1xx / 204 レスポンスに Transfer-Encoding を含めてはならない
     /// RFC 9112 Section 6.2: Transfer-Encoding と Content-Length は同時に送信してはならない
@@ -1648,6 +1734,16 @@ mod capacity_tests {
     fn test_response_capacity_no_body_status() {
         // 1xx / 204 / 304 は body を含めない
         for &code in &[100u16, 204, 304] {
+            let res = Response::new(code, "Reason").expect("エンコードは成功するはず (実装バグ)");
+            assert_response_capacity_sufficient(&res);
+        }
+    }
+
+    #[test]
+    fn test_response_capacity_body_none_auto_content_length() {
+        // body=None でもボディを許すステータス (205 を含む) では Content-Length: 0 を
+        // 自動付与するため、その分の容量を見積もる
+        for &code in &[200u16, 205, 400, 500] {
             let res = Response::new(code, "Reason").expect("エンコードは成功するはず (実装バグ)");
             assert_response_capacity_sufficient(&res);
         }

@@ -83,7 +83,12 @@ impl ServerConfig {
 ///
 /// 実装側は受け取った [`Request`] から [`Response`] を返す。
 /// 接続の Keep-Alive、`Connection: close` の付与、ボディのストリーミング、
-/// `Expect: 100-continue` の処理はサーバー側が担当する。
+/// `Expect: 100-continue` の処理、HEAD 応答のボディ送信抑止はサーバー側が担当する。
+/// HEAD 応答では、サーバーがレスポンスの `omit_body` を true にしてボディ送信を抑止する。
+/// ハンドラーは GET 相当の表現長を `Content-Length` として設定できる。
+/// `body=None` の HEAD 応答では `Content-Length` を自動付与しないため、GET と同じ
+/// ヘッダーを返したい場合はハンドラーが `Content-Length` を明示する。body が非空なら
+/// body 長から `Content-Length` を自動付与する。
 pub trait Handler: Send + Sync + 'static {
     /// リクエストを処理してレスポンスを返す
     fn handle(&self, request: Request) -> impl Future<Output = Result<Response, Error>> + Send;
@@ -372,6 +377,13 @@ impl StreamingState {
     }
 }
 
+/// HEAD リクエストへの応答ではメッセージボディを送信しないよう omit_body を設定する
+fn set_omit_body_for_head(response: &mut Response, is_head: bool) {
+    if is_head {
+        response.set_omit_body(true);
+    }
+}
+
 /// 1 リクエストを処理し、Keep-Alive を継続するかどうかを返す
 async fn serve_request<H>(
     state: &mut StreamingState,
@@ -441,8 +453,10 @@ where
 
     let should_keep_alive =
         request.is_keep_alive() && conn_state.request_count < conn_state.max_requests;
+    let is_head = request.method() == "HEAD";
 
     let mut response = handler.handle(request).await?;
+    set_omit_body_for_head(&mut response, is_head);
     if !should_keep_alive || shutting_down {
         response.set_header("Connection", "close")?;
     }
@@ -596,5 +610,38 @@ mod tests {
             .header("Expect", "100-continue")
             .expect("Expect の設定は成功するはず (実装バグ)");
         assert_eq!(expect_action(&head), ExpectAction::None);
+    }
+
+    #[test]
+    fn test_head_response_omits_body() {
+        // HEAD 応答の Content-Length は GET 相当の表現長を保持し、ボディは送信しない
+        let mut response = Response::with_status(StatusCode::OK)
+            .header("Content-Length", "5")
+            .expect("Content-Length の設定は成功するはず (実装バグ)")
+            .body(b"hello".to_vec());
+        set_omit_body_for_head(&mut response, true);
+        let encoded = response
+            .encode()
+            .expect("エンコードは成功するはず (実装バグ)");
+        assert!(String::from_utf8_lossy(&encoded).contains("Content-Length: 5\r\n"));
+        assert!(encoded.ends_with(b"\r\n\r\n"));
+
+        // body=None の HEAD 応答では Content-Length: 0 を自動付与しない
+        let mut response = Response::with_status(StatusCode::OK);
+        set_omit_body_for_head(&mut response, true);
+        let encoded = response
+            .encode()
+            .expect("エンコードは成功するはず (実装バグ)");
+        assert!(!String::from_utf8_lossy(&encoded).contains("Content-Length"));
+    }
+
+    #[test]
+    fn test_non_head_response_keeps_body() {
+        let mut response = Response::with_status(StatusCode::OK).body(b"hello".to_vec());
+        set_omit_body_for_head(&mut response, false);
+        let encoded = response
+            .encode()
+            .expect("エンコードは成功するはず (実装バグ)");
+        assert!(encoded.ends_with(b"hello"));
     }
 }

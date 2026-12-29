@@ -49,6 +49,7 @@ impl Handler for AppHandler {
             .unwrap_or(0);
 
         let body = format!("Hello, {}!\n", request.uri());
+        // HEAD 応答のボディ送信抑止はサーバーが行う。
         let response = Response::with_status(StatusCode::OK)
             .header("Date", format_http_date(now))?
             .header("Content-Length", body.len().to_string())?
@@ -57,8 +58,7 @@ impl Handler for AppHandler {
                 "Server",
                 concat!("shiguredo_http11/", env!("CARGO_PKG_VERSION")),
             )?
-            .body(body)
-            .omit_body(request.method() == "HEAD");
+            .body(body);
         Ok(response)
     }
 }

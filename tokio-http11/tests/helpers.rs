@@ -285,6 +285,7 @@ impl io::Write for SharedWriter {
 ///
 /// サンプルサーバーが提供していた HTML / JSON / echo エンドポイントと
 /// 圧縮コンテンツネゴシエーションを、サーバーライブラリのテスト用に再現する。
+/// HEAD 応答の Content-Length 非付与を確認する `/head-no-content-length` も提供する。
 struct TestApp;
 
 impl Handler for TestApp {
@@ -302,7 +303,8 @@ fn build_response(request: &Request) -> Result<Response, EncodeError> {
     // RFC 9110 準拠の Date ヘッダー (IMF-fixdate 形式)
     let date = format_http_date(now);
 
-    // RFC 9110 Section 9.3.2: HEAD レスポンスは GET と同じヘッダーを返すがボディは送信しない
+    // RFC 9110 Section 9.3.2: HEAD レスポンスは通常 GET と同じヘッダーを返すが、
+    // Content-Length 等を省略する場合がある。ボディは送信しない。
     // RFC 9110 Section 9.1: メソッドトークンは case-sensitive。
     let is_head = request.method() == "HEAD";
 
@@ -347,7 +349,6 @@ fn build_response(request: &Request) -> Result<Response, EncodeError> {
                 "text/html; charset=utf-8",
                 body_content.as_bytes(),
                 &date,
-                is_head,
                 encoding,
             )?
         }
@@ -361,9 +362,20 @@ fn build_response(request: &Request) -> Result<Response, EncodeError> {
                 "application/json",
                 body_content.as_bytes(),
                 &date,
-                is_head,
                 encoding,
             )?
+        }
+        "/head-no-content-length" => {
+            // HEAD 応答で Content-Length を自動付与しないことを検証する。
+            // GET では固定の本文を返す。
+            let response = Response::with_status(StatusCode::OK)
+                .header("Date", &date)?
+                .header("Content-Type", "text/plain; charset=utf-8")?;
+            if is_head {
+                response
+            } else {
+                response.body(b"head-body".to_vec())
+            }
         }
         "/echo" => {
             // HEAD リクエストの /echo は空のボディで Content-Length: 0 を返す
@@ -373,8 +385,7 @@ fn build_response(request: &Request) -> Result<Response, EncodeError> {
                     .header("Date", &date)?
                     .header("Content-Type", "text/plain; charset=utf-8")?
                     .header("Content-Length", "0")?
-                    .header("Server", "shiguredo_http11/0.1.0")?
-                    .omit_body(true);
+                    .header("Server", "shiguredo_http11/0.1.0")?;
                 return Ok(head_response);
             }
 
@@ -405,7 +416,6 @@ fn build_response(request: &Request) -> Result<Response, EncodeError> {
                 "text/plain; charset=utf-8",
                 body.as_bytes(),
                 &date,
-                false,
                 encoding,
             )?
         }
@@ -416,7 +426,6 @@ fn build_response(request: &Request) -> Result<Response, EncodeError> {
                 "text/plain",
                 body_content.as_bytes(),
                 &date,
-                is_head,
                 encoding,
             )?
         }
@@ -431,7 +440,6 @@ fn build_compressed_response(
     content_type: &str,
     body: &[u8],
     date: &str,
-    is_head: bool,
     encoding: Option<&str>,
 ) -> Result<Response, EncodeError> {
     // 圧縮を試みる
@@ -462,7 +470,7 @@ fn build_compressed_response(
         response = response.header("Content-Encoding", enc)?;
     }
 
-    Ok(response.body(final_body).omit_body(is_head))
+    Ok(response.body(final_body))
 }
 
 /// 起動済みサーバーへのハンドル
