@@ -256,17 +256,20 @@ pub struct MultipartParser {
     header_scan_offset: usize,
     /// boundary 検索 (`first_delimiter` / `inner_delimiter`) の再開位置 (絶対オフセット)
     ///
-    /// `find_bytes` で境界が見つからず `Incomplete` を返す前に「次回はどこから
-    /// 再開するか」を覚えておくためのフィールド。Sans I/O で feed が複数回に
-    /// 分かれた場合、毎回 `&self.buffer[self.pos..]` 全体を再走査すると O(N²·M)
-    /// になり、`max_buffer_size` 範囲内でも攻撃者が CPU を浪費させる経路を
-    /// 生む。本フィールドにより断片入力時の再走査を haystack 末尾から
-    /// `needle.len() - 1` 分の overlap のみに抑え、検索コストを線形化する。
+    /// 境界が見つからず `Incomplete` を返すときは haystack 末尾から
+    /// `needle.len() - 1` バイトの overlap を残した位置を保存する。`InPart` の
+    /// ボディ境界検索では `body_start` 以上に揃える。Initial で行頭の境界候補を
+    /// 見つけたが直後が未到着のときは、その候補位置を保存して次回同じ候補から
+    /// 再開する。パートを切り出して状態遷移するときは `pos` を保存する。
+    ///
+    /// Sans I/O で feed が複数回に分かれた場合、毎回 `&self.buffer[self.pos..]` 全体を
+    /// 再走査すると O(N²·M) になり、`max_buffer_size` 範囲内でも攻撃者が CPU を
+    /// 浪費させる経路を生む。本フィールドにより、境界が見つからない場合の再走査を
+    /// 末尾の overlap のみに抑え、境界候補の直後判定待ちでは同じ候補だけを再判定する。
     ///
     /// 検索開始位置は、`Initial` では `max(self.pos, self.boundary_scan_offset)`、
     /// `InPart` のボディ境界検索では `max(body_start, self.boundary_scan_offset)` で
     /// 算出する (pos が前進した場合は scan_offset が古いオフセットを指していても無害)。
-    /// パートを切り出して状態遷移するときに `pos` 以上にリセットする。
     boundary_scan_offset: usize,
 }
 
@@ -487,14 +490,38 @@ impl MultipartParser {
         loop {
             match self.state {
                 ParserState::Initial => {
-                    // 最初の境界を探す。前回失敗位置 `boundary_scan_offset` から
-                    // 再開することで断片入力時の O(N²·M) 再走査を回避する。
-                    // `start` は `pos` 以上に揃える (pos が前進した場合に
-                    // scan_offset が古い値のまま残っているケースを吸収)。
-                    let start = self.pos.max(self.boundary_scan_offset);
-                    let view = &self.buffer[start..];
-                    if let Some(rel_pos) = find_bytes(view, &self.first_delimiter) {
-                        let after_delim = start + rel_pos + self.first_delimiter.len();
+                    // 最初の境界を探す。RFC 2046 Section 5.1.1 では最初の境界は
+                    // バッファ先頭 (preamble なし) または CRLF の直後 (preamble あり) に
+                    // 限られる。行頭でない一致は preamble の一部として読み飛ばす。
+                    // 前回の検索再開位置 `boundary_scan_offset` から再開することで断片入力時の
+                    // 再走査を抑える。
+                    // 本実装は本リリース時点の RFC 2046 Section 5.1.1 と RFC 7578
+                    // Section 4.1 に基づく。将来の RFC 改訂や erratum で規則が変更される
+                    // 可能性がある。
+                    let mut search_start = self.pos.max(self.boundary_scan_offset);
+                    loop {
+                        let view = &self.buffer[search_start..];
+                        let Some(rel_pos) = find_bytes(view, &self.first_delimiter) else {
+                            // 行頭の境界が見つからなかった。haystack 末尾近くで
+                            // overlap が起きる可能性があるので `needle.len() - 1`
+                            // 分の overlap を残して次回再開位置を保存する。
+                            let overlap = self.first_delimiter.len().saturating_sub(1);
+                            self.boundary_scan_offset = self.buffer.len().saturating_sub(overlap);
+                            return Err(MultipartError::Incomplete);
+                        };
+                        let candidate = search_start + rel_pos;
+                        let at_line_start = candidate == 0
+                            || (candidate >= 2
+                                && &self.buffer[candidate - 2..candidate] == b"\r\n");
+                        if !at_line_start {
+                            // delimiter は `--` で始まり boundary に CR/LF は含まれない。
+                            // 一致の内部から始まる候補が行頭になることはないため、
+                            // 候補の次から検索を続けても有効候補を取りこぼさない。
+                            search_start = candidate + 1;
+                            continue;
+                        }
+
+                        let after_delim = candidate + self.first_delimiter.len();
                         // 直後 2 バイトで終端 (`--`) / 通常パート開始 (`\r\n`) を判定する。
                         // `self.buffer[after_delim..after_delim + 2]` を安全に参照できる
                         // 条件はバイト長が `after_delim + 2` 以上であること。`>=` で
@@ -515,10 +542,9 @@ impl MultipartParser {
                             }
                             if self.buffer.len() < padded + 2 {
                                 // 判定 2 バイトが不足。`pos` を進めずに次回 feed を待つ。
-                                // 再開時に同じ dash-boundary 位置から find_bytes を
-                                // 走らせ直さなくて済むよう scan_offset を更新する。
-                                self.boundary_scan_offset =
-                                    (start + rel_pos).min(self.buffer.len());
+                                // 次回は同じ候補位置から再開するため、候補位置を
+                                // scan_offset に保存する。
+                                self.boundary_scan_offset = candidate;
                                 return Err(MultipartError::Incomplete);
                             }
                             let head = &self.buffer[padded..padded + 2];
@@ -528,6 +554,9 @@ impl MultipartParser {
                                 self.boundary_scan_offset = self.pos;
                                 self.header_scan_offset = self.pos;
                                 self.state = ParserState::InPart;
+                                // 内側の境界探索ループを抜け、外側の状態ループで
+                                // InPart を処理する。
+                                break;
                             } else if head == b"--" {
                                 // 終了境界
                                 self.state = ParserState::Finished;
@@ -541,19 +570,11 @@ impl MultipartParser {
                                 return Err(MultipartError::InvalidPart);
                             }
                         } else {
-                            // 終端 2 バイトの判定が不能。次回 feed 後に同じ
-                            // 検索位置から再開できるよう、見つけた boundary の
-                            // 直前を覚えておく。
-                            self.boundary_scan_offset = (start + rel_pos).min(self.buffer.len());
+                            // 終端 2 バイトの判定が不能。次回 feed 後に同じ候補から
+                            // 再開できるよう、候補の先頭位置を覚えておく。
+                            self.boundary_scan_offset = candidate;
                             return Err(MultipartError::Incomplete);
                         }
-                    } else {
-                        // boundary が見つからなかった。haystack 末尾近くで
-                        // overlap が起きる可能性があるので `needle.len() - 1`
-                        // 分の overlap を残して次回再開位置を保存する。
-                        let overlap = self.first_delimiter.len().saturating_sub(1);
-                        self.boundary_scan_offset = self.buffer.len().saturating_sub(overlap);
-                        return Err(MultipartError::Incomplete);
                     }
                 }
                 ParserState::InPart => {
@@ -578,7 +599,7 @@ impl MultipartParser {
                     };
 
                     // 次の境界を探す。body_start は絶対オフセット、相対位置で検索。
-                    // 前回失敗位置 `boundary_scan_offset` から再開して断片
+                    // 前回の検索再開位置 `boundary_scan_offset` から再開して断片
                     // 入力時の O(N²·M) 再走査を回避する (body_start 以上に揃える)。
                     let body_start = pending.body_start;
                     let search_start = body_start.max(self.boundary_scan_offset);

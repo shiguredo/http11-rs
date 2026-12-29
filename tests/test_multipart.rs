@@ -577,6 +577,178 @@ fn test_multipart_parser_part_then_end_boundary_at_tail() {
     assert!(parser.is_finished());
 }
 
+// 空 preamble と preamble 後の行頭境界を受理する
+#[test]
+fn test_multipart_parser_initial_boundary_accepts_preamble() {
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "空 preamble",
+            b"\r\n--boundary\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nhello\r\n--boundary--\r\n",
+        ),
+        (
+            "preamble あり",
+            b"preamble\r\n--boundary\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nhello\r\n--boundary--\r\n",
+        ),
+    ];
+
+    for &(label, body) in cases {
+        let (parts, finished) = parse_bulk_parts("boundary", body);
+        assert_eq!(
+            parts.len(),
+            1,
+            "{label}: パートが 1 件取得できるはず (実装バグ)"
+        );
+        assert_eq!(
+            parts[0].name(),
+            Some("field"),
+            "{label}: パート名が取得できるはず (実装バグ)"
+        );
+        assert_eq!(
+            parts[0].body(),
+            b"hello",
+            "{label}: ボディが取得できるはず (実装バグ)"
+        );
+        assert!(
+            finished,
+            "{label}: 終端まで処理した後は is_finished() == true になるはず (実装バグ)"
+        );
+    }
+}
+
+// 空 preamble と preamble 後の行頭終端境界のみの入力を受理して終了する
+#[test]
+fn test_multipart_parser_initial_boundary_accepts_close_delimiter_after_preamble() {
+    let cases: &[(&str, &[u8])] = &[
+        ("空 preamble", b"\r\n--boundary--\r\n"),
+        ("preamble あり", b"preamble\r\n--boundary--\r\n"),
+    ];
+
+    for &(label, body) in cases {
+        let (parts, finished) = parse_bulk_parts("boundary", body);
+        assert!(
+            parts.is_empty(),
+            "{label}: 終端境界のみの場合はパートを返さないはず (実装バグ)"
+        );
+        assert!(
+            finished,
+            "{label}: 終端境界のみの場合も is_finished() == true になるはず (実装バグ)"
+        );
+    }
+}
+
+// 行頭でない最初の境界候補はプリアンブルとして無視し、後続の行頭境界を受理する。
+// 1 バイトのプリアンブル (`x`) は、候補位置が 1 になる境界値ケースでもある。
+#[test]
+fn test_multipart_parser_initial_boundary_skips_non_line_start_candidate() {
+    let body = b"x--boundary\r\n\
+        still preamble\r\n\
+        --boundary\r\n\
+        Content-Disposition: form-data; name=\"field\"\r\n\
+        \r\n\
+        hello\r\n\
+        --boundary--\r\n";
+
+    let (bulk_parts, bulk_finished) = parse_bulk_parts("boundary", body);
+    let (bb_parts, bb_finished) = parse_byte_by_byte_parts("boundary", body);
+
+    assert_eq!(
+        bulk_parts.len(),
+        1,
+        "行頭でない候補を無視した後に 1 パート取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[0].name(),
+        Some("field"),
+        "後続の行頭境界からパート名が取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts[0].body(),
+        b"hello",
+        "後続の行頭境界からボディが取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        bulk_parts, bb_parts,
+        "1 バイトずつ feed しても一括 feed と同じ Part を取得できるはず (実装バグ)"
+    );
+    assert!(
+        bulk_finished,
+        "一括 feed 経路で終端境界まで処理した後は is_finished() == true になるはず (実装バグ)"
+    );
+    assert!(
+        bb_finished,
+        "byte-by-byte 経路でも終端境界まで feed すれば is_finished() == true になるはず (実装バグ)"
+    );
+}
+
+// 行頭でない候補を無視した後、行頭の境界候補の直後が未到着でも同じ候補から再開する。
+#[test]
+fn test_multipart_parser_initial_boundary_resumes_after_false_candidate() {
+    let mut parser =
+        MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
+    parser
+        .feed(b"preamble--boundary\r\n--boundary")
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+    assert!(
+        matches!(parser.next_part(), Err(MultipartError::Incomplete)),
+        "行頭候補の直後が未到着なら Incomplete を返すはず (実装バグ)"
+    );
+
+    parser
+        .feed(
+            b"\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nhello\r\n--boundary--\r\n",
+        )
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+    let part = parser
+        .next_part()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("同じ行頭候補から再開してパートを取得できるはず (実装バグ)");
+    assert_eq!(
+        part.name(),
+        Some("field"),
+        "パート名が取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        part.body(),
+        b"hello",
+        "パートのボディが取得できるはず (実装バグ)"
+    );
+}
+
+// 行頭でない候補だけが含まれ有効な境界がまだない間は Incomplete を返す。
+// 行頭の終端境界が届いた後はパートを返さず None で終了する。
+#[test]
+fn test_multipart_parser_initial_boundary_ignores_false_candidate() {
+    let mut parser =
+        MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
+    parser
+        .feed(
+            b"preamble--boundary\r\n\
+            Content-Disposition: form-data; name=\"x\"\r\n\
+            \r\n\
+            hi\r\n",
+        )
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+    assert!(
+        matches!(parser.next_part(), Err(MultipartError::Incomplete)),
+        "有効な行頭境界がまだなければ Incomplete を返すはず (実装バグ)"
+    );
+
+    parser
+        .feed(b"--boundary--\r\n")
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+    assert!(
+        parser
+            .next_part()
+            .expect("マルチパートのパースは成功するはず (実装バグ)")
+            .is_none(),
+        "行頭でない候補の後に終端境界だけがある場合は None を返すはず (実装バグ)"
+    );
+    assert!(
+        parser.is_finished(),
+        "終端境界まで feed した後は is_finished() == true になるはず (実装バグ)"
+    );
+}
+
 // 1 バイトずつ feed しても一括 feed と同じ結果を得る (Sans I/O 断片入力対応)
 //
 // この PBT 寄りのシナリオは `boundary_scan_offset` による再走査抑止が
