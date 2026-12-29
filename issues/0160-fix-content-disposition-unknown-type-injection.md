@@ -2,43 +2,83 @@
 
 - Created: 2026-12-19
 - Completed: {YYYY-MM-DD}
-- Branch: feature/fix-content-disposition-unknown-type-injection
-- Polished: {YYYY-MM-DD}
+- Branch: feature/change-content-disposition-unknown-type-token
+- Polished: 2026-12-29
 
 ## 目的
 
-`DispositionType::Unknown(String)` は公開 enum バリアントであり、任意の文字列を保持できる。`ContentDisposition::new` を経由するとトークン検証がないまま `Display` で出力されるため、CR/LF によるヘッダー注入やセミコロンによるパラメータ注入が成立する。公開コンストラクタと `Display` の両方で安全なトークンだけを扱えるようにする。
+`DispositionType::Unknown` は公開 enum バリアントであり、任意の文字列を保持できる。`ContentDisposition::new` を経由した場合も、`DispositionType::Unknown` を直接構築して `Display` した場合も、トークン検証なしで CR/LF や構造文字が出力される。`Unknown` の payload を検証済みトークン型に限定し、どの構築経路でも disposition-type が安全なトークンだけになるようにする。
 
 ## 根拠
 
-- RFC 6266 Section 4.1 の disposition-type は token であり、拡張タイプも token でなければならない。
-- RFC 9110 Section 5.5 の field-value に CR/LF を含めてはならない。
+- RFC 6266 Section 4.1
+  - `disposition-type = "inline" | "attachment" | disp-ext-type`
+  - `disp-ext-type = token`
+  - 拡張 disposition-type も token でなければならない。
+- RFC 9110 Section 5.6.2
+  - `token = 1*tchar` であり、空白、`;`、`=`、CR/LF は含まれない。
+- RFC 9110 Section 5.5
+  - field-value に CR/LF を含めてはならない。
 - 既存の `ContentDisposition::parse` は `DispositionType::from_str` で `is_valid_token` を検証しているが、公開される `DispositionType::Unknown` と `ContentDisposition::new` はその検証を迂回できる。
 
 ## 現状
 
 - `src/content_disposition.rs` の `DispositionType::Unknown(String)` は任意の文字列を保持でき、`Display for DispositionType` は `Unknown(s)` をそのまま出力する。
 - `ContentDisposition::new(disposition_type)` は `DispositionType` を検証せずに保持し、`Display for ContentDisposition` がそのまま出力する。
+- `ContentDisposition::parse` は未知の disposition-type を小文字化して `DispositionType::Unknown(String)` に格納する。既存のテストは `Unknown("unknown".to_string())` 形式で比較している。
 - 次のコードが改行を含むヘッダー値を生成する。
 
 ```rust
 let cd = ContentDisposition::new(DispositionType::Unknown("x\r\nX-Evil: 1".into()));
 assert_eq!(cd.to_string(), "x\r\nX-Evil: 1");
+assert_eq!(
+    DispositionType::Unknown("x\r\nX-Evil: 1".into()).to_string(),
+    "x\r\nX-Evil: 1"
+);
 ```
 
-- CR/LF を含まない場合でも、`DispositionType::Unknown("attachment; filename=\"evil\"")` は `Response::header` のフィールド値検証を通過し、追加パラメータを注入できる。
+- CR/LF を含まない場合でも、`DispositionType::Unknown("attachment; filename=\"evil\"")` は `;` と `=` を含む。この文字列は `Response::header` のフィールド値検証を通過し、追加パラメータを注入できる。`ContentDisposition::new(...).to_string()` を `Response::header` に渡す経路と、`DispositionType::Unknown(...).to_string()` を直接ヘッダー値に使う経路の両方が対象になる。
+- `Response::header` と `encode()` は CR/LF をフィールド値検証で拒否するため、CR/LF 注入が成立するのは `Display` 結果を直接使う経路である。本 issue の修正はその上流に当たる `DispositionType` の構築境界で不正なトークンを拒否する。
 
 ## 設計方針
 
-- `DispositionType::Unknown` にトークン以外の文字列を入れられないよう、検証済みトークン型を導入するか、`ContentDisposition::new` を `Result` にしてトークン検証を行う。
-- `Display for DispositionType` と `Display for ContentDisposition` は、どの経路で構築された場合でも CR/LF、空白、`;`、`=` などの構造文字を出力しないことを保証する。
-- 既存の `ContentDisposition::parse` と `DispositionType` の有効な拡張トークン互換性は維持する。
+- `DispositionType::Unknown` の payload を `String` から検証済みトークン型 `DispositionTypeToken` に変更する。
+  - `ContentDisposition::new` を `Result` にしても `DispositionType::Unknown(String)` の直接 `Display` 経路は残るため、`new` の戻り値変更だけでは目的を満たさない。
+  - `DispositionType::Unknown` にトークン以外の値を保持できないようにすることで、`Display for DispositionType` と `Display for ContentDisposition` の disposition-type 部分を型で安全にする。
+  - `ContentDisposition::new` は `Self` を返す現在のシグネチャを維持する。`DispositionType` が常に有効なトークンだけを保持するため、`new` で追加の検証は不要になる。`src/multipart.rs` の呼び出しも変更しない。
+- `DispositionTypeToken` を `src/content_disposition.rs` に追加する。
+  - `pub struct DispositionTypeToken(String)` とし、フィールドは非公開にする。`Debug`、`Clone`、`PartialEq`、`Eq` を derive する。
+  - `pub fn new(value: &str) -> Result<Self, ContentDispositionError>` を公開する。`is_valid_token` で検証し、空文字列や tchar 以外の文字を含む場合は既存の `ContentDispositionError::InvalidDispositionType` を返す。新しいエラー variant は追加しない。
+  - 入力が有効なトークンであることを検証したうえで ASCII 小文字にして保持する。`ContentDisposition::parse` の既存の小文字化挙動 (`CUSTOM-TYPE` が `custom-type` になる) と一致させる。
+  - `pub fn as_str(&self) -> &str` と `Display` を実装する。`Display` は保持しているトークンだけを出力する。
+- `DispositionType` の `from_str` は、既知の type を従来どおり `Inline` / `Attachment` / `FormData` に変換し、未知の type は `DispositionTypeToken::new` で構築した `Unknown` を返す。既存の `ContentDisposition::parse` の受理挙動と小文字化を維持する。
+- `Display for ContentDisposition` は従来どおりパラメータのために `;`、`=`、空白を出力する。安全を保証する対象は disposition-type 部分であり、`;` や `=` の出力自体を禁止しない。
+- `DispositionType::Unknown` の payload 型変更は公開 API の破壊的変更である。下流コードが `DispositionType::Unknown(String)` を構築またはパターンマッチしている場合は、`DispositionTypeToken::new` で構築したトークンを使う形へ移行する必要がある。セキュリティ修正のためこの破壊的変更を許容する。
+  - `Branch` は後方互換のない変更に合わせて `feature/change-content-disposition-unknown-type-token` とする。
+  - `CHANGES.md` の `## develop` に `[CHANGE]` と `[FIX]` を追記する。`[CHANGE]` には `DispositionType::Unknown` の payload 型変更と移行方法を、`[FIX]` にはヘッダー注入修正を記載する。
+- `skills/shiguredo-http11/SKILL.md` の公開型一覧に `DispositionTypeToken` を追加する。`src/content_disposition.rs` の doc コメントも新しい型と `new` の不変条件を説明する。
+- 0178 の `ContentCoding::Other(String)` も同じ種類の問題であり、公開 API の破壊的変更を許容する方針とする。本 issue では `content_disposition` モジュール内の型として実装し、0178 の実装時に同じ設計を採る。共通トークン型を抽出するかは 0178 側で判断する。
+
+## 変更対象
+
+- `src/content_disposition.rs` (`DispositionType`, `DispositionTypeToken`, `ContentDisposition::new`, `ContentDisposition::parse`, `Display`)
+- `tests/test_content_disposition.rs` (`DispositionType::Unknown(String)` を構築している既存テストの更新と、トークン構築・`Display`・`Response::header` / `encode()` のテスト追加)
+- `skills/shiguredo-http11/SKILL.md` (公開型一覧)
+- `CHANGES.md` (`## develop` の `[CHANGE]` と `[FIX]`)
 
 ## 完了条件
 
-- `ContentDisposition::new(DispositionType::Unknown("x\r\nX-Evil: 1".into()))` の `Display` に改行が含まれない、または構築時にエラーになる
-- 空白やセミコロンを含む Unknown 値で追加パラメータを注入できない
-- 有効な拡張 disposition-type (`x-custom`) は従来どおり利用できる
-- `Response::header` と `encode()` を経由したヘッダー注入の回帰テストがある
+- `DispositionType::Unknown` が `DispositionTypeToken` だけを保持し、`DispositionTypeToken::new("x\r\nX-Evil: 1")`、`DispositionTypeToken::new("attachment; filename=\"evil\"")`、空文字列、空白や `;` や `=` を含む値、非 tchar を含む値が `ContentDispositionError::InvalidDispositionType` で拒否される
+- `DispositionType::Unknown(有効なトークン).to_string()` と `ContentDisposition::new(DispositionType::Unknown(有効なトークン)).to_string()` の disposition-type 部分に CR/LF、空白、`;`、`=` が含まれない
+- `ContentDisposition::parse("x-custom")` と `ContentDisposition::parse("CUSTOM-TYPE")` の受理と小文字化の既存挙動が維持される
+- 有効なカスタム disposition-type を `DispositionTypeToken::new` で構築し、`ContentDisposition::new` にパラメータを追加して `to_string()` した値を `Response::header` に渡し、`encode()` したヘッダーが期待どおり 1 行で出力されるテストがある。CR/LF を含む値は既存の `Response::header` / `encode()` のフィールド値検証で拒否されるため、本 issue の回帰テストはトークン構築境界と有効なカスタム type の統合経路で確認する
+- `ContentDisposition::new` の 15 箇所の呼び出しはシグネチャを維持するため変更しない。`DispositionType::Unknown(String)` を構築している既存テスト 5 箇所を `DispositionTypeToken` を使う形に更新する
 - `make fmt && make clippy && make check && make test` が成功する
-- `CHANGES.md` の `## develop` に `[FIX]` を追記する
+- `CHANGES.md` の `## develop` に `[CHANGE]` と `[FIX]` を追記する
+
+## 関連 issue
+
+- issues/0178-fix-content-coding-other-token-validation.md
+- issues/closed/0118-fix-content-disposition-param-name-injection.md
+- issues/closed/0120-fix-content-disposition-ext-value-hex-validation.md
+- issues/closed/0054-change-public-enums-non-exhaustive.md
