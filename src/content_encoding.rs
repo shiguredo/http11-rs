@@ -20,14 +20,23 @@ use core::fmt;
 
 use crate::validate::{is_valid_token, trim_ows};
 
-/// Content-Encoding パースエラー
+/// Content-Encoding のパースおよびコーディング トークン構築エラー
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentEncodingError {
     /// 空の入力
+    ///
+    /// 現在の `ContentEncoding::parse` は空の値を空リストとして受理するため、
+    /// この variant を返す経路はない。公開 API の互換性のため残している。
     Empty,
     /// 不正な形式
+    ///
+    /// 空のリスト要素は `ContentEncoding::parse` が無視するため、
+    /// この variant を返す経路はない。公開 API の互換性のため残している。
     InvalidFormat,
     /// 不正なエンコーディングトークン
+    ///
+    /// `ContentEncoding::parse` と `ContentCodingToken::new` が、RFC 9110
+    /// Section 5.6.2 の `token = 1*tchar` を満たさない値に対して返す。
     InvalidEncoding,
 }
 
@@ -100,6 +109,9 @@ pub enum ContentCoding {
     ///
     /// 検証済みの `ContentCodingToken` だけを保持する。公開バリアントからの直接構築でも
     /// トークン検証を迂回できない。
+    /// `ContentCodingToken::new("gzip")` のような既知のコーディング名を `Other` に
+    /// 入れることは型では禁止されず、`has_gzip()` は true にならない。
+    /// 既知のコーディングには `Gzip` / `Deflate` / `Compress` / `Identity` を使う。
     Other(ContentCodingToken),
 }
 
