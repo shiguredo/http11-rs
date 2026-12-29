@@ -10,7 +10,7 @@ use crate::error::Error;
 use crate::header_name::HeaderName;
 use crate::host::Host;
 use crate::limits::DecoderLimits;
-use crate::request_target::{RequestTargetForm, detect_scheme};
+use crate::request_target::{RequestTargetForm, detect_scheme, validate_connect_authority_form};
 use crate::trailer::is_prohibited_trailer_field;
 use crate::validate::{
     is_pchar_or_slash, is_query_char, is_sub_delim_byte, is_token_char, is_unreserved_byte,
@@ -1160,11 +1160,18 @@ fn validate_query_chars(query: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// authority-form の検証
+/// authority-form の形式判定用の簡易判定
 ///
 /// RFC 9112 Section 3.2.3:
 /// authority-form = uri-host ":" port
-/// CONNECT メソッドでのみ使用
+///
+/// authority-form は CONNECT メソッドでのみ使用される形式だが、この関数は
+/// `parse_request_target_form` から全メソッドの target に対して形式判定の候補として呼ばれる。
+/// メソッドとの整合性は呼び出し側で検証する。
+///
+/// 形式判定のために host 部分の `Host::parse` と port の数値検証だけを行う。
+/// CONNECT の authority-form 候補に対する target 全体の厳密検証は
+/// `validate_connect_authority_form` が行う。
 fn validate_authority_form(target: &str) -> Result<(), Error> {
     // ポートは必須
     let colon_pos = target
@@ -1209,8 +1216,11 @@ fn validate_authority_form(target: &str) -> Result<(), Error> {
 /// - CONNECT: authority-form のみ
 /// - OPTIONS: asterisk-form または origin-form/absolute-form
 /// - その他: origin-form または absolute-form
+///
+/// CONNECT の authority-form は target 全体を `Host::parse` で厳密に検証し、port を必須にする。
 pub(crate) fn validate_request_target_for_method(
     method: &str,
+    target: &str,
     form: &RequestTargetForm,
 ) -> Result<(), Error> {
     match method {
@@ -1220,6 +1230,9 @@ pub(crate) fn validate_request_target_for_method(
                     "CONNECT method requires authority-form request-target".to_string(),
                 ));
             }
+            validate_connect_authority_form(target).map_err(|_| {
+                Error::InvalidData("invalid authority-form: invalid host or port".to_string())
+            })?;
         }
         "OPTIONS" => {
             // OPTIONS は asterisk-form, origin-form, absolute-form を許可

@@ -9,7 +9,7 @@ use crate::error::{EncodeError, Error};
 use crate::header_name::HeaderName;
 use crate::host::Host;
 use crate::request::Request;
-use crate::request_target::{RequestTargetForm, detect_scheme};
+use crate::request_target::{RequestTargetForm, detect_scheme, validate_connect_authority_form};
 use crate::response::Response;
 use crate::uri::Uri;
 use crate::validate::{
@@ -288,20 +288,6 @@ fn looks_like_authority_form(uri: &str) -> bool {
     }
 }
 
-/// authority-form の host を検証 (エンコーダー用)
-///
-/// RFC 9112 Section 3.2.3: authority-form = uri-host ":" port
-/// デコーダー (decoder/body.rs) と同等の Host::parse による host 検証を行う
-fn validate_encoder_authority_form(uri: &str) -> Result<(), EncodeError> {
-    if let Some(colon_pos) = uri.rfind(':') {
-        let host = &uri[..colon_pos];
-        Host::parse(host).map_err(|_| EncodeError::InvalidRequestTarget {
-            uri: uri.to_string(),
-        })?;
-    }
-    Ok(())
-}
-
 /// RFC 9112 Section 3.2: メソッドと request-target 形式の整合性を検証
 ///
 /// - CONNECT は authority-form のみ (Section 3.2.3)
@@ -314,8 +300,12 @@ fn validate_request_target_form(method: &str, uri: &str) -> Result<(), EncodeErr
     match (method, &form) {
         // CONNECT は authority-form のみ (RFC 9112 Section 3.2.3)
         ("CONNECT", RequestTargetForm::Authority) => {
-            // RFC 3986: authority-form の host を検証
-            validate_encoder_authority_form(uri)?;
+            // RFC 9112 Section 3.2.3 / RFC 9110 Section 9.3.6: authority-form の host と port を検証
+            validate_connect_authority_form(uri).map_err(|_| {
+                EncodeError::InvalidRequestTarget {
+                    uri: uri.to_string(),
+                }
+            })?;
             Ok(())
         }
         ("CONNECT", _) => Err(EncodeError::InvalidRequestTargetForm {

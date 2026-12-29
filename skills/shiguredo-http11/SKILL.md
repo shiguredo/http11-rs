@@ -58,6 +58,7 @@ let bytes = response.encode()?;
 - 動的なメソッド名・ヘッダー名は `Method::new` / `HeaderName::new` で構築し、`Result` を処理する。`from_static` は `const fn` で、不正な入力は panic するためランタイム入力には使わない
 - HTTP/1.1 リクエストには Host ヘッダーが必要。HTTP/1.0 では Host は任意だが、存在する場合の重複と不正値は拒否する
 - absolute-form の authority と Host の不一致、CONNECT の authority と Host の不一致、http/https URI の userinfo、空 host はエラーになる
+- CONNECT の authority-form は `uri-host ":" port` であり、host 部や port 部の余分なコロン、空 port、userinfo を含む target はデコーダーとエンコーダーの両方で拒否する
 - `Transfer-Encoding` と `Content-Length` の同時指定は拒否する
 - 送信側 (エンコーダー) は Content-Length を出現順に検証し、重複を検出するまでの行に ABNF 違反または
   u64 として解釈できない値がある場合は `InvalidContentLengthValue`、他の検証エラーが先行する場合を除き、
