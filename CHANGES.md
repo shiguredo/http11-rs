@@ -45,6 +45,12 @@
   - unit を RFC 9110 Section 14.1 と Section 5.6.2 の token として検証し、不正な単位は `RangeError::InvalidUnit` を返す。unit の大文字小文字は保持する
   - 呼び出し側は `?` または `expect` で `Result` を処理する。`ContentRange::parse` と `ContentRange::new_bytes` のシグネチャは変更しない
   - @voluntas
+- [CHANGE] `ContentCoding::Other` が保持する値を検証済みの `ContentCodingToken` に変更する
+  - `ContentCodingToken::new` で RFC 9110 Section 8.4.1 と Section 5.6.2 のトークンを検証し、`ContentCoding::Other` に任意の文字列を保持できないようにする
+  - `ContentCoding::Other(String)` を直接構築していた利用者は `ContentCodingToken::new` を使う形へ移行する
+  - `ContentCoding::Other` をパターンマッチしていた利用者は `ContentCodingToken::as_str()` で文字列を取得する。`ContentCodingToken::new` は入力した ASCII 大文字を小文字化して保持する
+  - `ContentEncoding::parse` の受理挙動と ASCII 小文字化は変更しない
+  - @voluntas
 - [ADD] QUERY メソッド (RFC 10008) と Accept-Query ヘッダー (RFC 10008 Section 3 / RFC 9651 Structured Fields) のサポートを追加する
   - `Method::QUERY` 定数を追加する (safe, idempotent)
   - `accept_query::AcceptQuery` / `accept_query::MediaRangeItem` / `accept_query::AcceptQueryError` を追加する
@@ -173,6 +179,9 @@
 - [FIX] decoder の `Error` の `Display` に生の制御文字が含まれるのを修正する
   - 不正な request line、status line、status code、chunk size の生値をエラーメッセージへ埋め込む際に、制御文字を `\u{1b}` などの可視表現にエスケープする
   - 引用符とバックスラッシュは `\"` / `\'` / `\\` にエスケープし、それ以外の印字可能な ASCII と、`char::escape_debug` が印字可能と判定する日本語などの Unicode はそのまま残す。`Error` の variant と `Display` の枠組みは変更しない
+  - @voluntas
+- [FIX] `ContentCoding::Other` の未検証トークンが `as_str` から出力されるのを修正する
+  - `ContentCoding::Other` が検証済みの `ContentCodingToken` だけを保持するようになり、CR/LF や構造文字を含む値が `as_str` や `ContentEncoding::Display` から出力されない
   - @voluntas
 
 ### misc

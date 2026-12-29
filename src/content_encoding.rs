@@ -20,14 +20,23 @@ use core::fmt;
 
 use crate::validate::{is_valid_token, trim_ows};
 
-/// Content-Encoding パースエラー
+/// Content-Encoding のパースおよびコーディング トークン構築エラー
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentEncodingError {
     /// 空の入力
+    ///
+    /// 現在の `ContentEncoding::parse` は空の値を空リストとして受理するため、
+    /// 現在の実装ではこの variant を返す経路はない。公開 API の互換性のため残している。
     Empty,
     /// 不正な形式
+    ///
+    /// 空のリスト要素は `ContentEncoding::parse` が無視するため、
+    /// 現在の実装ではこの variant を返す経路はない。公開 API の互換性のため残している。
     InvalidFormat,
-    /// 不正なエンコーディングトークン
+    /// 不正なコーディング トークン
+    ///
+    /// `ContentEncoding::parse` と `ContentCodingToken::new` が、RFC 9110
+    /// Section 5.6.2 の `token = 1*tchar` を満たさない値に対して返す。
     InvalidEncoding,
 }
 
@@ -47,6 +56,44 @@ impl fmt::Display for ContentEncodingError {
 
 impl core::error::Error for ContentEncodingError {}
 
+/// 検証済みのコンテント コーディング トークン
+///
+/// RFC 9110 Section 8.4.1 の `content-coding = token` と RFC 9110 Section 5.6.2 の
+/// `token = 1*tchar` を満たすトークンだけを保持する。空文字列や tchar 以外の文字を
+/// 含む値は構築できない。構築時に ASCII 小文字化する。
+/// トークンの検証と小文字化だけを行い、既知のコーディングかどうかは判定しない。
+/// `gzip` / `deflate` / `compress` / `identity` は `ContentCoding` の既知 variant を使う。
+///
+/// 本実装は本リリース時点の RFC 9110 Section 8.4.1 と Section 5.6.2 に基づく。
+/// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentCodingToken(String);
+
+impl ContentCodingToken {
+    /// トークンを検証して作成
+    ///
+    /// RFC 9110 Section 5.6.2 の `token = 1*tchar` を満たさない場合は
+    /// `ContentEncodingError::InvalidEncoding` を返す。
+    /// 入力は ASCII 小文字に正規化して保持する。
+    pub fn new(value: &str) -> Result<Self, ContentEncodingError> {
+        if !is_valid_token(value) {
+            return Err(ContentEncodingError::InvalidEncoding);
+        }
+        Ok(Self(value.to_ascii_lowercase()))
+    }
+
+    /// ASCII 小文字化済みのトークン文字列を返す
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ContentCodingToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// コンテント コーディング (Content Coding)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentCoding {
@@ -59,7 +106,13 @@ pub enum ContentCoding {
     /// 無変換 (Content-Encoding がない場合と同じ)
     Identity,
     /// 未知のコーディング名
-    Other(String),
+    ///
+    /// 検証済みの `ContentCodingToken` だけを保持する。公開バリアントからの直接構築でも
+    /// トークン検証を迂回できない。
+    /// `ContentCodingToken::new("gzip")` のような既知のコーディング名を `Other` に
+    /// 入れることは型では禁止されず、`has_gzip()` は true にならない。
+    /// 既知のコーディングには `Gzip` / `Deflate` / `Compress` / `Identity` を使う。
+    Other(ContentCodingToken),
 }
 
 impl ContentCoding {
@@ -146,20 +199,13 @@ impl fmt::Display for ContentEncoding {
 }
 
 fn parse_coding(token: &str) -> Result<ContentCoding, ContentEncodingError> {
-    if token.is_empty() {
-        return Err(ContentEncodingError::InvalidFormat);
-    }
-    if !is_valid_token(token) {
-        return Err(ContentEncodingError::InvalidEncoding);
-    }
-
-    let normalized = token.to_ascii_lowercase();
-    let coding = match normalized.as_str() {
+    let token = ContentCodingToken::new(token)?;
+    let coding = match token.as_str() {
         "gzip" => ContentCoding::Gzip,
         "deflate" => ContentCoding::Deflate,
         "compress" => ContentCoding::Compress,
         "identity" => ContentCoding::Identity,
-        _ => ContentCoding::Other(normalized),
+        _ => ContentCoding::Other(token),
     };
 
     Ok(coding)
