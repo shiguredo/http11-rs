@@ -1,7 +1,7 @@
 # CONNECT の authority-form で余分なコロンを受理するのを修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-29
 - Branch: feature/fix-connect-authority-form-multiple-colons
 - Polished: 2026-12-29
 
@@ -65,3 +65,16 @@ Request::with_version("CONNECT", "example.com:443:80", "HTTP/1.0")?
 - issues/closed/0131-fix-connect-request-framing.md
 - issues/closed/0114-fix-uri-empty-port-host-boundary.md
 - issues/closed/0130-fix-http-version-host-validation.md
+
+## 解決方法
+
+- `src/request_target.rs` に `validate_connect_authority_form` を追加し、CONNECT の authority-form 候補の target 全体を `Host::parse` に渡して port が指定されていることを要求するようにした。`example.com:443:80`、`[::1]:443:80`、`example.com::443`、`[::1]::443`、空 port、userinfo を含む target を拒否する。
+  decoder では `Error::InvalidData`、encoder では `EncodeError::InvalidRequestTarget` に変換する。
+- decoder の `validate_request_target_for_method` に target を渡し、CONNECT + authority-form の経路で共通ヘルパーを呼ぶようにした。encoder の旧 `validate_encoder_authority_form` を削除し、CONNECT + authority-form の経路で同じヘルパーを呼ぶようにした。既存の形式判定 (`validate_authority_form` / `looks_like_authority_form`) は変更していない。
+- decoder と encoder の受理範囲が一致するテストを `tests/test_request_target.rs` に追加した。受理する target は `example.com:443`、`[::1]:443`、`example.com:80`、`127.0.0.1:443`、拒否する target は余分なコロン 4 種、空 port、userinfo の 6 種を確認する。
+  `tests/test_encoder/connect.rs` には HTTP/1.0 かつ Host なしで `example.com:443:80` を拒否するテストを追加した。`src/request_target.rs` の単体テストで port 必須の契約を直接検証した。
+- 各 doc コメント、`skills/shiguredo-http11/SKILL.md`、`CHANGES.md` の `## develop` の `[FIX]` を実装に合わせて更新した。
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib`、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイル単位の `prek run --files` が成功した。nginx を含む E2E テストは CI で確認する。
+- `/review-diff-code` を 3 周実施し、致命的・重要な指摘は 0 件だった。1 周目と 2 周目の改善提案のうち、RFC の MUST 主体と前提の明記、形式判定ヘルパーとの責務分離、port 必須契約の単体テスト、テストの import・コメント・ホスト種別、SKILL の表現、helper 前提の debug 検査を反映した。
+  RFC 6874 の zone ID は送出時除去 MUST との関係を考慮して一致テストの受理対象から外した。PBT 拡張、decoder エラーメッセージの詳細化、0141 の形式判定整理に合わせた二重 parse の最適化は本 issue の範囲外として見送った。
+- 性能チェック: リポジトリ外の criterion 比較で、CONNECT の decode は 310.60 ns から 356.07 ns (約 +14.6%)、encode は 224.47 ns から 251.85 ns (約 +10.2%) になった。target 全体の追加検証による約 45 ns / 27 ns の増加と、decoder での一時的な host 文字列の割り当て 1 回増によるもので、入力長に応じた増加や保持メモリの増加はない。
