@@ -152,6 +152,10 @@
 - [FIX] `ContentRange::unsatisfied` の未検証の範囲単位による Content-Range ヘッダー注入を修正する
   - `ContentRange::unsatisfied` で範囲単位を token として検証し、CR/LF、空白、`/`、空文字列、その他の非 tchar を `RangeError::InvalidUnit` で拒否する
   - @voluntas
+- [FIX] `MultipartParser` が断片入力ごとにパートヘッダーを再パースするのを修正する
+  - パートヘッダー終端を検出してパースした後、ボディ境界待ちの `Incomplete` の間はパース済みヘッダーを保持し、ヘッダー終端の再探索と再パースを行わない
+  - ボディ境界検索はキャッシュ済みの `body_start` と既存の `boundary_scan_offset` から再開する。Part 返却時はキャッシュ済みヘッダーを Part へ move し、`next_part()` が `Incomplete` 以外の戻り値を返す経路ではキャッシュを保持したままにしない
+  - @voluntas
 
 ### misc
 
