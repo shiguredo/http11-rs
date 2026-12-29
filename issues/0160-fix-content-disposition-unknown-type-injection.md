@@ -1,7 +1,7 @@
 # ContentDisposition の Unknown disposition-type によるヘッダー注入を修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-29
 - Branch: feature/change-content-disposition-unknown-type-token
 - Polished: 2026-12-29
 
@@ -82,3 +82,18 @@ assert_eq!(
 - issues/closed/0118-fix-content-disposition-param-name-injection.md
 - issues/closed/0120-fix-content-disposition-ext-value-hex-validation.md
 - issues/closed/0054-change-public-enums-non-exhaustive.md
+
+## 解決方法
+
+- `src/content_disposition.rs` に検証済みトークン型 `DispositionTypeToken` を追加し、`DispositionType::Unknown` の保持する値を `String` から `DispositionTypeToken` に変更した。
+  `DispositionTypeToken::new` は RFC 9110 Section 5.6.2 の `token = 1*tchar` を `is_valid_token` で検証し、空文字列や CR/LF、空白、`;`、`=`、非 tchar を `ContentDispositionError::InvalidDispositionType` で拒否する。
+  入力を ASCII 小文字化して保持し、`as_str` と `Display` を提供する。
+- `DispositionType::from_str` は既知の disposition-type (`inline` / `attachment` / `form-data`) を ASCII 大文字小文字を区別せず判定し、未知の type だけ `DispositionTypeToken::new` で構築するように変更した。`ContentDisposition::parse` の受理挙動と ASCII 小文字化は維持する。`ContentDisposition::new` と `Part::new` のシグネチャは変更していない。
+- `Display for DispositionType` と `Display for ContentDisposition` は検証済みトークンだけを出力するようになり、未検証の CR/LF や `;`、`=` を含むトークンを出力できない。`ContentDisposition::new` は infallible のまま、`src/multipart.rs` を含む既存の 15 箇所の呼び出しを変更していない。
+- テストを追加・更新した。`tests/test_content_disposition.rs` に、トークン構築が空文字列、CR/LF、空白、`;`、`=`、HTAB、NUL、非 ASCII を拒否すること、`X-Custom` が `x-custom` に正規化されて `DispositionType` と `ContentDisposition` の `Display` が一致することを追加した。
+  `parse("x-custom")` と `parse("CUSTOM-TYPE")` が従来どおり受理・小文字化されること、有効なカスタム type を `Response::header` と `encode()` に通すと 1 行で出力されることを追加した。
+  `DispositionType::Unknown(String)` を比較していた既存テスト 5 箇所を `DispositionTypeToken` を使う形に更新した。
+- `src/content_disposition.rs` の doc コメント、`skills/shiguredo-http11/SKILL.md` の公開型一覧と検証説明、`CHANGES.md` の `## develop` に `[CHANGE]` と `[FIX]` を追記した。`[CHANGE]` には `DispositionType::Unknown` の値の型変更、`DispositionTypeToken::new` と `as_str` への移行、ASCII 小文字化、`ContentDisposition::parse` と `Part::new` の互換性を記載した。
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib`、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイル単位の `prek run --files` が成功した。nginx を含む E2E テストは CI で確認する。
+- `/review-diff-code` を 3 周実施し、致命的・重要な指摘は 0 件だった。1 周目と 2 周目の改善提案のうち、CHANGES の移行案内、エラー型と `as_str` の doc、テスト名と配置、`parse("x-custom")` と非 ASCII の拒否テスト、SKILL の公開型と小文字化の説明、既知 disposition-type を `Unknown` に渡す場合の doc 注意を反映した。
+- 性能チェック: リポジトリ外の criterion 比較で、Content-Disposition の parse は変化なし、display は約 -1.4% (改善) だった。既知 disposition-type の parse では小文字化用の割り当てが不要になり、未知 type は従来どおり 1 回の割り当てで、保持メモリは旧 `Unknown(String)` と同じである。
