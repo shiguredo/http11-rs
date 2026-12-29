@@ -41,6 +41,20 @@ fn parse_byte_by_byte_parts(boundary: &str, body: &[u8]) -> (Vec<Part>, bool) {
     (parts, parser.is_finished())
 }
 
+/// パートヘッダーが InvalidHeader で拒否されることを確認する
+fn assert_invalid_part_header(label: &str, body: &[u8]) {
+    let mut parser =
+        MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
+    parser
+        .feed(body)
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+    let result = parser.next_part();
+    assert!(
+        matches!(&result, Err(MultipartError::InvalidHeader)),
+        "{label}: パートヘッダーは InvalidHeader で拒否されるはず (実装バグ): {result:?}"
+    );
+}
+
 // ========================================
 // MultipartError のテスト
 // ========================================
@@ -199,6 +213,294 @@ fn test_multipart_parser_invalid_header() {
         parser.next_part(),
         Err(MultipartError::InvalidHeader)
     ));
+}
+
+// 単一値として公開する Content-Disposition / Content-Type の重複行を拒否する
+#[test]
+fn test_multipart_parser_rejects_duplicate_single_value_headers() {
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "Content-Disposition の同じ値の重複",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"first\"\r\n",
+                "Content-Disposition: form-data; name=\"first\"\r\n",
+                "Content-Type: text/plain\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "Content-Disposition の異なる値の重複",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"first\"\r\n",
+                "Content-Disposition: form-data; name=\"last\"\r\n",
+                "Content-Type: text/plain\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "Content-Type の同じ値の重複",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"field\"\r\n",
+                "Content-Type: text/plain\r\n",
+                "Content-Type: text/plain\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "Content-Type の異なる値の重複",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"field\"\r\n",
+                "Content-Type: text/plain\r\n",
+                "Content-Type: text/html\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "Content-Disposition の大文字小文字混在の重複",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"first\"\r\n",
+                "content-disposition: form-data; name=\"last\"\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "Content-Type の大文字小文字混在の重複",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"field\"\r\n",
+                "Content-Type: text/plain\r\n",
+                "CONTENT-TYPE: text/html\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "Content-Disposition の非隣接重複",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"first\"\r\n",
+                "X-Other: value\r\n",
+                "Content-Disposition: form-data; name=\"last\"\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "Content-Disposition なしで Content-Type が重複",
+            concat!(
+                "--boundary\r\n",
+                "Content-Type: text/plain\r\n",
+                "Content-Type: text/html\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "不正な disposition type の Content-Disposition が重複",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: attachment; name=\"first\"\r\n",
+                "Content-Disposition: attachment; name=\"last\"\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+    ];
+
+    for &(label, body) in cases {
+        assert_invalid_part_header(label, body);
+    }
+}
+
+// 行頭の SP / HTAB、folding 継続行、field-name と colon の間の空白、
+// field-name 内部の SP を拒否する。folding の展開を実装した場合は受理される
+// 入力を含めて、unfolding を行わない方針を固定する。
+#[test]
+fn test_multipart_parser_rejects_invalid_part_header_whitespace() {
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "パートヘッダー先頭の SP",
+            concat!(
+                "--boundary\r\n",
+                " Content-Disposition: form-data; name=\"x\"\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "パートヘッダー先頭の HTAB",
+            concat!(
+                "--boundary\r\n",
+                "\tContent-Disposition: form-data; name=\"x\"\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "先頭 SP の folding 継続行",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"field\"\r\n",
+                " Content-Type: text/plain\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "先頭 HTAB の folding 継続行",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"field\"\r\n",
+                "\tContent-Type: text/plain\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "colon 前の SP",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition : form-data; name=\"x\"\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "colon 前の HTAB",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"field\"\r\n",
+                "Content-Type\t: text/plain\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "field-name 内部の SP",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"field\"\r\n",
+                "X-Custom Header: value\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "unfold されると Content-Type として受理される folding 継続行",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"field\"\r\n",
+                "Content-Type: text/plain;\r\n",
+                " charset=utf-8\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+    ];
+
+    for &(label, body) in cases {
+        assert_invalid_part_header(label, body);
+    }
+}
+
+// field-name は RFC 9110 Section 5.6.2 の token として検証する。
+// RFC 5322 Section 3.6.8 の ftext では許可される文字も、token では拒否される。
+#[test]
+fn test_multipart_parser_rejects_non_token_part_header_name() {
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "field-name に `(` を含む行",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"field\"\r\n",
+                "X(Foo): value\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+        (
+            "field-name に `@` を含む行",
+            concat!(
+                "--boundary\r\n",
+                "Content-Disposition: form-data; name=\"field\"\r\n",
+                "X@Custom: value\r\n",
+                "\r\nhello\r\n--boundary--\r\n",
+            )
+            .as_bytes(),
+        ),
+    ];
+
+    for &(label, body) in cases {
+        assert_invalid_part_header(label, body);
+    }
+}
+
+// その他のパートヘッダーは同じ名前の重複も出現順に保持し、値の前後 OWS は除去する
+#[test]
+fn test_multipart_parser_preserves_duplicate_other_headers() {
+    let body = b"--boundary\r\n\
+        Content-Disposition: form-data; name=\"field\"\r\n\
+        X-Custom:  one  \r\n\
+        X-Custom: two\r\n\
+        \r\n\
+        hello\r\n\
+        --boundary--\r\n";
+
+    let mut parser =
+        MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
+    parser
+        .feed(body)
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+    let part = parser
+        .next_part()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+
+    assert_eq!(
+        part.name(),
+        Some("field"),
+        "パート名が取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        part.headers().len(),
+        2,
+        "その他のヘッダーは重複も含めて 2 件取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        part.headers()[0].0,
+        "X-Custom",
+        "1 件目のヘッダー名が取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        part.headers()[0].1,
+        "one",
+        "1 件目のヘッダー値の前後 OWS が除去されるはず (実装バグ)"
+    );
+    assert_eq!(
+        part.headers()[1].0,
+        "X-Custom",
+        "2 件目のヘッダー名が取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        part.headers()[1].1,
+        "two",
+        "2 件目のヘッダー値が取得できるはず (実装バグ)"
+    );
+    assert_eq!(
+        part.body(),
+        b"hello",
+        "その他のヘッダーに続くボディが取得できるはず (実装バグ)"
+    );
 }
 
 // 終了境界のみ
