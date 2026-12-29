@@ -77,6 +77,10 @@ pub enum BodyProgress {
     /// 完了（トレーラーがある場合は含む）
     Complete {
         /// 受信したトレーラーフィールド
+        ///
+        /// `Authentication-Info` / `Proxy-Authentication-Info` は認証スキームが
+        /// 明示的に許可する場合のみ trailer に置ける。デコーダーはフィールド名だけを
+        /// 判定するため、trailer を header へマージする利用側が条件と安全性を確認すること。
         trailers: Vec<(HeaderName, String)>,
     },
 }
@@ -538,10 +542,21 @@ impl BodyDecoder {
                     // 不正なトレーラー行はエラーにする
                     let (name, value) = parse_header_line(&line)?;
 
-                    // RFC 9110 Section 6.5.1: framing / routing / authentication /
-                    // request modifiers / response controls / content format /
-                    // connection management のカテゴリに該当するフィールドは
-                    // trailer に置けない (`Trailer:` ヘッダーで申告されていても拒否)。
+                    // RFC 9110 Section 6.5.1 / 16.3.2: フィールド定義が trailer 利用を
+                    // 明示的に許可していない既知の HTTP フィールドは trailer に置けない
+                    // (`Trailer:` ヘッダーで申告されていても拒否)。
+                    // 許可フィールドは ETag / Accept-Ranges / Authentication-Info /
+                    // Proxy-Authentication-Info / Content-Digest / Repr-Digest の 6 つ。
+                    // 認証系 2 フィールドは認証スキームが明示的に許可する場合のみ
+                    // trailer に置けるが、本デコーダーはスキーム条件を判定しない。
+                    // trailer を header へマージする利用側が確認する。
+                    // 未知の拡張フィールドは禁止判定では拒否しない。`Trailer:` ヘッダーで
+                    // 申告されていない場合は後段の申告チェックで拒否する。
+                    // 既知フィールドの範囲と根拠は RFC 9110 Section 18.4、RFC 9112
+                    // Section 6.1 / 9.6 / 12.1 / Appendix B.1、RFC 9111、RFC 6265、
+                    // RFC 6266、RFC 9530、RFC 10008。分類は本リリース時点の RFC に
+                    // 基づき、将来の RFC 改訂や erratum で規則が変わる可能性がある。
+                    // 詳細は `is_prohibited_trailer_field` の doc を参照。
                     if is_prohibited_trailer_field(&name) {
                         return Err(Error::InvalidData(alloc::format!(
                             "prohibited trailer field: {}",
@@ -549,12 +564,11 @@ impl BodyDecoder {
                         )));
                     }
 
-                    // RFC 9110 Section 6.5.1 ホワイトリスト方式:
-                    // sender は `Trailer:` ヘッダーで事前申告したフィールド名のみ
-                    // trailer-section に置ける (MUST NOT generate a trailer field
-                    // unless ... the sender knows the recipient will accept it)。
-                    // 受信側は申告外のフィールドを reject し、認証ヘッダー等の
-                    // 後付け注入による smuggling 経路を遮断する。
+                    // 本ライブラリの受信側方針として、`Trailer:` ヘッダーで事前申告された
+                    // フィールド名のみを受理する。RFC 9110 Section 6.6.2 の `Trailer`
+                    // ヘッダーは送信者に対する SHOULD であり、申告のないフィールドを
+                    // RFC が一律に拒否することを定めているわけではない。認証ヘッダー等の
+                    // 後付け注入を遮断するための意図的な厳格化である。
                     let name_lower = name.to_ascii_lowercase();
                     if !self.declared_trailers.iter().any(|d| d == &name_lower) {
                         return Err(Error::InvalidData(alloc::format!(

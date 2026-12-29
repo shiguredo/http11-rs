@@ -724,6 +724,37 @@ fn test_chunked_trailer_prohibited_transfer_encoding_error() {
     assert!(result.is_err());
 }
 
+/// トレーラーに禁止フィールド (Cookie) を含むとエラー
+#[test]
+fn test_chunked_trailer_prohibited_cookie_error() {
+    let mut decoder = RequestDecoder::new();
+    let request = "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTrailer: Cookie\r\n\r\n0\r\nCookie: a=b\r\n\r\n";
+    decoder
+        .feed(request.as_bytes())
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+
+    let err = decoder
+        .progress()
+        .expect_err("Cookie は trailer に置けないためエラーになるはず (実装バグ)");
+    match err {
+        Error::InvalidData(message) => {
+            assert_eq!(
+                message, "prohibited trailer field: Cookie",
+                "Cookie は禁止 trailer フィールドとして拒否されるべき (実装バグ)"
+            );
+        }
+        other => {
+            panic!(
+                "prohibited trailer field の InvalidData を期待したが {other:?} だった (実装バグ)"
+            );
+        }
+    }
+}
+
 /// トレーラー数制限超過エラー
 #[test]
 fn test_chunked_trailer_too_many_error() {
@@ -796,13 +827,48 @@ fn test_chunked_trailer_whitelist_accepts_declared_field() {
             .progress()
             .expect("ボディのデコードは成功するはず (実装バグ)")
         {
-            shiguredo_http11::BodyProgress::Complete { trailers } => {
+            BodyProgress::Complete { trailers } => {
                 assert_eq!(trailers.len(), 1);
                 assert!(trailers[0].0 == "X-Checksum");
                 assert_eq!(trailers[0].1, "abc123");
                 break;
             }
-            _ => continue,
+            BodyProgress::Advanced => continue,
+            BodyProgress::NeedData => {
+                panic!("追加データなしで Complete に到達するはず (実装バグ)")
+            }
+        }
+    }
+}
+
+/// RFC 9110 Section 8.8.3: ETag は trailer に置ける
+#[test]
+fn test_chunked_trailer_accepts_permitted_etag() {
+    let mut decoder = ResponseDecoder::new();
+    let response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: ETag\r\n\r\n0\r\nETag: \"abc\"\r\n\r\n";
+    decoder
+        .feed(response.as_bytes())
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    // 進める。Complete に到達するまでループする
+    loop {
+        match decoder
+            .progress()
+            .expect("ボディのデコードは成功するはず (実装バグ)")
+        {
+            BodyProgress::Complete { trailers } => {
+                assert_eq!(trailers.len(), 1);
+                assert_eq!(trailers[0].0, "ETag");
+                assert_eq!(trailers[0].1, "\"abc\"");
+                break;
+            }
+            BodyProgress::Advanced => continue,
+            BodyProgress::NeedData => {
+                panic!("追加データなしで Complete に到達するはず (実装バグ)")
+            }
         }
     }
 }

@@ -2,9 +2,8 @@
 //! デコード経路の panic 安全性を検証する
 //!
 //! 既存 `fuzz_trailer` は `Trailer::parse` 単独、`fuzz_decoder_chunked` は
-//! trailer 部分の生成を含まないため、decoder の `set_declared_trailers` +
-//! `is_prohibited_trailer_field` 経路 (`src/decoder/body.rs:114, 297`) が
-//! 踏まれていない。
+//! trailer 部分の生成を含まないため、`BodyDecoder::set_declared_trailers` と
+//! `is_prohibited_trailer_field` の経路が踏まれていない。
 //!
 //! 本 target は arbitrary で chunks と trailers (name, value) を生成し、
 //! - `Trailer:` ヘッダーで宣言したフィールド名のみ trailer-section に書く

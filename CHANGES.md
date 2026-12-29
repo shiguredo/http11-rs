@@ -164,6 +164,12 @@
   - Initial 状態で最初の境界候補がバッファ先頭または CRLF 直後にある場合だけ境界として扱い、行頭でない候補はプリアンブルとして読み飛ばす
   - `boundary_scan_offset` の overlap と、候補の直後が未到着の場合の再開位置管理は維持する
   - @voluntas
+- [FIX] trailer 禁止フィールド一覧の不足を修正する
+  - 既知の HTTP フィールドのうち、trailer 利用が明示的に許可されたもの以外を禁止する分類に変更し、`Cookie`、`Max-Forwards`、`Location`、`Retry-After`、`Content-Language`、`Content-Location`、`Content-Disposition`、`Content-MD5`、`Cookie2`、`Set-Cookie2` などの禁止フィールドを拒否する
+  - `*` と `Close` は予約されたフィールド名として拒否する
+  - `ETag`、`Accept-Ranges`、`Authentication-Info`、`Proxy-Authentication-Info`、`Content-Digest`、`Repr-Digest` は許可し、`Transfer-Encoding` などの RFC 9112 のフィールドや廃止フィールドも既知フィールドとして判定する。未知の拡張フィールドは従来どおり許可する
+  - `Authentication-Info` / `Proxy-Authentication-Info` は認証スキームが明示的に許可する場合のみ trailer に置けるが、本ライブラリの判定はフィールド名のみで行う
+  - @voluntas
 
 ### misc
 
