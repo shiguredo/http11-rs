@@ -35,6 +35,12 @@
   - `body=None` と `Some(vec![])` のワイヤ上の区別がなくなる。`encode_response_headers` は変更しない
   - HEAD 応答を直接エンコードする場合は呼び出し側が `omit_body(true)` を設定する必要がある。`shiguredo_tokio_http11` server は HEAD 応答で `omit_body(true)` を自動設定する。body=None の CONNECT 2xx 応答では `omit_body(true)` または `encode_response_headers` で Content-Length の自動付与を避け、Transfer-Encoding / Content-Length ヘッダーを持たないことを保証する必要がある
   - @voluntas
+- [CHANGE] `DispositionType::Unknown` が保持する値を検証済みの `DispositionTypeToken` に変更する
+  - `DispositionTypeToken::new` で RFC 6266 Section 4.1 と RFC 9110 Section 5.6.2 のトークンを検証し、`DispositionType::Unknown` に任意の文字列を保持できないようにする
+  - `ContentDisposition::new` のシグネチャは変更しない。`DispositionType::Unknown(String)` を直接構築していた利用者は `DispositionTypeToken::new` を使う形へ移行する
+  - `DispositionType::Unknown` をパターンマッチしていた利用者は `DispositionTypeToken::as_str()` で文字列を取得する。`DispositionTypeToken::new` は入力した ASCII 大文字を小文字化して保持する
+  - `ContentDisposition::parse` の受理挙動と ASCII 小文字化、`Part::new` のシグネチャは変更しない
+  - @voluntas
 - [ADD] QUERY メソッド (RFC 10008) と Accept-Query ヘッダー (RFC 10008 Section 3 / RFC 9651 Structured Fields) のサポートを追加する
   - `Method::QUERY` 定数を追加する (safe, idempotent)
   - `accept_query::AcceptQuery` / `accept_query::MediaRangeItem` / `accept_query::AcceptQueryError` を追加する
@@ -135,6 +141,9 @@
 - [FIX] CONNECT の authority-form で余分なコロンを含む target を受理するのを修正する
   - target 全体を `Host::parse` に渡して port を必須にし、decoder と encoder の両方で `example.com:443:80` や `[::1]:443:80` を拒否する
   - 空 port と userinfo を含む CONNECT target の拒否も回帰テストで固定する
+  - @voluntas
+- [FIX] `DispositionType::Unknown` の未検証トークンによる Content-Disposition ヘッダー注入を修正する
+  - `Display for DispositionType` と `ContentDisposition::new` 経由の `Display` から CR/LF や `;`、`=` を含む未検証トークンを出力できなくする
   - @voluntas
 
 ### misc

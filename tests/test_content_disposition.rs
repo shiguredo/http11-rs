@@ -1,8 +1,9 @@
 //! Content-Disposition のユニットテスト
 
 use shiguredo_http11::content_disposition::{
-    ContentDisposition, ContentDispositionError, DispositionType,
+    ContentDisposition, ContentDispositionError, DispositionType, DispositionTypeToken,
 };
+use shiguredo_http11::{HeaderName, Response, StatusCode};
 
 // ========================================
 // ContentDispositionError のテスト
@@ -48,6 +49,81 @@ fn test_disposition_type_display() {
     assert_eq!(DispositionType::Inline.to_string(), "inline");
     assert_eq!(DispositionType::Attachment.to_string(), "attachment");
     assert_eq!(DispositionType::FormData.to_string(), "form-data");
+}
+
+#[test]
+fn test_disposition_type_token_rejects_invalid_tokens() {
+    let invalid_tokens = [
+        "",
+        "x\r\nX-Evil: 1",
+        "attachment; filename=\"evil\"",
+        "x custom",
+        "x=y",
+        "x;y",
+        "x\ty",
+        "x\0y",
+        "日本語",
+    ];
+
+    for value in invalid_tokens {
+        let result = DispositionTypeToken::new(value);
+        assert!(
+            matches!(
+                &result,
+                Err(ContentDispositionError::InvalidDispositionType)
+            ),
+            "{value:?} は InvalidDispositionType で拒否されるはず (実装バグ): {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_disposition_type_token_normalizes_and_displays() {
+    let token = DispositionTypeToken::new("X-Custom")
+        .expect("有効なトークンの構築は成功するはず (実装バグ)");
+    assert_eq!(token.as_str(), "x-custom");
+    assert_eq!(token.to_string(), "x-custom");
+    assert_eq!(
+        DispositionType::Unknown(token.clone()).to_string(),
+        "x-custom"
+    );
+
+    let cd = ContentDisposition::new(DispositionType::Unknown(token));
+    assert_eq!(cd.to_string(), "x-custom");
+}
+
+// ========================================
+// Response との統合テスト
+// ========================================
+
+#[test]
+fn test_response_content_disposition_unknown_type_encode() {
+    // 有効なカスタム disposition-type は Response::header と encode() を通過する。
+    // CR/LF を含むヘッダー値の拒否は Response の既存検証で確認済み。
+    let token = DispositionTypeToken::new("x-custom")
+        .expect("有効なトークンの構築は成功するはず (実装バグ)");
+    let cd = ContentDisposition::new(DispositionType::Unknown(token)).with_filename("report.txt");
+    let response = Response::with_status(StatusCode::OK)
+        .header(
+            HeaderName::from_static(b"Content-Disposition"),
+            cd.to_string(),
+        )
+        .expect("Content-Disposition の設定は成功するはず (実装バグ)")
+        .body(b"ok".to_vec());
+    let encoded = response
+        .encode()
+        .expect("レスポンスのエンコードは成功するはず (実装バグ)");
+    let encoded =
+        core::str::from_utf8(&encoded).expect("エンコード結果は UTF-8 であるはず (実装バグ)");
+    assert_eq!(
+        encoded.matches("Content-Disposition:").count(),
+        1,
+        "Content-Disposition は 1 行だけ出力されるはず: {encoded:?}"
+    );
+    assert!(
+        encoded.contains("\r\nContent-Disposition: x-custom; filename=\"report.txt\"\r\n"),
+        "Content-Disposition の値が期待と異なる: {encoded:?}"
+    );
 }
 
 // ========================================
@@ -242,14 +318,20 @@ fn test_content_disposition_parse_errors() {
         .expect("Content-Disposition のパースは成功するはず (実装バグ)");
     assert_eq!(
         cd.disposition_type(),
-        DispositionType::Unknown("unknown".to_string())
+        DispositionType::Unknown(
+            DispositionTypeToken::new("unknown")
+                .expect("有効なトークンの構築は成功するはず (実装バグ)")
+        )
     );
 
     let cd = ContentDisposition::parse("download")
         .expect("Content-Disposition のパースは成功するはず (実装バグ)");
     assert_eq!(
         cd.disposition_type(),
-        DispositionType::Unknown("download".to_string())
+        DispositionType::Unknown(
+            DispositionTypeToken::new("download")
+                .expect("有効なトークンの構築は成功するはず (実装バグ)")
+        )
     );
 
     // 不正な disposition-type: トークンとして無効な文字を含む
@@ -697,7 +779,20 @@ fn test_unknown_disposition_type() {
         .expect("Content-Disposition のパースは成功するはず (実装バグ)");
     assert_eq!(
         cd.disposition_type(),
-        DispositionType::Unknown("signal".to_string())
+        DispositionType::Unknown(
+            DispositionTypeToken::new("signal")
+                .expect("有効なトークンの構築は成功するはず (実装バグ)")
+        )
+    );
+
+    let cd = ContentDisposition::parse("x-custom")
+        .expect("Content-Disposition のパースは成功するはず (実装バグ)");
+    assert_eq!(
+        cd.disposition_type(),
+        DispositionType::Unknown(
+            DispositionTypeToken::new("x-custom")
+                .expect("有効なトークンの構築は成功するはず (実装バグ)")
+        )
     );
 }
 
@@ -707,7 +802,10 @@ fn test_unknown_disposition_type_with_params() {
         .expect("Content-Disposition のパースは成功するはず (実装バグ)");
     assert_eq!(
         cd.disposition_type(),
-        DispositionType::Unknown("notification".to_string())
+        DispositionType::Unknown(
+            DispositionTypeToken::new("notification")
+                .expect("有効なトークンの構築は成功するはず (実装バグ)")
+        )
     );
     assert_eq!(cd.parameter("id"), Some("123"));
 }
@@ -718,7 +816,10 @@ fn test_unknown_disposition_type_case_insensitive() {
         .expect("Content-Disposition のパースは成功するはず (実装バグ)");
     assert_eq!(
         cd.disposition_type(),
-        DispositionType::Unknown("custom-type".to_string())
+        DispositionType::Unknown(
+            DispositionTypeToken::new("custom-type")
+                .expect("有効なトークンの構築は成功するはず (実装バグ)")
+        )
     );
 }
 
