@@ -1,7 +1,7 @@
 # body=None のレスポンスが close-delimited になるのを修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-29
 - Branch: feature/fix-response-body-none-framing
 - Polished: 2026-12-27
 
@@ -165,3 +165,17 @@ let bytes = encode_response(&res).expect("エンコードは成功するはず")
 - issues/0154-fix-reverse-proxy-http10-response.md
 - issues/0138-fix-incomplete-message-eof.md
 - issues/closed/0121-fix-response-decoder-close-delimited-eof.md
+
+## 解決方法
+
+- `should_auto_emit_content_length_for_response` を変更し、`body=None` でも 1xx / 204 / 304 以外のステータスで Content-Length と Transfer-Encoding がなく `omit_body(true)` でない場合に `Content-Length: 0` を自動付与するようにした。`encode_response` / `Response::encode` に適用し、`encode_response_headers` は従来どおり自動付与しない。容量見積もりは同じ判定を共有し、`body=None` 用の容量テストを追加した。
+- HEAD / CONNECT 2xx の再エンコード注意と、`encode_response_headers` の既存 Content-Length の検証内容を `src/response.rs`、`src/encoder.rs`、`src/error.rs`、`skills/shiguredo-http11/SKILL.md`、`skills/shiguredo-tokio-http11/SKILL.md` に追記した。`EncodeError` の 205 に関する RFC 帰属も doc と `Display` を修正した。
+- `shiguredo_tokio_http11` server が HEAD 応答で `omit_body(true)` を自動設定するようにし、ハンドラーが `body=None` を返しても `Content-Length: 0` を付与しないようにした。examples とテストハンドラーの冗長な `omit_body` 設定を削除し、`/head-no-content-length` の route と curl テストを追加した。
+- テストを追加した。
+  - `tests/test_encoder/main.rs`: `encode_response_headers` の `body=None`、205 の `body=None` + `omit_body(true)`、HEAD 応答のデコード再エンコード、`omit_body(true)` + 非空ボディ、容量見積もり、205 の `EncodeError` `Display` を固定するテスト。
+  - `pbt/tests/prop_encoder.rs`: `prop_encode_response_body_none_framing` を追加し、200 / 205 / 1xx / 204 / 304 の Content-Length 自動付与、`encode_response` と `Response::encode` の一致、decoder の `BodyKind` を検証した。
+  - `tokio-http11/src/server.rs`: HEAD 応答のボディ抑止と Content-Length 非付与を確認する unit test。
+  - 既存 PBT の close-delimited 前提コメントと `CHANGES.md` の `## develop` の `[CHANGE]` / `[FIX]` を更新した。
+- `/review-diff-code` を 4 周実施し、致命的・重要の指摘が 0 件になるまで修正した。
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib`、`prek run --all-files` が成功した。nginx を含む E2E テストは CI で確認する。
+- 性能チェック: リポジトリ外の criterion 比較で、`body=None` 200 は約 30.2 ns から 32.4 ns (約 +6.2%)、`body=None` 205 は約 34.2 ns から 36.0 ns (約 +5.3%)、`body=Some` 経路は変化なし。`Content-Length: 0` の出力増によるもので、追加の割り当てや走査はない。
