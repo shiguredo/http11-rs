@@ -168,7 +168,8 @@ let bytes = encode_response(&res).expect("エンコードは成功するはず")
 
 ## 解決方法
 
-- `should_auto_emit_content_length_for_response` を変更し、`body=None` でも 1xx / 204 / 304 以外のステータスで Content-Length と Transfer-Encoding がなく `omit_body(true)` でない場合に `Content-Length: 0` を自動付与するようにした。`encode_response` / `Response::encode` に適用し、`encode_response_headers` は従来どおり自動付与しない。容量見積もりは同じ判定を共有し、`body=None` 用の容量テストを追加した。
+- `should_auto_emit_content_length_for_response` を変更し、`body=None` でも 1xx / 204 / 304 以外のステータスで Content-Length と Transfer-Encoding がなく `omit_body(true)` でない場合に `Content-Length: 0` を自動付与するようにした。
+  `encode_response` / `Response::encode` に適用し、`encode_response_headers` は従来どおり自動付与しない。容量見積もりは同じ判定を共有し、`body=None` 用の容量テストを追加した。
 - HEAD / CONNECT 2xx の再エンコード注意と、`encode_response_headers` の既存 Content-Length の検証内容を `src/response.rs`、`src/encoder.rs`、`src/error.rs`、`skills/shiguredo-http11/SKILL.md`、`skills/shiguredo-tokio-http11/SKILL.md` に追記した。`EncodeError` の 205 に関する RFC 帰属も doc と `Display` を修正した。
 - `shiguredo_tokio_http11` server が HEAD 応答で `omit_body(true)` を自動設定するようにし、ハンドラーが `body=None` を返しても `Content-Length: 0` を付与しないようにした。examples とテストハンドラーの冗長な `omit_body` 設定を削除し、`/head-no-content-length` の route と curl テストを追加した。
 - テストを追加した。
