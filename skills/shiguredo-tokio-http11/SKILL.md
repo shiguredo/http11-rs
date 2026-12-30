@@ -65,6 +65,7 @@ assert_eq!(response.status_code(), 200);
 - 接続、TLS ハンドシェイク、1 回の write / read の個別タイムアウトは 30 秒
 - リクエスト送信の開始からレスポンス完了までの総時間上限は既定 300 秒 (`ClientConfig::total_timeout`)。connect と TLS ハンドシェイクはこの上限に含まれない
 - 総時間上限を変える場合は `ClientConfig` を渡して `client::http_request_with_config()` / `client::https_request_with_config()` を使う。期限を超えると `total timeout exceeded` で失敗する
+- `ClientConfig::total_timeout` が 0 の場合は `total_timeout must be greater than zero`、`Instant` に加算できない場合は `total_timeout is too large` で接続前に失敗する
 - 展開後のボディサイズは 64 MiB が上限
 - 展開器単体を使う場合は `client::decompressor::AnyDecompressor::for_encoding()` を使う。未知のエンコーディングはエラーになる
 

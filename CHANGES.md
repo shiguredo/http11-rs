@@ -66,7 +66,7 @@
   - サーバー向けの圧縮、HTTP-date 整形、TLS 設定読み込みを `server` のサブモジュールとして提供する
   - 当面は非公開 (`version = "0.0.0"`, `publish = false`) とする
   - @voluntas
-- [ADD] `tokio-http11` の client に総時間上限を設定する `ClientConfig` と `http_request_with_config` / `https_request_with_config` を追加する
+- [ADD] `shiguredo_tokio_http11` の client に総時間上限を設定する `ClientConfig` と `http_request_with_config` / `https_request_with_config` を追加する
   - `ClientConfig::total_timeout` の既定値は 300 秒で、リクエスト送信の開始からレスポンス完了までの総時間上限を指定する
   - connect と TLS ハンドシェイクは総時間上限に含めず、個別の 30 秒のタイムアウトで抑える
   - @voluntas
@@ -198,7 +198,7 @@
   - `BodyDecoder` が消費位置を保持し、一定量を超えたときだけ前詰めすることで、多数の小さなチャンクを消費するときの、未消費バイト数 B と 1 チャンクのフレーミング長 C に対する O(B²/C) の memmove を解消する。Content-Length と close-delimited の消費も同じ方式にする
   - `remaining` / `take_remaining` / `available_buf` / `mut_buf` / `feed` は未消費データだけを対象にし、物理バッファは `max_buffer_size` 以下に収める
   - @voluntas
-- [FIX] `tokio-http11` の client が 1 バイトずつ遅れて届く応答で総時間に上限なく待機するのを修正する
+- [FIX] `shiguredo_tokio_http11` の client が 1 バイトずつ遅れて届く応答で総時間に上限なく待機するのを修正する
   - リクエスト送信の開始からレスポンス完了までの総時間上限 (既定 300 秒) を設け、write / read には個別の 30 秒と残り時間の短い方を適用する
   - 期限超過時は `total timeout exceeded` を返す
   - @voluntas

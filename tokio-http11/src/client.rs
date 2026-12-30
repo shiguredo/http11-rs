@@ -6,19 +6,34 @@
 pub mod decompressor;
 mod transport;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// リクエスト送信の開始からレスポンス完了までの総時間上限の既定値
+///
+/// 大きなレスポンスを遅い回線で受信する経路を壊さないための安全側の値である。
 const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// `total_timeout` が 0 の場合の設定エラーメッセージ
+const TOTAL_TIMEOUT_ZERO: &str = "total_timeout must be greater than zero";
+/// `total_timeout` が `Instant` に加算できない場合の設定エラーメッセージ
+const TOTAL_TIMEOUT_TOO_LARGE: &str = "total_timeout is too large";
+/// 総時間上限の期限超過エラーメッセージ
+const TOTAL_TIMEOUT_EXCEEDED: &str = "total timeout exceeded";
 
-/// HTTP クライアントの設定
+/// HTTP / HTTPS クライアントの設定
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     /// リクエスト送信の開始からレスポンス完了までの総時間上限
     ///
     /// 既定値は 300 秒。connect と TLS ハンドシェイクはこの上限に含まれず、
-    /// 個別の 30 秒のタイムアウトで抑える。write と read には、個別の
-    /// 30 秒とこの残り時間の短い方を適用する。
+    /// 個別の 30 秒のタイムアウトで抑える。write_all / flush / read には、
+    /// 個別の 30 秒とこの残り時間の短い方を適用する。
+    ///
+    /// 0 または `Instant` に加算できない値は設定エラーとなり、
+    /// `http_request_with_config` / `https_request_with_config` は接続前に
+    /// エラーを返す。エラーメッセージはそれぞれ
+    /// `total_timeout must be greater than zero` と
+    /// `total_timeout is too large` である。
     pub total_timeout: Duration,
 }
 
@@ -38,10 +53,10 @@ impl ClientConfig {
     /// 接続前に呼ぶ。
     fn validate(&self) -> Result<(), crate::Error> {
         if self.total_timeout.is_zero() {
-            return Err("total_timeout must be greater than zero".into());
+            return Err(TOTAL_TIMEOUT_ZERO.into());
         }
         if Instant::now().checked_add(self.total_timeout).is_none() {
-            return Err("total_timeout is too large".into());
+            return Err(TOTAL_TIMEOUT_TOO_LARGE.into());
         }
         Ok(())
     }
