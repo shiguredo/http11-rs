@@ -206,6 +206,10 @@
   - `feed` で追加後の `buffer.len()` が `max_buffer_size` を超える場合に消費済みの先頭部分を前詰めし、`buffer.len()` を上限以下に保つ
   - 前詰め時に `pending_part_headers.body_start` と各走査オフセットを補正する。未消費データ長の上限判定と `BufferOverflow` の `size` は維持する
   - @voluntas
+- [FIX] MultipartParser がパート先頭の空行を読み飛ばして後続をヘッダーとして受理するのを修正する
+  - ヘッダー部の先頭が空行の場合はヘッダー部が空であるとして `MissingContentDisposition` で拒否する
+  - ヘッダー行の空行スキップを削除し、境界行の直後に空行が 1 つだけ続く入力も、従来の `Incomplete` や `InvalidHeader` から `MissingContentDisposition` に変更する
+  - @voluntas
 
 ### misc
 

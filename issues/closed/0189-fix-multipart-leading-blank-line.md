@@ -1,7 +1,7 @@
 # MultipartParser がパート先頭の空行を読み飛ばして後続をヘッダーとして受理するのを修正する
 
 - Created: 2026-12-30
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-30
 - Branch: feature/fix-multipart-leading-blank-line
 - Polished: 2026-12-30
 
@@ -62,3 +62,25 @@ RFC 2046 Section 5.1 は body part をヘッダー領域、空行、ボディ領
 - issues/closed/0163-fix-multipart-part-header-validation.md
 - issues/closed/0164-fix-multipart-initial-boundary-line-start.md
 - issues/0190-refactor-split-test-multipart.md (open)
+
+## 解決方法
+
+- `src/multipart.rs` の `MultipartParser::parse_part_headers` で、`self.buffer[self.pos..]` が `\r\n` で始まる場合はヘッダー部が空であると判定し、`\r\n\r\n` 探索とヘッダー行ループより前に `MissingContentDisposition` を返すようにした。
+  - `header_scan_offset` は進めない。後続の `Content-Disposition` や `Content-Type` をヘッダーとして解析しない。
+  - 境界行の直後に CRLF が 1 つだけ続く入力 (`--<boundary>\r\n\r\nvalue`) は、従来の `Incomplete` から `MissingContentDisposition` になる。RFC 2046 Section 5.1.1 に合わせた意図的な挙動変更である。
+  - RFC 2046 Section 5.1 / 5.1.1 のヘッダー終端の解釈、RFC 2046 自体は空ヘッダー部を許容すること、RFC 7578 Section 4.2 の `Content-Disposition` MUST により拒否すること、将来の RFC 改訂や erratum で規則が変わる可能性を実装コメントに明記した。
+- ヘッダー行ループから `if line.is_empty() { continue; }` を削除した。`header_end` は最初の `\r\n\r\n` で決めるため、先頭空行の早期 return 後の通常の `header_bytes` に空行は含まれない。空行が現れた場合は `split_once(':')` の失敗で `InvalidHeader` になる防御的な分岐である。
+- `tests/test_multipart.rs` に回帰テストを追加した。
+  - 先頭の空行の後に `Content-Disposition` が続く入力 → `MissingContentDisposition`
+  - 先頭の空行の後に不正な `Content-Type` が続く入力 → `MissingContentDisposition` (修正前は `InvalidHeader` で、判別可能)
+  - 境界行の直後に空行が 1 つだけ続く入力 → `MissingContentDisposition` (修正前は `Incomplete`)
+  - ヘッダー部が非空でボディが CRLF で始まるパート → 正常に受理し、ボディ先頭の CRLF を保持する
+  - 1 バイトずつ feed した先頭空行のパート → `MissingContentDisposition`
+  - 2 つ目のパートの先頭が空行の場合 → `MissingContentDisposition`
+- 修正前の develop (`0bab739`) の一時 worktree で、追加した回帰テストのうち 5 件 (Content-Disposition、Content-Type、single CRLF、1 バイト feed、2 つ目のパート) が失敗することを確認した。正常系のボディ先頭 CRLF テストは修正前後とも成功する。
+- 検証: `make fmt`、`make clippy`、`make check`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib` (44 passed)、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイルに対する `prek run --files` が成功した。
+  - `cargo test --lib multipart` (26 passed)、`cargo test --test test_multipart` (57 passed) も成功した。nginx を含む E2E テストはローカルで実行せず、CI の e2e-test で確認する。
+- review-diff-code を 3 周実施し、各周で致命的・重要な指摘は 0 件だった。
+  - 1 周目: コメントの用語統一、テストコメントの補足、2 つ目のパートの先頭空行テスト、CHANGES の表現を反映した。
+  - 2 周目: Content-Type テストを不正値にして判別可能にし、single CRLF テストの根拠と名前、CHANGES の表現、実装コメントの用語と不変条件を整えた。
+  - 3 周目: CHANGES の旧挙動の表現、RFC 2046 と RFC 7578 の関係のコメント、ボディ先頭が CRLF の正常系テストを追加した。
