@@ -47,6 +47,12 @@ const DECOMPRESS_OUTPUT_CAP: usize = 8192;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// 総時間上限の期限超過エラーメッセージ
 const TOTAL_TIMEOUT_EXCEEDED: &str = "total timeout exceeded";
+/// リクエスト書き込みの個別タイムアウトメッセージ
+const REQUEST_WRITE_TIMED_OUT: &str = "request write timed out";
+/// リクエスト flush の個別タイムアウトメッセージ
+const REQUEST_FLUSH_TIMED_OUT: &str = "request flush timed out";
+/// 読み取りの個別タイムアウトメッセージ
+const READ_TIMED_OUT: &str = "read timed out";
 /// 展開後のボディサイズ上限
 ///
 /// `ResponseDecoder` の `max_body_size` は圧縮後のバイト数に適用されるため、
@@ -106,7 +112,7 @@ where
     match tokio::time::timeout(timeout, stream.write_all(request_bytes)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Err(timeout_error(deadline, "request write timed out")),
+        Err(_) => return Err(timeout_error(deadline, REQUEST_WRITE_TIMED_OUT)),
     }
     let Some(timeout) = effective_timeout(deadline) else {
         return Err(TOTAL_TIMEOUT_EXCEEDED.into());
@@ -114,7 +120,7 @@ where
     match tokio::time::timeout(timeout, stream.flush()).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Err(timeout_error(deadline, "request flush timed out")),
+        Err(_) => return Err(timeout_error(deadline, REQUEST_FLUSH_TIMED_OUT)),
     }
     Ok(Instant::now())
 }
@@ -136,7 +142,7 @@ where
     match tokio::time::timeout(timeout, stream.read(buf)).await {
         Ok(Ok(n)) => Ok(n),
         Ok(Err(e)) => Err(e.into()),
-        Err(_) => Err(timeout_error(deadline, "read timed out")),
+        Err(_) => Err(timeout_error(deadline, READ_TIMED_OUT)),
     }
 }
 
@@ -167,8 +173,9 @@ pub async fn http_request(
 /// 設定を指定して平文 HTTP で 1 リクエスト送信して 1 レスポンスを受信する
 ///
 /// 引数と戻り値は [`http_request`] と同じで、`config` で総時間上限を指定する。
-/// 設定は接続前に検証し、`total_timeout` が 0 または `Instant` に加算できない
-/// 場合は接続せずにエラーを返す。
+/// 設定は接続前に検証し、`total_timeout` が 0 または期限を計算できない値の
+/// 場合は接続せずにエラーを返す。総時間上限を超えると `total timeout exceeded`
+/// で失敗する。
 pub async fn http_request_with_config(
     host: &str,
     port: u16,
@@ -216,8 +223,9 @@ pub async fn https_request(
 /// 設定を指定して HTTPS で 1 リクエスト送信して 1 レスポンスを受信する
 ///
 /// 引数と戻り値は [`https_request`] と同じで、`config` で総時間上限を指定する。
-/// 設定は接続前に検証し、`total_timeout` が 0 または `Instant` に加算できない
-/// 場合は接続せずにエラーを返す。
+/// 設定は接続前に検証し、`total_timeout` が 0 または期限を計算できない値の
+/// 場合は接続せずにエラーを返す。総時間上限を超えると `total timeout exceeded`
+/// で失敗する。
 pub async fn https_request_with_config(
     host: &str,
     port: u16,
@@ -310,8 +318,9 @@ where
         }
     }
 
-    // ボディ完了後、応答を構築する直前にも期限を確認する。応答の構築と
-    // timing ログの出力は完了判定に含めない。
+    // ボディ完了の検出直後に、期限超過後に応答を返さないための最終確認を行う。
+    // 検出時刻ではなく確認時刻で判定し、応答の構築と timing ログの出力は
+    // 完了判定に含めない。
     if Instant::now() >= deadline {
         return Err(TOTAL_TIMEOUT_EXCEEDED.into());
     }

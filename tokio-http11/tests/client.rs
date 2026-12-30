@@ -166,7 +166,7 @@ async fn http_request_with_config_total_timeout_for_slow_response() {
     });
     let request_bytes = build_get_request();
     let config = ClientConfig {
-        total_timeout: Duration::from_millis(200),
+        total_timeout: Duration::from_secs(1),
     };
 
     let result = tokio::time::timeout(
@@ -210,7 +210,7 @@ async fn http_request_with_config_total_timeout_for_stalled_response() {
     });
     let request_bytes = build_get_request();
     let config = ClientConfig {
-        total_timeout: Duration::from_millis(200),
+        total_timeout: Duration::from_secs(1),
     };
 
     let result = tokio::time::timeout(
@@ -220,6 +220,50 @@ async fn http_request_with_config_total_timeout_for_stalled_response() {
     .await
     .expect("クライアントが時間内に終了しなかった");
     let err = result.expect_err("ボディが届かない応答は総時間上限で失敗するはず (実装バグ)");
+    assert!(
+        err.to_string().contains("total timeout exceeded"),
+        "総時間上限のエラーメッセージが異なる: {err} (実装バグ)"
+    );
+
+    server.abort();
+    let _ = server.await;
+}
+
+/// 送信が詰まる状況でも総時間上限で失敗する
+#[tokio::test]
+async fn http_request_with_config_total_timeout_for_blocked_write() {
+    let (listener, port) = bind_local_listener().await;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .expect("テストサーバーの接続受付は成功するはず (実装バグ)");
+        // リクエストを読まずに待機し、クライアントの write_all を詰まらせる
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        drop(stream);
+    });
+    // ソケットバッファを十分に超えるサイズのボディを送信する
+    let body = vec![b'x'; 16 * 1024 * 1024];
+    let request_bytes = Request::new("POST", "/")
+        .expect("リクエストの構築は成功するはず (実装バグ)")
+        .header("Host", "127.0.0.1")
+        .expect("Host ヘッダーの設定は成功するはず (実装バグ)")
+        .header("Content-Length", &body.len().to_string())
+        .expect("Content-Length ヘッダーの設定は成功するはず (実装バグ)")
+        .body(body)
+        .encode()
+        .expect("リクエストのエンコードは成功するはず (実装バグ)");
+    let config = ClientConfig {
+        total_timeout: Duration::from_millis(200),
+    };
+
+    let result = tokio::time::timeout(
+        READ_TIMEOUT,
+        http_request_with_config("127.0.0.1", port, "POST", &request_bytes, config),
+    )
+    .await
+    .expect("クライアントが時間内に終了しなかった");
+    let err = result.expect_err("送信が詰まる場合は総時間上限で失敗するはず (実装バグ)");
     assert!(
         err.to_string().contains("total timeout exceeded"),
         "総時間上限のエラーメッセージが異なる: {err} (実装バグ)"

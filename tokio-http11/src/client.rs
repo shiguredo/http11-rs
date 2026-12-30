@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use crate::Error;
 
-/// リクエスト送信の開始からレスポンス完了までの総時間上限の既定値
+/// リクエスト送信の開始からレスポンスのボディ完了までの総時間上限の既定値
 ///
 /// 大きなレスポンスを遅い回線で受信する経路を壊さないための安全側の値である。
 const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -30,7 +30,9 @@ pub struct ClientConfig {
     /// 個別の 30 秒とこの残り時間の短い方を適用する。
     /// 応答の構築と timing ログの出力は完了判定に含めない。
     ///
-    /// 0 または `Instant` に加算できない値は設定エラーとなり、
+    /// 総時間上限を超えると `total timeout exceeded` で失敗する。
+    ///
+    /// 0 または期限を計算できない値は設定エラーとなり、
     /// `http_request_with_config` / `https_request_with_config` は接続前に
     /// エラーを返す。エラーメッセージはそれぞれ
     /// `total_timeout must be greater than zero` と
