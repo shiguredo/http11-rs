@@ -1161,28 +1161,13 @@ fn test_multipart_parser_dash_boundary_long_padding_byte_by_byte() {
         b"\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--b--\r\n",
     );
 
-    let mut parser =
-        MultipartParser::new("b").expect("マルチパートのパースは成功するはず (実装バグ)");
-    let mut parts = Vec::new();
-    for byte in &body {
-        parser
-            .feed(core::slice::from_ref(byte))
-            .expect("マルチパートのパースは成功するはず (実装バグ)");
-        loop {
-            match parser.next_part() {
-                Ok(Some(part)) => parts.push(part),
-                Ok(None) => break,
-                Err(MultipartError::Incomplete) => break,
-                Err(e) => panic!("予期しないエラー: {e:?}"),
-            }
-        }
-    }
+    let (parts, finished) = parse_byte_by_byte_parts("b", &body);
 
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].name(), Some("a"));
     assert_eq!(parts[0].body(), b"hello");
     assert!(
-        parser.is_finished(),
+        finished,
         "終端境界まで feed した後は is_finished() == true になるはず (実装バグ)"
     );
 }

@@ -259,26 +259,28 @@ pub struct MultipartParser {
     /// 境界が見つからず `Incomplete` を返すときは haystack 末尾から
     /// `needle.len() - 1` バイトの overlap を残した位置を保存する。`InPart` の
     /// ボディ境界検索では `body_start` 以上に揃える。Initial で行頭の境界候補を
-    /// 見つけたが直後が未到着のときは、その候補位置を保存して次回同じ候補から
-    /// 再開する。transport-padding の走査途中で止まった場合は `padding_scan_offset` に
-    /// 走査位置を保存し、次回は候補探索をスキップする。パートを切り出して状態遷移する
-    /// ときは `pos` を保存する。
+    /// 見つけたが直後の 2 バイト判定が完了できないときは、その候補位置を保存する。
+    /// 候補直後の transport-padding の走査位置は `padding_scan_offset` に保存し、
+    /// 次回は候補探索をスキップして padding の続きから走査する。パートを切り出して
+    /// 状態遷移するときは `pos` を保存する。
     ///
     /// Sans I/O で feed が複数回に分かれた場合、毎回 `&self.buffer[self.pos..]` 全体を
     /// 再走査すると O(N²·M) になり、`max_buffer_size` 範囲内でも攻撃者が CPU を
     /// 浪費させる経路を生む。本フィールドにより、境界が見つからない場合の再走査を
     /// 末尾の overlap のみに抑え、境界候補の直後判定待ちでは同じ候補だけを再判定する。
     ///
-    /// 検索開始位置は、`Initial` では `max(self.pos, self.boundary_scan_offset)`、
-    /// `InPart` のボディ境界検索では `max(body_start, self.boundary_scan_offset)` で
-    /// 算出する (pos が前進した場合は scan_offset が古いオフセットを指していても無害)。
+    /// 検索開始位置は、`padding_scan_offset` が `None` のときは `Initial` で
+    /// `max(self.pos, self.boundary_scan_offset)`、`InPart` のボディ境界検索では
+    /// `max(body_start, self.boundary_scan_offset)` で算出する (pos が前進した場合は
+    /// scan_offset が古いオフセットを指していても無害)。
     boundary_scan_offset: usize,
-    /// `Initial` の transport-padding 走査の再開位置 (絶対オフセット)
+    /// `Initial` で境界候補の直後の transport-padding 走査を再開する位置 (絶対オフセット)
     ///
-    /// 境界候補の直後の transport-padding が途中で尽きた場合、次回は候補探索と
-    /// 行頭判定をスキップし、この位置から transport-padding の走査を続ける。
-    /// `None` のときは padding の再開待ちではない。候補位置は `boundary_scan_offset`
-    /// に保存する。
+    /// 候補直後の 2 バイト判定が完了できず `Incomplete` を返す場合 (padding が 0 バイトの
+    /// 場合を含む) に `Some(padded)` を保存する。次回は候補探索と行頭判定をスキップし、
+    /// この位置から transport-padding の走査を続ける。`None` のときは padding の再開待ち
+    /// ではない。候補位置は `boundary_scan_offset` に保存する。`Some` になるのは `Initial`
+    /// だけで、状態遷移、`InvalidPart`、`Incomplete` 以外のエラーで `None` に戻す。
     padding_scan_offset: Option<usize>,
 }
 
@@ -511,8 +513,8 @@ impl MultipartParser {
                     // padding の途中から再開する場合は、検証済みの候補を再探索せず
                     // 走査済みの位置から続ける。候補位置は `boundary_scan_offset` が
                     // 保持している。
-                    let (candidate, mut padded) = match self.padding_scan_offset {
-                        Some(padding_offset) => (self.boundary_scan_offset, padding_offset),
+                    let mut padded = match self.padding_scan_offset {
+                        Some(padding_offset) => padding_offset,
                         None => {
                             let mut search_start = self.pos.max(self.boundary_scan_offset);
                             loop {
@@ -539,18 +541,19 @@ impl MultipartParser {
                                 }
 
                                 // 候補が見つかったら、その位置を保存して padding の
-                                // 走査に進む。次回 feed で padding が途中の場合は
-                                // 同じ候補から再開する。
+                                // 走査に進む。次回 feed で 2 バイト判定が完了できない
+                                // 場合は候補探索をスキップして padding 走査を再開する。
                                 self.boundary_scan_offset = candidate;
-                                break (candidate, candidate + self.first_delimiter.len());
+                                break candidate + self.first_delimiter.len();
                             }
                         }
                     };
 
                     // RFC 2046 Section 5.1.1: `dash-boundary transport-padding CRLF body-part`
                     // または close-delimiter (`dash-boundary "--"`)。transport-padding は
-                    // `*LWSP-char` (SP / HTAB)。本実装は受信側のロバストネス原則で
-                    // SP / HTAB を寛容に受理する。
+                    // `*LWSP-char` (SP / HTAB)。RFC 2046 Section 5.1.1 は受信者が
+                    // transport-padding を扱えることを MUST としているため、
+                    // 本実装は SP / HTAB を受理する。
                     // 将来 RFC 改訂で transport-padding が拡張される可能性がある。
                     while padded < self.buffer.len() && matches!(self.buffer[padded], b' ' | b'\t')
                     {
@@ -561,14 +564,13 @@ impl MultipartParser {
                         // 次回は padding の走査済み位置から続けるため、
                         // `padding_scan_offset` に保存する。候補位置は
                         // `boundary_scan_offset` に保持している。
-                        self.boundary_scan_offset = candidate;
                         self.padding_scan_offset = Some(padded);
                         return Err(MultipartError::Incomplete);
                     }
                     let head = &self.buffer[padded..padded + 2];
                     if head == b"\r\n" {
                         self.pos = padded + 2;
-                        // 状態遷移したので scan_offset を pos に揃える
+                        // 状態遷移したので scan_offset を pos に揃え、padding の再開待ちを解除する
                         self.boundary_scan_offset = self.pos;
                         self.header_scan_offset = self.pos;
                         self.padding_scan_offset = None;
@@ -582,7 +584,7 @@ impl MultipartParser {
                         self.padding_scan_offset = None;
                         return Ok(None);
                     } else {
-                        // CRLF でも `--` でもない場合は RFC 2046 §5.1.1 違反。
+                        // CRLF でも `--` でもない場合は RFC 2046 Section 5.1.1 違反。
                         // 旧実装は `starts_with(b"\r\n")` スキップを経由して
                         // そのまま `InPart` に遷移していたが、これは
                         // multipart parser differential の足場になっていた。
@@ -663,6 +665,9 @@ impl MultipartParser {
                                 self.boundary_scan_offset.saturating_sub(drained);
                             self.header_scan_offset =
                                 self.header_scan_offset.saturating_sub(drained);
+                            // 現状の状態遷移では Initial から InPart へ遷移する時点で
+                            // padding_scan_offset は None になるため到達しない。
+                            // 将来 Initial 以外で drain する変更に備えて補正する。
                             if let Some(offset) = self.padding_scan_offset {
                                 self.padding_scan_offset = Some(offset.saturating_sub(drained));
                             }
@@ -1455,19 +1460,19 @@ mod tests {
         let mut parser = MultipartParser::new("boundary")
             .expect("マルチパートのパースは成功するはず (実装バグ)");
         parser
-            .feed(b"--boundary ")
+            .feed(b"preamble\r\n--boundary ")
             .expect("マルチパートのパースは成功するはず (実装バグ)");
         assert!(matches!(
             parser.next_part(),
             Err(MultipartError::Incomplete)
         ));
         assert_eq!(
-            parser.boundary_scan_offset, 0,
+            parser.boundary_scan_offset, 10,
             "候補位置が boundary_scan_offset に保存されるはず (実装バグ)"
         );
         assert_eq!(
             parser.padding_scan_offset,
-            Some(11),
+            Some(21),
             "padding の走査済み位置が保存されるはず (実装バグ)"
         );
 
@@ -1480,7 +1485,7 @@ mod tests {
         ));
         assert_eq!(
             parser.padding_scan_offset,
-            Some(12),
+            Some(22),
             "padding の再開位置が前進するはず (実装バグ)"
         );
     }
@@ -1525,6 +1530,7 @@ mod tests {
             .expect("走査済みの padding を再走査せずにパートを取得できるはず (実装バグ)");
         assert_eq!(part.name(), Some("x"));
         assert_eq!(part.body(), b"value");
+        assert_eq!(parser.padding_scan_offset, None);
         assert!(
             parser.is_finished(),
             "終端境界まで処理した後は is_finished() == true になるはず (実装バグ)"
