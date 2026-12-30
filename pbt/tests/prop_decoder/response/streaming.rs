@@ -325,12 +325,12 @@ fn prop_streaming_decode_response() -> noprop::TestResult {
                             "Content-Length not allowed for {} response (RFC 9110 Section 8.6)",
                             status_code
                         ),
-                        "1xx / 204 の Content-Length エラーメッセージが異なる"
+                        "1xx / 204 の Content-Length エラーメッセージが異なる (実装バグ)"
                     );
                 }
                 other => {
                     panic!(
-                        "{} + Content-Length: InvalidData を期待したが {other:?} だった",
+                        "{} + Content-Length: InvalidData を期待したが {other:?} だった (実装バグ)",
                         status_code
                     );
                 }
@@ -449,8 +449,8 @@ fn prop_response_decode_headers_multiple_no_body_messages() -> noprop::TestResul
         let mut decoder = ResponseDecoder::new();
         for i in 0..count {
             let status = base_status + i as u16;
-            // 204 は Content-Length を禁止するため (RFC 9110 Section 8.6)、205 に置き換える。
-            let status = if status == 204 { 205 } else { status };
+            // 204 は Content-Length を禁止するため (RFC 9110 Section 8.6)、bodyless な 304 に置き換える。
+            let status = if status == 204 { 304 } else { status };
             let data = format!("HTTP/1.1 {} OK\r\nContent-Length: 0\r\n\r\n", status);
             decoder
                 .feed(data.as_bytes())
@@ -459,7 +459,7 @@ fn prop_response_decode_headers_multiple_no_body_messages() -> noprop::TestResul
 
         for i in 0..count {
             let status = base_status + i as u16;
-            let status = if status == 204 { 205 } else { status };
+            let status = if status == 204 { 304 } else { status };
             let (head, _) = decoder
                 .decode_headers()
                 .expect("結果は存在するはず (実装バグ)")

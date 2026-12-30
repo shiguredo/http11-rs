@@ -319,12 +319,12 @@ fn test_connect_1xx_rejects_forbidden_headers() {
                 Error::InvalidData(message) => {
                     assert_eq!(
                         message, expected,
-                        "CONNECT + {status} + {header:?} のエラーメッセージが異なる"
+                        "CONNECT + {status} + {header:?} のエラーメッセージが異なる (実装バグ)"
                     );
                 }
                 other => {
                     panic!(
-                        "CONNECT + {status} + {header:?}: InvalidData を期待したが {other:?} だった"
+                        "CONNECT + {status} + {header:?}: InvalidData を期待したが {other:?} だった (実装バグ)"
                     );
                 }
             }

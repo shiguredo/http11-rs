@@ -25,10 +25,13 @@ use shiguredo_http11::{
 fn assert_invalid_data_message<T>(result: Result<T, Error>, expected: &str, label: &str) {
     match result {
         Err(Error::InvalidData(message)) => {
-            assert_eq!(message, expected, "{label}: エラーメッセージが異なる");
+            assert_eq!(
+                message, expected,
+                "{label}: エラーメッセージが異なる (実装バグ)"
+            );
         }
-        Err(other) => panic!("{label}: InvalidData を期待したが {other:?} だった"),
-        Ok(_) => panic!("{label}: エラーを期待したが Ok だった"),
+        Err(other) => panic!("{label}: InvalidData を期待したが {other:?} だった (実装バグ)"),
+        Ok(_) => panic!("{label}: エラーを期待したが Ok だった (実装バグ)"),
     }
 }
 
@@ -69,25 +72,6 @@ fn test_head_accepts_valid_transfer_encoding() {
         .expect("結果は存在するはず (実装バグ)")
         .expect("ボディのデコードは成功するはず (実装バグ)");
     assert_eq!(result.1, BodyKind::None);
-}
-
-/// HEAD レスポンスで値の異なる Content-Length はエラー
-///
-/// RFC 9112 Section 6.3 item 5: 不正な Content-Length は回復不能エラーとして扱う。
-#[test]
-fn test_head_rejects_mismatched_content_length() {
-    let mut decoder = ResponseDecoder::new();
-    decoder.set_request_method("HEAD");
-    let response = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nContent-Length: 200\r\n\r\n";
-    decoder
-        .feed(response.as_bytes())
-        .expect("ボディのデコードは成功するはず (実装バグ)");
-
-    assert_invalid_data_message(
-        decoder.decode_headers(),
-        "invalid Content-Length: mismatched values",
-        "HEAD + 値の異なる Content-Length",
-    );
 }
 
 /// 1xx / 204 で Transfer-Encoding と Content-Length の両方があればエラー
@@ -185,7 +169,7 @@ fn test_1xx_204_reject_transfer_encoding() {
 /// 1xx / 204 の禁止は HEAD 応答の Content-Length / Transfer-Encoding 許可より優先する。
 #[test]
 fn test_head_with_1xx_204_rejects_forbidden_headers() {
-    for status in [100u16, 204] {
+    for status in [100u16, 101, 204] {
         for (header, expected) in [
             (
                 "Content-Length: 5\r\n",
@@ -244,9 +228,11 @@ fn test_304_head_reject_invalid_content_length() {
     }
 }
 
-/// 304 / HEAD で値の異なるカンマ区切り Content-Length はエラー
+/// 304 / HEAD で値の異なるカンマ区切り Content-Length と重複ヘッダー行はエラー
+///
+/// RFC 9112 Section 6.3 item 5: 値の異なる Content-Length は回復不能エラーとして扱う。
 #[test]
-fn test_304_head_reject_mismatched_content_length_list() {
+fn test_304_head_reject_mismatched_content_length() {
     for (label, method, status, reason) in [
         ("304", None, 304, "Not Modified"),
         ("HEAD", Some("HEAD"), 200, "OK"),
@@ -371,7 +357,7 @@ fn test_304_head_accept_same_value_content_length() {
             assert_eq!(
                 result.1,
                 BodyKind::None,
-                "{label}: BodyKind::None になるはず"
+                "{label}: BodyKind::None になるはず (実装バグ)"
             );
         }
     }
@@ -400,7 +386,7 @@ fn test_304_head_accept_empty_transfer_encoding() {
         assert_eq!(
             result.1,
             BodyKind::None,
-            "{label}: BodyKind::None になるはず"
+            "{label}: BodyKind::None になるはず (実装バグ)"
         );
     }
 }
@@ -426,7 +412,7 @@ fn test_1xx_204_without_forbidden_headers_is_none() {
         assert_eq!(
             result.1,
             BodyKind::None,
-            "{status}: BodyKind::None になるはず"
+            "{status}: BodyKind::None になるはず (実装バグ)"
         );
     }
 }
@@ -438,7 +424,11 @@ fn test_1xx_204_without_forbidden_headers_is_none() {
 #[test]
 fn test_non_http11_1xx_204_rejects_content_length() {
     for version in ["HTTP/1.0", "RTSP/1.0"] {
-        for (status, reason) in [(100, "Continue"), (204, "No Content")] {
+        for (status, reason) in [
+            (100, "Continue"),
+            (101, "Switching Protocols"),
+            (204, "No Content"),
+        ] {
             let mut decoder = ResponseDecoder::new();
             let response = format!("{version} {status} {reason}\r\nContent-Length: 5\r\n\r\n");
             decoder
@@ -484,7 +474,7 @@ fn test_304_head_do_not_apply_max_body_size() {
         assert_eq!(
             result.1,
             BodyKind::None,
-            "{label}: max_body_size に関係なく BodyKind::None になるはず"
+            "{label}: max_body_size に関係なく BodyKind::None になるはず (実装バグ)"
         );
     }
 }

@@ -514,8 +514,9 @@ impl<D: Decompressor> ResponseDecoder<D> {
         // 終わる。これはボディ長の決定規則であり、フレーミングヘッダーの妥当性検証を
         // 免除しないため、bodyless 早期 return の前にフレーミングヘッダーを検証する。
         // RFC 9110 Section 9.1: メソッドトークンは case-sensitive。
-        // 205 は status_has_body が true を返すためここではマッチしない
-        // (CONNECT 2xx の 205 は上の分岐で Tunnel を返す)。後続の TE/CL 解析に進む
+        // HEAD 以外の 205 は status_has_body が true を返すためここではマッチしない
+        // (CONNECT 2xx の 205 は上の分岐で Tunnel を返す)。HEAD + 205 はここで
+        // bodyless として扱う。HEAD 以外の後続の TE/CL 解析に進む
         // (RFC 9110 Section 15.3.6: 送信者制約のみ)。
         // 将来 RFC が改訂されてステータスコードの分類が変わる可能性がある。
         if self.request_method.as_deref().is_some_and(|m| m == "HEAD")
@@ -563,12 +564,18 @@ impl<D: Decompressor> ResponseDecoder<D> {
     ///
     /// 1xx / 204 以外の HEAD 応答と 304 は Transfer-Encoding と Content-Length の
     /// 存在を許可する (RFC 9112 Section 6.1 / RFC 9110 Section 8.6)。Transfer-Encoding
-    /// の構文は RFC 9112 Section 7.1、Content-Length の ABNF と値の異なる重複は
-    /// RFC 9110 Section 8.6 と RFC 9112 Section 6.3 item 5、Transfer-Encoding と
-    /// Content-Length の共存は RFC 9112 Section 6.3 item 3 に従って検証する。検証結果の
-    /// ボディ種別は使わない。HEAD 応答の Content-Length が同じリクエストを GET にした
-    /// 場合の表現長と一致するか、304 の Content-Length が仮想的な 200 応答の表現長と
-    /// 一致するかは検証できないため確認しない。
+    /// の構文は RFC 9112 Section 6.1 と RFC 9110 Section 10.1.4、chunked の制約は
+    /// RFC 9112 Section 7.1、Content-Length の ABNF と値の異なる重複は RFC 9110
+    /// Section 8.6 と RFC 9112 Section 6.3 item 5、Transfer-Encoding と Content-Length
+    /// の共存は RFC 9112 Section 6.3 item 3 に従って検証する。検証結果のボディ種別は
+    /// 使わない。空の Transfer-Encoding と同一値の Content-Length 重複ヘッダー行は
+    /// 受理する。HEAD 応答の Content-Length が同じリクエストを GET にした場合の表現長と
+    /// 一致するか、304 の Content-Length が仮想的な 200 応答の表現長と一致するかは
+    /// 検証できないため確認しない。`max_body_size` も適用しない。CONNECT 2xx は
+    /// 呼び出し元のトンネル判定で処理されるため対象外とする。
+    ///
+    /// これらのエラーは framing fault であり、呼び出し側が接続を閉じる責務を持つ
+    /// (RFC 9112 Section 6.3 item 3 / item 5)。
     ///
     /// 本実装は本リリース時点の RFC 9110 Section 8.6 と RFC 9112 Section 6.1 / 6.3 に
     /// 基づく。将来の RFC 改訂や erratum で規則が変更される可能性がある。

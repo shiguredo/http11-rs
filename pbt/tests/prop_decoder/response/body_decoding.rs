@@ -475,11 +475,13 @@ fn prop_1xx_rejects_transfer_encoding() -> noprop::TestResult {
                         "Transfer-Encoding not allowed for {} response (RFC 9112 Section 6.1)",
                         status
                     ),
-                    "1xx の Transfer-Encoding エラーメッセージが異なる"
+                    "1xx の Transfer-Encoding エラーメッセージが異なる (実装バグ)"
                 );
             }
             other => {
-                panic!("1xx + Transfer-Encoding: InvalidData を期待したが {other:?} だった");
+                panic!(
+                    "1xx + Transfer-Encoding: InvalidData を期待したが {other:?} だった (実装バグ)"
+                );
             }
         }
         Ok(())
