@@ -11,6 +11,7 @@
 //! - absolute-form の IPv6 ブラケット整合性検証
 //! - Transfer-Encoding token の RFC 9110 token 規則検証
 //! - chunk-ext の ABNF 検証 (chunk-ext-name / chunk-ext-val / quoted-string)
+//! - chunked 完了後のパイプライン処理
 //!
 //! ## なぜ PBT (Property-Based Testing) ではテストできないのか
 //!

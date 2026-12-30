@@ -4,6 +4,7 @@
 //!   `progress` / `take_remaining`) の混在エラー
 //! - `consume_body(0)` / トンネル中の `consume_body` / 残量超過の `consume_body` エラー
 //! - CONNECT メソッドへの 2xx レスポンスでのトンネル化と非トンネル化の判定
+//! - chunked 完了後の streaming API によるパイプライン処理
 
 use shiguredo_http11::compression::{
     CompressionError, CompressionStatus, Decompressor, NoCompression,
@@ -880,6 +881,76 @@ fn test_chunked_response_streaming_pipeline_next_headers() {
     assert_eq!(
         body, b"world",
         "次のレスポンスのボディが一致しない (実装バグ)"
+    );
+    decoder
+        .consume_body(5)
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+}
+
+/// chunked リクエストの完了後に streaming API で次のリクエストのヘッダーを読める
+#[test]
+fn test_chunked_request_streaming_pipeline_next_headers() {
+    let mut decoder = RequestDecoder::new();
+    let data = b"POST /1 HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 5\r\nhello\r\n0\r\n\r\n\
+                 POST /2 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nworld";
+    decoder
+        .feed(data)
+        .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+    let (head1, kind1) = decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+    assert_eq!(head1.method(), "POST");
+    assert_eq!(head1.uri(), "/1");
+    assert!(
+        matches!(kind1, BodyKind::Chunked),
+        "chunked として判定されるはず (実装バグ)"
+    );
+
+    // 1 件目の chunked ボディを最後まで消費する
+    loop {
+        if let Some(data) = decoder.peek_body() {
+            let len = data.len();
+            let progress = decoder
+                .consume_body(len)
+                .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+            if matches!(progress, BodyProgress::Complete { .. }) {
+                break;
+            }
+            continue;
+        }
+        match decoder
+            .progress()
+            .expect("ストリーミングのデコードは成功するはず (実装バグ)")
+        {
+            BodyProgress::Complete { .. } => break,
+            BodyProgress::Advanced => continue,
+            BodyProgress::NeedData => panic!("追加データが必要になった (実装バグ)"),
+        }
+    }
+
+    // Complete 分岐で前詰めされ、次のリクエストが buf[0] から始まる
+    let (head2, kind2) = decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+    assert_eq!(head2.method(), "POST");
+    assert_eq!(
+        head2.uri(),
+        "/2",
+        "次のリクエストのヘッダーが読めるはず (実装バグ)"
+    );
+    assert!(
+        matches!(kind2, BodyKind::ContentLength(5)),
+        "次のリクエストは Content-Length: 5 として判定されるはず (実装バグ)"
+    );
+    let body = decoder
+        .peek_body()
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        body, b"world",
+        "次のリクエストのボディが一致しない (実装バグ)"
     );
     decoder
         .consume_body(5)

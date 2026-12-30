@@ -8,6 +8,7 @@
 //! - `reset` による pending 解除
 //! - `available_buf` の正確性 (max - 既存 - pending)
 //! - `mut_buf` + `advance_buf` 経路で書き込んだヘッダーが `decode` でパースされること
+//! - 消費位置が残った状態での `remaining` / `take_remaining` / `available_buf`
 
 use shiguredo_http11::{DecoderLimits, Error, RequestDecoder, ResponseDecoder};
 

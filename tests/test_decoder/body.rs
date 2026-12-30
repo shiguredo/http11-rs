@@ -10,6 +10,7 @@
 //! - chunked データ後の CRLF 分割到着
 //! - `peek_body_decompressed` の挙動
 //! - chunk size エラーメッセージの制御文字エスケープと印字可能文字の保持
+//! - ボディ消費位置 (buf_offset) の回帰テスト (1 バイトチャンク多数、小分け消費、断片 feed)
 
 use shiguredo_http11::{
     BodyKind, BodyProgress, DecoderLimits, Error, HttpHead, RequestDecoder, ResponseDecoder,

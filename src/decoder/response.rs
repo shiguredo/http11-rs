@@ -231,16 +231,10 @@ impl<D: Decompressor> ResponseDecoder<D> {
         self.pending = 0;
         self.line_scan_offset = 0;
         // 未消費データだけを返す。消費済みの先頭部分は返さない。
-        let offset = self.body_decoder.buf_offset();
-        let remaining = if offset == 0 {
-            core::mem::take(&mut self.buf)
-        } else {
-            let tail = self.buf.split_off(offset);
-            self.buf.clear();
-            tail
-        };
+        self.body_decoder.drain_consumed(&mut self.buf);
         // バッファを空にしたので、BodyDecoder の消費位置も 0 に戻す。
         self.body_decoder.clear_buf_state();
+        let remaining = core::mem::take(&mut self.buf);
         if matches!(self.phase, DecodePhase::BodyCloseDelimited) && self.close_delimited_eof_ready()
         {
             self.phase = DecodePhase::Complete;
@@ -276,6 +270,9 @@ impl<D: Decompressor> ResponseDecoder<D> {
     /// 既にメモリ上にあるバイト列を内部バッファに投入する
     ///
     /// `data` を `extend_from_slice` でコピーする (1 回の memcpy)。
+    /// `max_buffer_size` は未消費データ長に適用する。追加後の物理バッファ長が
+    /// 上限を超える場合は、消費済みの先頭部分を前詰めするため追加の memmove が
+    /// 発生する。
     ///
     /// # 使い分け
     ///
@@ -296,7 +293,7 @@ impl<D: Decompressor> ResponseDecoder<D> {
         // 追加後の物理バッファ長が上限を超える場合は、消費済みの先頭部分を
         // 前詰めしてから追加する。max_buffer_size は未消費データ長に適用する。
         if self.body_decoder.buf_offset() > 0 && self.buf.len().saturating_add(data.len()) > max {
-            self.body_decoder.compact_buf_force(&mut self.buf);
+            self.body_decoder.drain_consumed(&mut self.buf);
         }
         buffer::feed(&mut self.buf, self.pending, max, data)
     }
@@ -312,9 +309,8 @@ impl<D: Decompressor> ResponseDecoder<D> {
     /// 未信頼入力に対して使用すると、メモリを無制限に消費して OOM を引き起こす可能性がある。
     /// 信頼済み入力またはテスト用途にのみ使用すること。
     ///
-    /// 消費済みの先頭部分は前詰めせずに末尾へ追記する。しきい値前詰めの
-    /// 不変条件 (`buf_offset` が 0 またはバッファ長の半分未満) により、
-    /// 物理バッファ長は未消費データ長の 2 倍未満に収まる。
+    /// 消費済みのデータは前詰めされず、未消費データの末尾に追記される。
+    /// 内部バッファ長は未消費データ長の 2 倍未満に収まる。
     pub fn feed_unchecked(&mut self, data: &[u8]) {
         buffer::feed_unchecked(&mut self.buf, self.pending, data);
     }
@@ -339,7 +335,7 @@ impl<D: Decompressor> ResponseDecoder<D> {
         if self.body_decoder.buf_offset() > 0
             && (self.buf.len() - self.pending).saturating_add(len) > max
         {
-            self.body_decoder.compact_buf_force(&mut self.buf);
+            self.body_decoder.drain_consumed(&mut self.buf);
         }
         buffer::mut_buf(&mut self.buf, &mut self.pending, max, len)
     }
@@ -865,7 +861,7 @@ impl<D: Decompressor> ResponseDecoder<D> {
                     self.headers.clear();
                     // 次のメッセージが buf[0] から始まるように、消費済みの
                     // 先頭部分を前詰めしてから BodyDecoder をリセットする。
-                    self.body_decoder.compact_buf_force(&mut self.buf);
+                    self.body_decoder.drain_consumed(&mut self.buf);
                     self.body_decoder.reset();
                     self.decompressor.reset();
                     // request_method は元のリクエストごとに設定し直す前提で
@@ -1164,7 +1160,7 @@ impl<D: Decompressor> ResponseDecoder<D> {
         self.decoded_body.clear();
         // 次のメッセージが buf[0] から始まるように、消費済みの先頭部分を
         // 前詰めしてから BodyDecoder をリセットする。
-        self.body_decoder.compact_buf_force(&mut self.buf);
+        self.body_decoder.drain_consumed(&mut self.buf);
         self.body_decoder.reset();
         self.decompressor.reset();
         // request_method は元のリクエストごとに設定し直す前提でクリアする。
@@ -1272,11 +1268,21 @@ mod tests {
             80 - 17,
             "available_buf は未消費データ長だけを引くはず (実装バグ)"
         );
-        let buf = decoder
-            .mut_buf(50)
-            .expect("ボディのデコードは成功するはず (実装バグ)");
-        assert_eq!(buf.len(), 50);
-        buf[..3].copy_from_slice(b"XYZ");
+        {
+            let buf = decoder
+                .mut_buf(50)
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+            assert_eq!(
+                buf.len(),
+                50,
+                "mut_buf が要求した長さのスライスを返すはず (実装バグ)"
+            );
+            buf[..3].copy_from_slice(b"XYZ");
+        }
+        assert!(
+            decoder.buf.len() <= 80,
+            "mut_buf 直後の物理バッファが max_buffer_size を超えた (実装バグ)"
+        );
         decoder.advance_buf(3);
         assert!(
             decoder.buf.len() <= 80,
@@ -1310,7 +1316,7 @@ mod tests {
                     17 + 70,
                     "size は未消費データ長 + 追加データ長のはず (実装バグ)"
                 );
-                assert_eq!(limit, 80);
+                assert_eq!(limit, 80, "limit は max_buffer_size のはず (実装バグ)");
             }
             other => panic!(
                 "BufferOverflow を期待したが {:?} だった (実装バグ)",
@@ -1321,6 +1327,138 @@ mod tests {
             decoder.remaining().len(),
             17,
             "BufferOverflow 後も未消費データは保持されるはず (実装バグ)"
+        );
+    }
+
+    /// 上限内の feed では buf_offset が保持される
+    #[test]
+    fn test_response_feed_within_limit_keeps_offset() {
+        let mut decoder = partially_consumed_chunked(80);
+        // 物理 31 + 追加 20 = 51 <= 80 なので前詰めしない。
+        decoder
+            .feed(&[b'z'; 20])
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            decoder.body_decoder.buf_offset(),
+            14,
+            "上限内の feed では buf_offset が保持されるはず (実装バグ)"
+        );
+        assert_eq!(
+            decoder.remaining().len(),
+            17 + 20,
+            "未消費データ長が一致しない (実装バグ)"
+        );
+        assert_eq!(
+            &decoder.remaining()[..10],
+            b"0123456789",
+            "残りのチャンクデータが一致しない (実装バグ)"
+        );
+    }
+
+    /// 上限内の mut_buf では buf_offset が保持される
+    #[test]
+    fn test_response_mut_buf_within_limit_keeps_offset() {
+        let mut decoder = partially_consumed_chunked(80);
+        {
+            let buf = decoder
+                .mut_buf(20)
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+            assert_eq!(
+                buf.len(),
+                20,
+                "mut_buf が要求した長さのスライスを返すはず (実装バグ)"
+            );
+            buf[..2].copy_from_slice(b"XY");
+        }
+        assert_eq!(
+            decoder.body_decoder.buf_offset(),
+            14,
+            "上限内の mut_buf では buf_offset が保持されるはず (実装バグ)"
+        );
+        decoder.advance_buf(2);
+        assert_eq!(
+            decoder.remaining().len(),
+            17 + 2,
+            "未消費データ長が一致しない (実装バグ)"
+        );
+        assert_eq!(
+            &decoder.remaining()[17..],
+            b"XY",
+            "mut_buf で書き込んだデータが一致しない (実装バグ)"
+        );
+    }
+
+    /// mut_buf の BufferOverflow の size は未消費データ長 + len になる
+    #[test]
+    fn test_response_mut_buf_overflow_size_uses_unconsumed_length() {
+        let mut decoder = partially_consumed_chunked(80);
+        match decoder.mut_buf(64) {
+            Err(Error::BufferOverflow { size, limit }) => {
+                assert_eq!(
+                    size,
+                    17 + 64,
+                    "size は未消費データ長 + len のはず (実装バグ)"
+                );
+                assert_eq!(limit, 80, "limit は max_buffer_size のはず (実装バグ)");
+            }
+            other => panic!(
+                "BufferOverflow を期待したが {:?} だった (実装バグ)",
+                other.is_ok()
+            ),
+        }
+        assert_eq!(
+            decoder.remaining().len(),
+            17,
+            "BufferOverflow 後も未消費データは保持されるはず (実装バグ)"
+        );
+    }
+
+    /// feed_unchecked は前詰めせず、物理バッファ長は未消費データ長の 2 倍未満に収まる
+    #[test]
+    fn test_response_feed_unchecked_keeps_physical_buffer_below_twice_unconsumed() {
+        let mut decoder = partially_consumed_chunked(80);
+        decoder.feed_unchecked(&[b'q'; 10]);
+        let offset = decoder.body_decoder.buf_offset();
+        assert_eq!(
+            offset, 14,
+            "feed_unchecked は前詰めせず buf_offset を保持するはず (実装バグ)"
+        );
+        assert!(
+            decoder.buf.len() < 2 * (decoder.buf.len() - offset),
+            "物理バッファ長が未消費データ長の 2 倍未満に収まるはず (実装バグ)"
+        );
+        assert_eq!(
+            decoder.remaining().len(),
+            17 + 10,
+            "未消費データ長が一致しない (実装バグ)"
+        );
+    }
+
+    /// buf_offset が残った状態から reset して次のレスポンスをデコードできる
+    #[test]
+    fn test_response_reset_with_offset_decodes_next_response() {
+        let mut decoder = partially_consumed_chunked(80);
+        decoder.reset();
+        assert_eq!(
+            decoder.body_decoder.buf_offset(),
+            0,
+            "reset 後は buf_offset が 0 になるはず (実装バグ)"
+        );
+        assert!(
+            decoder.remaining().is_empty(),
+            "reset 後はバッファが空になるはず (実装バグ)"
+        );
+        decoder
+            .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let response = decoder
+            .decode()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            response.status_code(),
+            200,
+            "次のレスポンスが読めるはず (実装バグ)"
         );
     }
 }
