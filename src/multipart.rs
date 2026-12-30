@@ -370,7 +370,9 @@ impl MultipartParser {
     /// `capacity` は縮小されないため、割り当てメモリ量の上限を保証するものでは
     /// ない。
     /// データ投入前に設定することを前提とする。投入後に上限を下げた場合、
-    /// 次の `feed` までは `buffer.len()` が上限を超えたままになり得る。
+    /// `buffer.len()` が上限を超えたままになり得る。`BufferOverflow` を返す
+    /// `feed` は前詰めを行わないため、超過した状態がすぐには解消されない
+    /// ことがある。
     pub fn with_max_buffer_size(mut self, max_buffer_size: usize) -> Self {
         self.max_buffer_size = max_buffer_size;
         self
@@ -397,10 +399,11 @@ impl MultipartParser {
         }
         // 未消費データ長は上限内だが、追加後の物理バッファ長が上限を超える場合は
         // 消費済みの先頭部分を前詰めしてから追加する。
-        // 既知の制約: pos が小さく buffer.len() が上限付近のとき、小さな feed ごとに
-        // この前詰めが起き、1 回で最大 max_buffer_size バイト程度を移動する。
-        // buffer.len() を上限以下に保つためのトレードオフであり、改善には
-        // ring buffer などのバッファ表現の変更が必要である。
+        // 既知の制約: drain は残りの buffer.len() - pos バイトを前に移動するため、
+        // pos が小さく buffer.len() が上限付近のとき、小さな feed ごとにこの前詰めが
+        // 起き、1 回で最大 max_buffer_size バイト程度を移動する。buffer.len() を
+        // 上限以下に保つためのトレードオフであり、改善には ring buffer などの
+        // バッファ表現の変更が必要である。
         if self.buffer.len().saturating_add(data.len()) > self.max_buffer_size {
             self.drain_consumed();
         }
