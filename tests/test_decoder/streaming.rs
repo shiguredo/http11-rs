@@ -258,7 +258,7 @@ fn test_connect_204_tunnel() {
 /// indicates that the tunnel has not yet been formed."
 #[test]
 fn test_connect_non_2xx_normal_body() {
-    for status in [100, 101, 301, 400, 401, 403, 404, 500, 502, 503] {
+    for status in [301, 400, 401, 403, 404, 500, 502, 503] {
         let mut decoder = ResponseDecoder::new();
         decoder.set_request_method("CONNECT");
 
@@ -281,6 +281,78 @@ fn test_connect_non_2xx_normal_body() {
             BodyKind::Tunnel,
             "CONNECT {} 応答は Tunnel 以外を期待",
             status
+        );
+        assert!(!decoder.is_tunnel());
+    }
+}
+
+/// CONNECT + 1xx はトンネルにならず、禁止ヘッダーはエラーになる
+///
+/// 1xx は 2xx ではないためトンネルにしない。1xx の Content-Length
+/// (RFC 9110 Section 8.6) と Transfer-Encoding (RFC 9112 Section 6.1) は拒否する。
+#[test]
+fn test_connect_1xx_rejects_forbidden_headers() {
+    for status in [100, 101] {
+        for (header, expected) in [
+            (
+                "Content-Length: 5\r\n",
+                format!("Content-Length not allowed for {status} response (RFC 9110 Section 8.6)"),
+            ),
+            (
+                "Transfer-Encoding: gzip\r\n",
+                format!(
+                    "Transfer-Encoding not allowed for {status} response (RFC 9112 Section 6.1)"
+                ),
+            ),
+        ] {
+            let mut decoder = ResponseDecoder::new();
+            decoder.set_request_method("CONNECT");
+            let response = format!("HTTP/1.1 {status} Error\r\n{header}\r\n");
+            decoder
+                .feed(response.as_bytes())
+                .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+
+            let err = decoder
+                .decode_headers()
+                .expect_err("CONNECT + 1xx + 禁止ヘッダーはエラーになるはず (実装バグ)");
+            match err {
+                Error::InvalidData(message) => {
+                    assert_eq!(
+                        message, expected,
+                        "CONNECT + {status} + {header:?} のエラーメッセージが異なる (実装バグ)"
+                    );
+                }
+                other => {
+                    panic!(
+                        "CONNECT + {status} + {header:?}: InvalidData を期待したが {other:?} だった (実装バグ)"
+                    );
+                }
+            }
+            assert!(!decoder.is_tunnel());
+        }
+    }
+}
+
+/// CONNECT + 1xx (禁止ヘッダーなし) はトンネルにならず BodyKind::None になる
+#[test]
+fn test_connect_1xx_without_forbidden_headers_is_none() {
+    for status in [100, 101] {
+        let mut decoder = ResponseDecoder::new();
+        decoder.set_request_method("CONNECT");
+        let response = format!("HTTP/1.1 {status} Error\r\n\r\n");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+
+        let (head, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+        assert_eq!(head.status_code(), status);
+        assert_eq!(
+            body_kind,
+            BodyKind::None,
+            "CONNECT + {status} 応答は BodyKind::None を期待 (実装バグ)"
         );
         assert!(!decoder.is_tunnel());
     }

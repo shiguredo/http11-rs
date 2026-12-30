@@ -1,7 +1,7 @@
 //! ResponseDecoder のボディデコード関連プロパティテスト
 //!
 //! chunked / Content-Length / close-delimited / None / Tunnel の各 BodyKind と
-//! CONNECT トンネル、1xx の TE 無視、Content-Length のカンマ区切り値などの
+//! CONNECT トンネル、1xx の TE 禁止、Content-Length のカンマ区切り値などの
 //! ボディ解釈ロジックを対象にする。
 
 use shiguredo_http11::{BodyKind, BodyProgress, Error, HttpHead, Response, ResponseDecoder};
@@ -376,9 +376,9 @@ fn prop_response_roundtrip() -> noprop::TestResult {
         Ok(())
     })?;
 
-    // p 推定値: status_code() は全 82 値のうち 1xx/204/205/304 が 5 値なので
-    // ボディ禁止側の確率は 5/82 ≈ 0.061。256 ケースでの miss 確率は
-    // (1 - 5/82)^256 ≈ 1e-7。
+    // p 推定値: status_code() は 5 レンジを等確率で選ぶため、1xx/204/205/304 の
+    // 確率は 1/5 + 1/35 + 1/35 + 1/45 = 88/315 ≈ 0.279。256 ケースでの miss 確率は
+    // (1 - 88/315)^256 ≈ 3e-37。
     assert!(
         body_forbidden_seen.get() > 0,
         "ボディ禁止ステータスコード側が一度も検証されなかった\n{runner}"
@@ -448,16 +448,17 @@ fn prop_connect_all_2xx_tunnel() -> noprop::TestResult {
 // RFC 9112 Section 6.3 準拠テスト
 // ========================================
 
-/// 1xx レスポンスで不正な Transfer-Encoding があってもエラーにならない
+/// 1xx レスポンスの Transfer-Encoding はエラーになる
+///
+/// RFC 9112 Section 6.1: 1xx に Transfer-Encoding を送ってはならない。
 #[test]
-fn prop_1xx_ignores_invalid_te() -> noprop::TestResult {
+fn prop_1xx_rejects_transfer_encoding() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("HTTP11_PBT_SEED")?;
     let mut runner = noprop::Runner::new(seed);
 
     runner.run(256, |ctx| {
         let status = noprop::sample_usize_in(ctx, 100..200) as u16;
         let mut decoder = ResponseDecoder::new();
-        // gzip のみは通常エラーだが、1xx では無視される
         let response = format!(
             "HTTP/1.1 {} Continue\r\nTransfer-Encoding: gzip\r\n\r\n",
             status
@@ -466,15 +467,23 @@ fn prop_1xx_ignores_invalid_te() -> noprop::TestResult {
             .feed(response.as_bytes())
             .expect("レスポンスのデコードは成功するはず (実装バグ)");
 
-        let result = decoder
-            .decode_headers()
-            .expect("結果は存在するはず (実装バグ)")
-            .expect("レスポンスのデコードは成功するはず (実装バグ)");
-        assert_eq!(
-            result.1,
-            BodyKind::None,
-            "1xx 応答は BodyKind::None になるはず"
-        );
+        match decoder.decode_headers() {
+            Err(Error::InvalidData(message)) => {
+                assert_eq!(
+                    message,
+                    format!(
+                        "Transfer-Encoding not allowed for {} response (RFC 9112 Section 6.1)",
+                        status
+                    ),
+                    "1xx の Transfer-Encoding エラーメッセージが異なる (実装バグ)"
+                );
+            }
+            other => {
+                panic!(
+                    "1xx + Transfer-Encoding: InvalidData を期待したが {other:?} だった (実装バグ)"
+                );
+            }
+        }
         Ok(())
     })?;
 

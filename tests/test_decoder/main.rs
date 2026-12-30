@@ -5,7 +5,8 @@
 //! - `head`: ステータス行・リクエスト行のパース、Host ヘッダー
 //! - `version`: プロトコルバージョン検証と RTSP / 独自プロトコルの受理範囲
 //! - `body`: ボディキンド判定 (Content-Length / chunked / close-delimited / None) と
-//!   chunked トレーラー / chunked CRLF 分割到着、peek_body_decompressed
+//!   bodyless 応答のフレーミングヘッダー検証、chunked トレーラー / chunked CRLF 分割到着、
+//!   peek_body_decompressed
 //! - `streaming`: feed / decode_headers / decode / consume_body / take_remaining と
 //!   CONNECT 2xx レスポンスのトンネルモード周辺
 //! - `connect`: CONNECT リクエストのフレーミング受理・拒否とトンネルモード遷移

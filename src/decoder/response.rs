@@ -189,8 +189,10 @@ impl<D: Decompressor> ResponseDecoder<D> {
     ///
     /// レスポンスの元となったリクエストのメソッドを通知する。
     ///
-    /// - `"HEAD"` を渡すと、Content-Length / Transfer-Encoding の値に関わらず
-    ///   ボディなしとして扱う (RFC 9112 Section 6.3 item 1)。
+    /// - `"HEAD"` を渡すと、HEAD 応答はボディなしとして扱う (RFC 9112 Section 6.3 item 1)。
+    ///   Content-Length と Transfer-Encoding は値の妥当性、値の異なる重複、
+    ///   Transfer-Encoding と Content-Length の共存を検証する。1xx / 204 応答に
+    ///   禁止されたヘッダーが付いている場合はエラーになる。
     ///   HTTP/1.1 完全一致以外の version で Transfer-Encoding が付いている場合は
     ///   version 検査のエラーになる。
     /// - `"CONNECT"` を渡すと、2xx レスポンスはトンネルモードに切り替わる
@@ -457,7 +459,8 @@ impl<D: Decompressor> ResponseDecoder<D> {
     ///
     /// 1. RFC 9112 Section 6.1: HTTP/1.1 以外の Transfer-Encoding は framing fault
     /// 2. item 2: CONNECT への 2xx (204 を含む) はトンネルモード
-    /// 3. item 1: HEAD レスポンス、および CONNECT 2xx を除く 1xx / 204 / 304 はボディなし
+    /// 3. item 1: HEAD レスポンス、および CONNECT 2xx を除く 1xx / 204 / 304 はボディなし。
+    ///    bodyless のフレーミングヘッダーを検証してから `BodyKind::None` を返す
     /// 4. item 3〜8: Transfer-Encoding / Content-Length 解析
     ///
     /// RFC 9110 Section 9.3.6 の "Any 2xx" と RFC 9112 Section 6.3 item 2 により、
@@ -475,7 +478,7 @@ impl<D: Decompressor> ResponseDecoder<D> {
         // (HTTP/0.9 / 2.0 / 3.0 / RTSP/x / FOO/1.0 等) を遮断する。
         // HTTP/1.2 が将来定義された場合は別途検討する (将来変更される可能性がある)。
         // CONNECT 2xx 判定、bodyless 早期リターン (HEAD / 1xx / 204 / 304)、
-        // 将来追加する bodyless フレーミング検証やステータスごとの拒否より前に置く。
+        // bodyless フレーミング検証やステータスごとの拒否より前に置く。
         if version != "HTTP/1.1" && has_transfer_encoding_header(&self.headers) {
             return Err(Error::InvalidData(
                 "Transfer-Encoding is only defined for HTTP/1.1".to_string(),
@@ -507,16 +510,19 @@ impl<D: Decompressor> ResponseDecoder<D> {
             return Ok(BodyKind::Tunnel);
         }
 
-        // RFC 9112 Section 6.3 item 1: HEAD レスポンス、1xx/204/304 はヘッダー
-        // フィールドの内容に関わらずヘッダー終了で終わる。
+        // RFC 9112 Section 6.3 item 1: HEAD レスポンス、1xx/204/304 はヘッダー終了で
+        // 終わる。これはボディ長の決定規則であり、フレーミングヘッダーの妥当性検証を
+        // 免除しないため、bodyless 早期 return の前にフレーミングヘッダーを検証する。
         // RFC 9110 Section 9.1: メソッドトークンは case-sensitive。
-        // 205 は status_has_body が true を返すためここではマッチしない
-        // (CONNECT 2xx の 205 は上の分岐で Tunnel を返す)。後続の TE/CL 解析に進む
+        // HEAD 以外の 205 は status_has_body が true を返すためここではマッチしない
+        // (CONNECT 2xx の 205 は上の分岐で Tunnel を返す)。HEAD + 205 はここで
+        // bodyless として扱う。HEAD 以外の後続の TE/CL 解析に進む
         // (RFC 9110 Section 15.3.6: 送信者制約のみ)。
         // 将来 RFC が改訂されてステータスコードの分類が変わる可能性がある。
         if self.request_method.as_deref().is_some_and(|m| m == "HEAD")
             || !Self::status_has_body(status_code)
         {
+            self.validate_bodyless_framing_headers(status_code)?;
             return Ok(BodyKind::None);
         }
 
@@ -544,6 +550,69 @@ impl<D: Decompressor> ResponseDecoder<D> {
         // RFC 9112 Section 6.3 item 8: TE も CL もない場合は close-delimited
         // (接続が閉じられるまでをボディとして扱う)
         Ok(BodyKind::CloseDelimited)
+    }
+
+    /// ボディを持たないレスポンスのフレーミングヘッダーを検証
+    ///
+    /// RFC 9112 Section 6.3 item 1 は HEAD 応答、1xx、204、304 のメッセージボディ長を
+    /// ヘッダー終了時点で 0 とするが、これはフレーミングヘッダーの妥当性検証を免除
+    /// しない。1xx / 204 は Content-Length と Transfer-Encoding の送信自体が
+    /// RFC 9110 Section 8.6 と RFC 9112 Section 6.1 で禁止されている。本ライブラリは
+    /// 受信側でもエンコーダーと対称に、version を問わず、禁止ヘッダーの行が存在する
+    /// 時点でエラーにする。禁止ヘッダーの存在チェックは構文検証より先に行い、両方が
+    /// 存在する場合は Transfer-Encoding のエラーを先に返す。
+    ///
+    /// 1xx / 204 以外の HEAD 応答と 304 は Transfer-Encoding と Content-Length の
+    /// 存在を許可する (RFC 9112 Section 6.1 / RFC 9110 Section 8.6)。Transfer-Encoding
+    /// の構文は RFC 9112 Section 6.1 と RFC 9110 Section 10.1.4、chunked の制約は
+    /// RFC 9112 Section 7.1、Content-Length の ABNF と値の異なる重複は RFC 9110
+    /// Section 8.6 と RFC 9112 Section 6.3 item 5、Transfer-Encoding と Content-Length
+    /// の共存は RFC 9112 Section 6.3 item 3 に従って検証する。検証結果のボディ種別は
+    /// 使わない。空の Transfer-Encoding と同一値の Content-Length 重複ヘッダー行は
+    /// 受理する。HEAD 応答の Content-Length が同じリクエストを GET にした場合の表現長と
+    /// 一致するか、304 の Content-Length が仮想的な 200 応答の表現長と一致するかは
+    /// 検証できないため確認しない。`max_body_size` も適用しない。CONNECT 2xx は
+    /// 呼び出し元のトンネル判定で処理されるため対象外とする。
+    ///
+    /// いずれのエラーも framing fault として扱い、呼び出し側が接続を閉じる責務を持つ。
+    /// 1xx / 204 の禁止ヘッダーは受信側で厳格に拒否する本ライブラリの方針、HEAD / 304 の
+    /// Content-Length の不正は RFC 9112 Section 6.3 item 5、Transfer-Encoding と
+    /// Content-Length の共存は item 3 に基づく。
+    ///
+    /// 本実装は本リリース時点の RFC 9110 Section 8.6 と RFC 9112 Section 6.1 / 6.3 に
+    /// 基づく。将来の RFC 改訂や erratum で規則が変更される可能性がある。
+    fn validate_bodyless_framing_headers(&self, status_code: u16) -> Result<(), Error> {
+        // 1xx と 204 は Content-Length / Transfer-Encoding の送信が禁止されている
+        // (RFC 9110 Section 8.6 / RFC 9112 Section 6.1)。本ライブラリは受信側でも
+        // エンコーダーと対称に、version を問わず、値の妥当性に関係なくヘッダー行が
+        // 存在する時点で拒否する。HEAD リクエストへの応答でも同じ。存在チェックを
+        // 構文検証より先に行い、両方ある場合は Transfer-Encoding を先に返す。
+        let is_1xx_or_204 = (100..200).contains(&status_code) || status_code == 204;
+        if is_1xx_or_204 {
+            if has_transfer_encoding_header(&self.headers) {
+                return Err(Error::InvalidData(alloc::format!(
+                    "Transfer-Encoding not allowed for {} response (RFC 9112 Section 6.1)",
+                    status_code
+                )));
+            }
+            if self
+                .headers
+                .iter()
+                .any(|(name, _)| name == "Content-Length")
+            {
+                return Err(Error::InvalidData(alloc::format!(
+                    "Content-Length not allowed for {} response (RFC 9110 Section 8.6)",
+                    status_code
+                )));
+            }
+            return Ok(());
+        }
+
+        // 1xx / 204 以外の HEAD 応答と 304 は、Transfer-Encoding と Content-Length の
+        // 存在を許可する (RFC 9112 Section 6.1 / RFC 9110 Section 8.6)。構文と重複、
+        // 共存だけを検証し、ボディ種別は使わない。
+        resolve_body_headers_for_response(&self.headers)?;
+        Ok(())
     }
 
     /// ヘッダーをデコード

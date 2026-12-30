@@ -1,6 +1,6 @@
 //! ResponseDecoder のステータス行関連プロパティテスト
 
-use shiguredo_http11::{BodyKind, ResponseDecoder, StatusClass};
+use shiguredo_http11::{BodyKind, Error, ResponseDecoder, StatusClass};
 
 /// `[a-zA-Z]` で構成された長さ `len_range` の文字列を生成する
 fn alpha_string(
@@ -157,8 +157,13 @@ fn prop_head_response_with_transfer_encoding() -> noprop::TestResult {
     let mut runner = noprop::Runner::new(seed);
 
     runner.run(256, |ctx| {
-        // HEAD レスポンスは Transfer-Encoding があってもボディなし
-        let status_code = noprop::sample_usize_in(ctx, 200..400) as u16;
+        // HEAD レスポンスは Transfer-Encoding の存在を許可する
+        // (RFC 9112 Section 6.1)。204 は Transfer-Encoding を禁止するため
+        // (HEAD + 204 + TE も拒否される)、204 は bodyless な 304 に置き換える。
+        let mut status_code = noprop::sample_usize_in(ctx, 200..400) as u16;
+        if status_code == 204 {
+            status_code = 304;
+        }
         let data = format!(
             "HTTP/1.1 {} OK\r\nTransfer-Encoding: chunked\r\n\r\n",
             status_code
@@ -190,12 +195,12 @@ fn prop_head_response_with_transfer_encoding() -> noprop::TestResult {
 // ========================================
 
 #[test]
-fn prop_status_1xx_no_body() -> noprop::TestResult {
+fn prop_status_1xx_rejects_content_length() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("HTTP11_PBT_SEED")?;
     let mut runner = noprop::Runner::new(seed);
 
     runner.run(256, |ctx| {
-        // 1xx レスポンスは Content-Length があってもボディなし
+        // RFC 9110 Section 8.6: 1xx に Content-Length を送ってはならない
         let code = noprop::sample_usize_in(ctx, 100..200) as u16;
         let content_length = noprop::sample_usize_in(ctx, 1..1000);
         let data = format!(
@@ -206,11 +211,23 @@ fn prop_status_1xx_no_body() -> noprop::TestResult {
         decoder
             .feed(data.as_bytes())
             .expect("レスポンスのデコードは成功するはず (実装バグ)");
-        let (_, body_kind) = decoder
-            .decode_headers()
-            .expect("結果は存在するはず (実装バグ)")
-            .expect("レスポンスのデコードは成功するはず (実装バグ)");
-        assert_eq!(body_kind, BodyKind::None);
+        match decoder.decode_headers() {
+            Err(Error::InvalidData(message)) => {
+                assert_eq!(
+                    message,
+                    format!(
+                        "Content-Length not allowed for {} response (RFC 9110 Section 8.6)",
+                        code
+                    ),
+                    "1xx の Content-Length エラーメッセージが異なる (実装バグ)"
+                );
+            }
+            other => {
+                panic!(
+                    "1xx + Content-Length: InvalidData を期待したが {other:?} だった (実装バグ)"
+                );
+            }
+        }
         Ok(())
     })?;
 
@@ -224,12 +241,12 @@ fn prop_status_1xx_no_body() -> noprop::TestResult {
 }
 
 #[test]
-fn prop_status_204_no_body() -> noprop::TestResult {
+fn prop_status_204_rejects_content_length() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("HTTP11_PBT_SEED")?;
     let mut runner = noprop::Runner::new(seed);
 
     runner.run(256, |ctx| {
-        // 204 No Content はボディなし
+        // RFC 9110 Section 8.6: 204 に Content-Length を送ってはならない
         let content_length = noprop::sample_usize_in(ctx, 1..1000);
         let data = format!(
             "HTTP/1.1 204 No Content\r\nContent-Length: {}\r\n\r\n",
@@ -239,11 +256,19 @@ fn prop_status_204_no_body() -> noprop::TestResult {
         decoder
             .feed(data.as_bytes())
             .expect("レスポンスのデコードは成功するはず (実装バグ)");
-        let (_, body_kind) = decoder
-            .decode_headers()
-            .expect("結果は存在するはず (実装バグ)")
-            .expect("レスポンスのデコードは成功するはず (実装バグ)");
-        assert_eq!(body_kind, BodyKind::None);
+        match decoder.decode_headers() {
+            Err(Error::InvalidData(message)) => {
+                assert_eq!(
+                    message, "Content-Length not allowed for 204 response (RFC 9110 Section 8.6)",
+                    "204 の Content-Length エラーメッセージが異なる (実装バグ)"
+                );
+            }
+            other => {
+                panic!(
+                    "204 + Content-Length: InvalidData を期待したが {other:?} だった (実装バグ)"
+                );
+            }
+        }
         Ok(())
     })?;
 
@@ -262,7 +287,8 @@ fn prop_status_304_no_body() -> noprop::TestResult {
     let mut runner = noprop::Runner::new(seed);
 
     runner.run(256, |ctx| {
-        // 304 Not Modified はボディなし
+        // 304 Not Modified は Content-Length を保持できる (RFC 9110 Section 8.6)
+        // が、メッセージボディは持たない (RFC 9112 Section 6.3 item 1)。
         let content_length = noprop::sample_usize_in(ctx, 1..1000);
         let data = format!(
             "HTTP/1.1 304 Not Modified\r\nContent-Length: {}\r\n\r\n",
@@ -333,12 +359,27 @@ fn prop_status_code_boundary_200() -> noprop::TestResult {
         decoder
             .feed(data.as_bytes())
             .expect("レスポンスのデコードは成功するはず (実装バグ)");
-        let (head, _) = decoder
-            .decode_headers()
-            .expect("結果は存在するはず (実装バグ)")
-            .expect("レスポンスのデコードは成功するはず (実装バグ)");
-        // 204 は特別扱い
-        if code != 204 {
+        if code == 204 {
+            // RFC 9110 Section 8.6: 204 に Content-Length を送ってはならない
+            match decoder.decode_headers() {
+                Err(Error::InvalidData(message)) => {
+                    assert_eq!(
+                        message,
+                        "Content-Length not allowed for 204 response (RFC 9110 Section 8.6)",
+                        "204 の Content-Length エラーメッセージが異なる (実装バグ)"
+                    );
+                }
+                other => {
+                    panic!(
+                        "204 + Content-Length: InvalidData を期待したが {other:?} だった (実装バグ)"
+                    );
+                }
+            }
+        } else {
+            let (head, _) = decoder
+                .decode_headers()
+                .expect("結果は存在するはず (実装バグ)")
+                .expect("レスポンスのデコードは成功するはず (実装バグ)");
             assert_eq!(head.status_class(), StatusClass::Successful);
         }
         Ok(())
@@ -527,8 +568,12 @@ fn prop_response_decode_headers_twice_returns_none() -> noprop::TestResult {
     let mut runner = noprop::Runner::new(seed);
 
     runner.run(256, |ctx| {
-        // ボディなしレスポンスの場合、2 回目の decode_headers は Ok(None)
-        let status_code = noprop::sample_usize_in(ctx, 200..600) as u16;
+        // ボディなしレスポンスの場合、2 回目の decode_headers は Ok(None)。
+        // 204 は Content-Length を禁止するため (RFC 9110 Section 8.6)、bodyless な 304 に置き換える。
+        let mut status_code = noprop::sample_usize_in(ctx, 200..600) as u16;
+        if status_code == 204 {
+            status_code = 304;
+        }
         let data = format!("HTTP/1.1 {} OK\r\nContent-Length: 0\r\n\r\n", status_code);
         let mut decoder = ResponseDecoder::new();
         decoder
