@@ -187,6 +187,9 @@
   - HEAD 応答と 304 の bodyless レスポンスで、不正な Content-Length と値の異なる重複 Content-Length、Transfer-Encoding の構文不正、Transfer-Encoding と Content-Length の共存を検出する
   - CONNECT 2xx を除く 1xx / 204 に Content-Length または Transfer-Encoding が付いている場合はエラーにする。1xx / 204 以外の HEAD 応答と 304 では Content-Length と Transfer-Encoding の構文・重複・共存を検証したうえで受理する
   - @voluntas
+- [FIX] MultipartParser の Initial で transport-padding を断片 feed ごとに再走査するのを修正する
+  - transport-padding の走査位置を保存し、1 バイトずつ feed した場合の O(P²) の再走査を解消する
+  - @voluntas
 
 ### misc
 

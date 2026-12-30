@@ -1151,6 +1151,27 @@ fn test_multipart_parser_dash_boundary_incomplete_during_transport_padding() {
     assert_eq!(part.body(), b"hello");
 }
 
+/// 長い transport-padding を 1 バイトずつ feed しても正しく境界を受理する
+#[test]
+fn test_multipart_parser_dash_boundary_long_padding_byte_by_byte() {
+    let mut body = Vec::new();
+    body.extend_from_slice(b"--b");
+    body.extend_from_slice(&b" ".repeat(1024));
+    body.extend_from_slice(
+        b"\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--b--\r\n",
+    );
+
+    let (parts, finished) = parse_byte_by_byte_parts("b", &body);
+
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].name(), Some("a"));
+    assert_eq!(parts[0].body(), b"hello");
+    assert!(
+        finished,
+        "終端境界まで feed した後は is_finished() == true になるはず (実装バグ)"
+    );
+}
+
 // ========================================
 // Content-Disposition 必須チェックのテスト (RFC 7578 Section 4.2)
 // ========================================
