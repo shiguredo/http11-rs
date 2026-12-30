@@ -3,12 +3,63 @@
 use std::time::Duration;
 
 use shiguredo_http11::Request;
-use shiguredo_tokio_http11::client::http_request;
+use shiguredo_tokio_http11::client::{
+    ClientConfig, http_request, http_request_with_config, https_request_with_config,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 
 /// テスト内の I/O 待ちタイムアウト
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// GET リクエストを構築してエンコードする
+fn build_get_request() -> Vec<u8> {
+    Request::new("GET", "/")
+        .expect("リクエストの構築は成功するはず (実装バグ)")
+        .header("Host", "127.0.0.1")
+        .expect("Host ヘッダーの設定は成功するはず (実装バグ)")
+        .header("Connection", "close")
+        .expect("Connection ヘッダーの設定は成功するはず (実装バグ)")
+        .encode()
+        .expect("リクエストのエンコードは成功するはず (実装バグ)")
+}
+
+/// 1 接続だけ受け付けて固定の応答を返すローカルサーバーを起動する
+async fn spawn_single_response_server(response: &'static [u8]) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("テストサーバーの bind は成功するはず (実装バグ)");
+    let port = listener
+        .local_addr()
+        .expect("テストサーバーの local_addr は成功するはず (実装バグ)")
+        .port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .expect("テストサーバーの接続受付は成功するはず (実装バグ)");
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream
+                .read(&mut buf)
+                .await
+                .expect("テストサーバーのリクエスト受信は成功するはず (実装バグ)");
+            assert!(n > 0, "テストサーバーへのリクエストが途中で切断された");
+            request.extend_from_slice(&buf[..n]);
+        }
+        stream
+            .write_all(response)
+            .await
+            .expect("テストサーバーの応答送信は成功するはず (実装バグ)");
+        stream
+            .flush()
+            .await
+            .expect("テストサーバーの応答 flush は成功するはず (実装バグ)");
+    });
+    (port, server)
+}
 
 /// 平文 HTTP の 1 リクエスト / 1 レスポンスが非同期に処理されること
 #[tokio::test]
@@ -46,15 +97,7 @@ async fn http_request_receives_response() {
             .expect("テストサーバーの応答 flush は成功するはず (実装バグ)");
     });
 
-    let request = Request::new("GET", "/")
-        .expect("リクエストの構築は成功するはず (実装バグ)")
-        .header("Host", "127.0.0.1")
-        .expect("Host ヘッダーの設定は成功するはず (実装バグ)")
-        .header("Connection", "close")
-        .expect("Connection ヘッダーの設定は成功するはず (実装バグ)");
-    let request_bytes = request
-        .encode()
-        .expect("リクエストのエンコードは成功するはず (実装バグ)");
+    let request_bytes = build_get_request();
 
     let response = tokio::time::timeout(
         READ_TIMEOUT,
@@ -74,4 +117,167 @@ async fn http_request_receives_response() {
         .await
         .expect("テストサーバーが時間内に終了しなかった")
         .expect("テストサーバーがパニックした");
+}
+
+/// 設定を指定した平文 HTTP の 1 リクエスト / 1 レスポンスが期限内に成功する
+#[tokio::test]
+async fn http_request_with_config_receives_response() {
+    let (port, server) = spawn_single_response_server(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    )
+    .await;
+    let request_bytes = build_get_request();
+    let config = ClientConfig {
+        total_timeout: Duration::from_secs(5),
+    };
+
+    let response = tokio::time::timeout(
+        READ_TIMEOUT,
+        http_request_with_config("127.0.0.1", port, "GET", &request_bytes, config),
+    )
+    .await
+    .expect("クライアントの受信がタイムアウトした")
+    .expect("HTTP リクエストは成功するはず (実装バグ)");
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(
+        response.body_bytes().unwrap_or(&[]),
+        b"ok",
+        "レスポンスボディが一致しない"
+    );
+
+    tokio::time::timeout(READ_TIMEOUT, server)
+        .await
+        .expect("テストサーバーが時間内に終了しなかった")
+        .expect("テストサーバーがパニックした");
+}
+
+/// 1 バイトずつ遅れて届く応答は総時間上限を超えると失敗する
+#[tokio::test]
+async fn http_request_with_config_total_timeout_for_slow_response() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("テストサーバーの bind は成功するはず (実装バグ)");
+    let port = listener
+        .local_addr()
+        .expect("テストサーバーの local_addr は成功するはず (実装バグ)")
+        .port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .expect("テストサーバーの接続受付は成功するはず (実装バグ)");
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream
+                .read(&mut buf)
+                .await
+                .expect("テストサーバーのリクエスト受信は成功するはず (実装バグ)");
+            assert!(n > 0, "テストサーバーへのリクエストが途中で切断された");
+            request.extend_from_slice(&buf[..n]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("テストサーバーのヘッダー送信は成功するはず (実装バグ)");
+        for _ in 0..100 {
+            // クライアントがタイムアウトで切断すると write が失敗する
+            if stream.write_all(b"x").await.is_err() {
+                break;
+            }
+            if stream.flush().await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let request_bytes = build_get_request();
+    let config = ClientConfig {
+        total_timeout: Duration::from_millis(200),
+    };
+
+    let result = tokio::time::timeout(
+        READ_TIMEOUT,
+        http_request_with_config("127.0.0.1", port, "GET", &request_bytes, config),
+    )
+    .await
+    .expect("クライアントが時間内に終了しなかった");
+    let err = result.expect_err("総時間上限を超えた応答は失敗するはず (実装バグ)");
+    assert!(
+        err.to_string().contains("total timeout exceeded"),
+        "総時間上限のエラーメッセージが異なる: {err}"
+    );
+
+    server.abort();
+    let _ = server.await;
+}
+
+/// 設定エラーは接続前に返り、リスナーへの接続が発生しない
+#[tokio::test]
+async fn client_config_validation_fails_before_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("テストサーバーの bind は成功するはず (実装バグ)");
+    let port = listener
+        .local_addr()
+        .expect("テストサーバーの local_addr は成功するはず (実装バグ)")
+        .port();
+    let request_bytes = build_get_request();
+
+    let err = http_request_with_config(
+        "127.0.0.1",
+        port,
+        "GET",
+        &request_bytes,
+        ClientConfig {
+            total_timeout: Duration::ZERO,
+        },
+    )
+    .await
+    .expect_err("total_timeout が 0 の場合はエラーになるはず (実装バグ)");
+    assert_eq!(
+        err.to_string(),
+        "total_timeout must be greater than zero",
+        "total_timeout が 0 の場合のエラーメッセージが異なる"
+    );
+
+    let err = http_request_with_config(
+        "127.0.0.1",
+        port,
+        "GET",
+        &request_bytes,
+        ClientConfig {
+            total_timeout: Duration::MAX,
+        },
+    )
+    .await
+    .expect_err("total_timeout が大きすぎる場合はエラーになるはず (実装バグ)");
+    assert_eq!(
+        err.to_string(),
+        "total_timeout is too large",
+        "total_timeout が大きすぎる場合のエラーメッセージが異なる"
+    );
+
+    let err = https_request_with_config(
+        "127.0.0.1",
+        port,
+        "GET",
+        &request_bytes,
+        ClientConfig {
+            total_timeout: Duration::ZERO,
+        },
+    )
+    .await
+    .expect_err("https_request_with_config も設定を検証するはず (実装バグ)");
+    assert_eq!(
+        err.to_string(),
+        "total_timeout must be greater than zero",
+        "HTTPS 側の設定エラーメッセージが異なる"
+    );
+
+    let accept = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+    assert!(
+        accept.is_err(),
+        "設定エラー時にリスナーへ接続してはならない (実装バグ)"
+    );
 }

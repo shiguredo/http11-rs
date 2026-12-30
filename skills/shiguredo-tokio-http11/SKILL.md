@@ -30,6 +30,7 @@ metadata:
 | 目的 | 使うもの |
 | --- | --- |
 | HTTP / HTTPS を 1 回だけ送受信する | `client::http_request()` / `client::https_request()` |
+| 総時間上限を設定して HTTP / HTTPS を 1 回だけ送受信する | `client::ClientConfig`、`client::http_request_with_config()` / `client::https_request_with_config()` |
 | HTTP / HTTPS サーバーを立てる | `server::Handler`、`server::serve_http()` / `server::serve_https()` |
 | リバースプロキシを立てる | `proxy::ProxyConfig`、`proxy::serve_proxy()` |
 | URL を接続先と Host に分解する | `parse_url()`、`ParsedUrl` |
@@ -61,7 +62,10 @@ assert_eq!(response.status_code(), 200);
 - 応答の Content-Encoding は gzip / deflate / zstd を自動で展開する。`client::decompressor::supported_encodings()` が返す値を `Accept-Encoding` に使う
 - Content-Encoding は最初のヘッダーだけを参照し、カンマ区切りの chained encoding には対応しない
 - 100 Continue や 103 Early Hints は読み飛ばし、101 Switching Protocols は最終応答として扱う
-- 接続と I/O のタイムアウトは 30 秒で、展開後のボディサイズは 64 MiB が上限
+- 接続、TLS ハンドシェイク、1 回の write / read の個別タイムアウトは 30 秒
+- リクエスト送信の開始からレスポンス完了までの総時間上限は既定 300 秒 (`ClientConfig::total_timeout`)。connect と TLS ハンドシェイクはこの上限に含まれない
+- 総時間上限を変える場合は `ClientConfig` を渡して `client::http_request_with_config()` / `client::https_request_with_config()` を使う。期限を超えると `total timeout exceeded` で失敗する
+- 展開後のボディサイズは 64 MiB が上限
 - 展開器単体を使う場合は `client::decompressor::AnyDecompressor::for_encoding()` を使う。未知のエンコーディングはエラーになる
 
 ## サーバー

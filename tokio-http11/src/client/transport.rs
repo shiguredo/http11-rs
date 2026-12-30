@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustls::ClientConfig;
+use rustls::ClientConfig as RustlsClientConfig;
 use rustls::pki_types::ServerName;
 use rustls_platform_verifier::ConfigVerifierExt;
 use shiguredo_http11::compression::{CompressionStatus, Decompressor, NoCompression};
@@ -25,6 +25,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tracing::info;
 
+use super::ClientConfig;
 use super::decompressor::AnyDecompressor;
 
 /// クライアントのエラー型
@@ -37,7 +38,11 @@ const READ_CHUNK: usize = 8192;
 /// 8 KiB に固定して大きな body も小さな出力バッファでストリーミング展開できることを
 /// サンプルとして示す。これより大きい展開結果は OutputFull で複数回に分けて受ける。
 const DECOMPRESS_OUTPUT_CAP: usize = 8192;
-/// 接続・読み書きのタイムアウト
+/// 接続・TLS ハンドシェイク・1 回の write / read の個別タイムアウト
+///
+/// 総時間上限 (`ClientConfig::total_timeout`) とは別で、connect と TLS
+/// ハンドシェイクにはこの値だけを適用する。write / read にはこの値と
+/// 総時間上限の残り時間の短い方を適用する。
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// 展開後のボディサイズ上限
 ///
@@ -45,7 +50,32 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// 展開後のサイズは別途制限する。圧縮爆弾によるメモリ枯渇を防ぐ。
 const MAX_DECOMPRESSED_BODY: usize = 64 * 1024 * 1024;
 
+/// 総時間上限までの残り時間と個別タイムアウトの短い方を返す
+///
+/// 残り時間が 0 または期限を過ぎている場合は None を返す。
+fn remaining_timeout(deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(IO_TIMEOUT.min(remaining))
+}
+
+/// タイムアウトのエラーメッセージを返す
+///
+/// 総時間上限の期限を過ぎている場合は "total timeout exceeded"、
+/// それ以外は個別タイムアウトのメッセージを返す。
+fn timeout_error(deadline: Instant, individual: &str) -> BoxError {
+    if Instant::now() >= deadline {
+        "total timeout exceeded".into()
+    } else {
+        individual.into()
+    }
+}
+
 /// TCP 接続を作成する。
+///
+/// 総時間上限には含めず、`IO_TIMEOUT` の個別タイムアウトだけを適用する。
 async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, BoxError> {
     match tokio::time::timeout(IO_TIMEOUT, TcpStream::connect((host, port))).await {
         Ok(Ok(stream)) => Ok(stream),
@@ -55,32 +85,55 @@ async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, BoxError> {
 }
 
 /// リクエストを送信し、送信完了時刻を返す。
-async fn write_request<S>(stream: &mut S, request_bytes: &[u8]) -> Result<Instant, BoxError>
+///
+/// `write_all` と `flush` には、`IO_TIMEOUT` と `deadline` までの残り時間の
+/// 短い方を適用する。`deadline` はリクエスト送信の開始前に計算した総時間上限で、
+/// 戻り値の送信完了時刻は timing ログに使う。
+async fn write_request<S>(
+    stream: &mut S,
+    request_bytes: &[u8],
+    deadline: Instant,
+) -> Result<Instant, BoxError>
 where
     S: AsyncWrite + Unpin,
 {
-    match tokio::time::timeout(IO_TIMEOUT, stream.write_all(request_bytes)).await {
+    let Some(timeout) = remaining_timeout(deadline) else {
+        return Err("total timeout exceeded".into());
+    };
+    match tokio::time::timeout(timeout, stream.write_all(request_bytes)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Err("request write timed out".into()),
+        Err(_) => return Err(timeout_error(deadline, "request write timed out")),
     }
-    match tokio::time::timeout(IO_TIMEOUT, stream.flush()).await {
+    let Some(timeout) = remaining_timeout(deadline) else {
+        return Err("total timeout exceeded".into());
+    };
+    match tokio::time::timeout(timeout, stream.flush()).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Err("request flush timed out".into()),
+        Err(_) => return Err(timeout_error(deadline, "request flush timed out")),
     }
     Ok(Instant::now())
 }
 
-/// タイムアウト付きで 1 回読み取る。
-async fn read_with_timeout<S>(stream: &mut S, buf: &mut [u8]) -> Result<usize, BoxError>
+/// タイムアウト付きで 1 回読み取る
+///
+/// `IO_TIMEOUT` と `deadline` までの残り時間の短い方を適用する。
+async fn read_with_timeout<S>(
+    stream: &mut S,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<usize, BoxError>
 where
     S: AsyncRead + Unpin,
 {
-    match tokio::time::timeout(IO_TIMEOUT, stream.read(buf)).await {
+    let Some(timeout) = remaining_timeout(deadline) else {
+        return Err("total timeout exceeded".into());
+    };
+    match tokio::time::timeout(timeout, stream.read(buf)).await {
         Ok(Ok(n)) => Ok(n),
         Ok(Err(e)) => Err(e.into()),
-        Err(_) => Err("read timed out".into()),
+        Err(_) => Err(timeout_error(deadline, "read timed out")),
     }
 }
 
@@ -89,15 +142,47 @@ where
 /// `request_method` は decoder に伝えるために必要。HEAD / CONNECT のように
 /// レスポンスボディが抑止されるケース (RFC 9110 §9.3.2 / §9.3.6) を
 /// `BodyKind::None` / `BodyKind::Tunnel` として正しく扱うため。
+/// 既定の総時間上限は 300 秒 (`ClientConfig::default()`) で、リクエスト送信の
+/// 開始からレスポンス完了までに適用する。上限を変える場合は
+/// [`http_request_with_config`] を使う。
 pub async fn http_request(
     host: &str,
     port: u16,
     request_method: &str,
     request_bytes: &[u8],
 ) -> Result<Response, BoxError> {
+    http_request_with_config(
+        host,
+        port,
+        request_method,
+        request_bytes,
+        ClientConfig::default(),
+    )
+    .await
+}
+
+/// 設定を指定して平文 HTTP で 1 リクエスト送信して 1 レスポンスを受信する
+///
+/// 引数と戻り値は [`http_request`] と同じで、`config` で総時間上限などを
+/// 指定する。設定は接続前に検証する。
+pub async fn http_request_with_config(
+    host: &str,
+    port: u16,
+    request_method: &str,
+    request_bytes: &[u8],
+    config: ClientConfig,
+) -> Result<Response, BoxError> {
+    config.validate()?;
     let connect_at = Instant::now();
     let mut stream = connect_tcp(host, port).await?;
-    send_request(&mut stream, request_method, request_bytes, connect_at).await
+    send_request(
+        &mut stream,
+        request_method,
+        request_bytes,
+        connect_at,
+        config,
+    )
+    .await
 }
 
 /// HTTPS で 1 リクエスト送信して 1 レスポンスを受信する (Keep-Alive 不使用)
@@ -105,48 +190,88 @@ pub async fn http_request(
 /// `request_method` は decoder に伝えるために必要。HEAD / CONNECT のように
 /// レスポンスボディが抑止されるケース (RFC 9110 §9.3.2 / §9.3.6) を
 /// `BodyKind::None` / `BodyKind::Tunnel` として正しく扱うため。
+/// 既定の総時間上限は 300 秒 (`ClientConfig::default()`) で、リクエスト送信の
+/// 開始からレスポンス完了までに適用する。上限を変える場合は
+/// [`https_request_with_config`] を使う。
 pub async fn https_request(
     host: &str,
     port: u16,
     request_method: &str,
     request_bytes: &[u8],
 ) -> Result<Response, BoxError> {
+    https_request_with_config(
+        host,
+        port,
+        request_method,
+        request_bytes,
+        ClientConfig::default(),
+    )
+    .await
+}
+
+/// 設定を指定して HTTPS で 1 リクエスト送信して 1 レスポンスを受信する
+///
+/// 引数と戻り値は [`https_request`] と同じで、`config` で総時間上限などを
+/// 指定する。設定は接続前に検証する。
+pub async fn https_request_with_config(
+    host: &str,
+    port: u16,
+    request_method: &str,
+    request_bytes: &[u8],
+    config: ClientConfig,
+) -> Result<Response, BoxError> {
+    config.validate()?;
     let connect_at = Instant::now();
-    let config = ClientConfig::with_platform_verifier()?;
+    let tls_config = RustlsClientConfig::with_platform_verifier()?;
     let server_name = ServerName::try_from(host.to_string())?;
-    let connector = TlsConnector::from(Arc::new(config));
+    let connector = TlsConnector::from(Arc::new(tls_config));
     let stream = connect_tcp(host, port).await?;
+    // TLS ハンドシェイクは総時間上限に含めず、IO_TIMEOUT だけを適用する。
     let mut tls =
         match tokio::time::timeout(IO_TIMEOUT, connector.connect(server_name, stream)).await {
             Ok(Ok(tls)) => tls,
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => return Err("TLS handshake timed out".into()),
         };
-    send_request(&mut tls, request_method, request_bytes, connect_at).await
+    send_request(&mut tls, request_method, request_bytes, connect_at, config).await
 }
 
 /// 接続済みストリームへリクエストを送信し、レスポンスを受信する。
+///
+/// 総時間上限はリクエスト送信の開始からレスポンス完了までとする。
+/// connect と TLS ハンドシェイクはこの上限に含めず、`IO_TIMEOUT` だけで
+/// 抑える。write と read には `IO_TIMEOUT` と残り時間の短い方を適用し、
+/// 期限超過時は "total timeout exceeded" を返す。
 async fn send_request<S>(
     stream: &mut S,
     request_method: &str,
     request_bytes: &[u8],
     connect_at: Instant,
+    config: ClientConfig,
 ) -> Result<Response, BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let request_sent_at = write_request(stream, request_bytes).await?;
+    let deadline = Instant::now()
+        .checked_add(config.total_timeout)
+        .ok_or("total_timeout is too large")?;
+    let request_sent_at = write_request(stream, request_bytes, deadline).await?;
 
     let mut session = ResponseSession::new(request_method);
     let mut output_buf = vec![0u8; DECOMPRESS_OUTPUT_CAP];
 
     'outer: loop {
+        // I/O を待つ前に総時間上限の期限を確認する。展開などの CPU 処理中は
+        // 中断できないため、次の反復または次の I/O で検出する。
+        if Instant::now() >= deadline {
+            return Err("total timeout exceeded".into());
+        }
         let want = session.decoder.available_buf().min(READ_CHUNK);
         if want == 0 {
             return Err("decoder buffer full".into());
         }
         let buf = session.decoder.mut_buf(want)?;
-        let n = read_with_timeout(stream, buf).await?;
+        let n = read_with_timeout(stream, buf, deadline).await?;
         if n == 0 {
             session.decoder.advance_buf(0);
             session.decoder.mark_eof();
@@ -177,6 +302,10 @@ where
         }
     }
 
+    // 応答を返す直前にも期限を確認し、期限超過後は応答を返さない。
+    if Instant::now() >= deadline {
+        return Err("total timeout exceeded".into());
+    }
     session.finish(connect_at, request_sent_at)
 }
 
