@@ -7,7 +7,7 @@ use shiguredo_tokio_http11::client::{
     ClientConfig, http_request, http_request_with_config, https_request_with_config,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::task::JoinHandle;
 
 /// テスト内の I/O 待ちタイムアウト
@@ -52,6 +52,16 @@ async fn bind_local_listener() -> (TcpListener, u16) {
         .expect("テストサーバーの local_addr は成功するはず (実装バグ)")
         .port();
     (listener, port)
+}
+
+/// テストサーバータスクを中断し、パニックしていないことを確認する
+async fn abort_server(server: JoinHandle<()>) {
+    server.abort();
+    match server.await {
+        Err(e) if e.is_cancelled() => {}
+        Err(e) => panic!("テストサーバーがパニックした: {e} (実装バグ)"),
+        Ok(()) => {}
+    }
 }
 
 /// 1 接続だけ受け付けて固定の応答を返すローカルサーバーを起動する
@@ -181,8 +191,7 @@ async fn http_request_with_config_total_timeout_for_slow_response() {
         "総時間上限のエラーメッセージが異なる: {err} (実装バグ)"
     );
 
-    server.abort();
-    let _ = server.await;
+    abort_server(server).await;
 }
 
 /// ヘッダー後にボディが届かない応答は個別タイムアウトを待たずに総時間上限で失敗する
@@ -225,14 +234,33 @@ async fn http_request_with_config_total_timeout_for_stalled_response() {
         "総時間上限のエラーメッセージが異なる: {err} (実装バグ)"
     );
 
-    server.abort();
-    let _ = server.await;
+    abort_server(server).await;
 }
 
 /// 送信が詰まる状況でも総時間上限で失敗する
 #[tokio::test]
 async fn http_request_with_config_total_timeout_for_blocked_write() {
-    let (listener, port) = bind_local_listener().await;
+    // サーバー側の受信バッファを小さくして、クライアントの write_all が
+    // 確実に詰まるようにする。
+    let socket =
+        TcpSocket::new_v4().expect("テストサーバーのソケット作成は成功するはず (実装バグ)");
+    socket
+        .set_recv_buffer_size(4096)
+        .expect("受信バッファサイズの設定は成功するはず (実装バグ)");
+    socket
+        .bind(
+            "127.0.0.1:0"
+                .parse()
+                .expect("テストサーバーのアドレス解析は成功するはず (実装バグ)"),
+        )
+        .expect("テストサーバーの bind は成功するはず (実装バグ)");
+    let listener = socket
+        .listen(1)
+        .expect("テストサーバーの listen は成功するはず (実装バグ)");
+    let port = listener
+        .local_addr()
+        .expect("テストサーバーの local_addr は成功するはず (実装バグ)")
+        .port();
     let server = tokio::spawn(async move {
         let (stream, _) = listener
             .accept()
@@ -269,8 +297,7 @@ async fn http_request_with_config_total_timeout_for_blocked_write() {
         "総時間上限のエラーメッセージが異なる: {err} (実装バグ)"
     );
 
-    server.abort();
-    let _ = server.await;
+    abort_server(server).await;
 }
 
 /// 設定エラーは接続前に返り、リスナーへの接続が発生しない
