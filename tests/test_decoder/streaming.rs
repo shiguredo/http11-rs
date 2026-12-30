@@ -333,6 +333,31 @@ fn test_connect_1xx_rejects_forbidden_headers() {
     }
 }
 
+/// CONNECT + 1xx (禁止ヘッダーなし) はトンネルにならず BodyKind::None になる
+#[test]
+fn test_connect_1xx_without_forbidden_headers_is_none() {
+    for status in [100, 101] {
+        let mut decoder = ResponseDecoder::new();
+        decoder.set_request_method("CONNECT");
+        let response = format!("HTTP/1.1 {status} Error\r\n\r\n");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+
+        let (head, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+        assert_eq!(head.status_code(), status);
+        assert_eq!(
+            body_kind,
+            BodyKind::None,
+            "CONNECT + {status} 応答は BodyKind::None を期待 (実装バグ)"
+        );
+        assert!(!decoder.is_tunnel());
+    }
+}
+
 /// 非 CONNECT + 2xx レスポンスはトンネルモードにならない。
 /// トンネルモードは CONNECT メソッドへの 2xx レスポンス限定。
 #[test]

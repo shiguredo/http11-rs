@@ -71,7 +71,7 @@ let bytes = response.encode()?;
   - 受信側で version 検査のエラーになった場合は framing fault であり、呼び出し側が接続を閉じる責務を持つ (RFC 9112 Section 6.1)
 - エンコーダーの HTTP/1.1 レスポンスでは、1xx / 204 / 205 を除く空の Transfer-Encoding を受理する (304 と HEAD はボディを抑止する)。1xx / 204 と空ボディの 205 の空の Transfer-Encoding は `ForbiddenTransferEncoding` になる (205 の非空ボディは `encode_response` が `ForbiddenBodyFor205`、`encode_response_headers` が `ForbiddenTransferEncoding` を返す)
 - デコーダーの HTTP/1.1 レスポンスでは、HEAD 応答と 304 は Content-Length と Transfer-Encoding の構文・重複・共存を検証したうえで `BodyKind::None` を返す。1xx / 204 は CONNECT 2xx を除き Content-Length と Transfer-Encoding を拒否する。CONNECT 2xx は `BodyKind::Tunnel` になる。205 を含むそれ以外の空の Transfer-Encoding は close-delimited として受理する
-  - 1xx / 204 の禁止ヘッダーや HEAD / 304 の不正なフレーミングヘッダーのエラーは framing fault であり、呼び出し側が接続を閉じる責務を持つ (RFC 9112 Section 6.3 item 3 / item 5)
+  - 1xx / 204 の禁止ヘッダーや HEAD / 304 の不正なフレーミングヘッダーのエラーは framing fault であり、呼び出し側が接続を閉じる責務を持つ
 - エンコーダーは CONNECT リクエストでヘッダーのみ、単一の `Content-Length: 0`、空ボディだけを受理する
 - エンコーダーは CONNECT リクエストの 0 以外の Content-Length、空でないボディ、有効な Transfer-Encoding を `ConnectRequestWithContent` で拒否する
 - CONNECT リクエストの Content-Length カンマ区切り `0, 0` は `InvalidContentLengthValue`、

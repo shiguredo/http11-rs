@@ -574,8 +574,10 @@ impl<D: Decompressor> ResponseDecoder<D> {
     /// 検証できないため確認しない。`max_body_size` も適用しない。CONNECT 2xx は
     /// 呼び出し元のトンネル判定で処理されるため対象外とする。
     ///
-    /// これらのエラーは framing fault であり、呼び出し側が接続を閉じる責務を持つ
-    /// (RFC 9112 Section 6.3 item 3 / item 5)。
+    /// いずれのエラーも framing fault として扱い、呼び出し側が接続を閉じる責務を持つ。
+    /// 1xx / 204 の禁止ヘッダーは受信側で厳格に拒否する本ライブラリの方針、HEAD / 304 の
+    /// Content-Length の不正は RFC 9112 Section 6.3 item 5、Transfer-Encoding と
+    /// Content-Length の共存は item 3 に基づく。
     ///
     /// 本実装は本リリース時点の RFC 9110 Section 8.6 と RFC 9112 Section 6.1 / 6.3 に
     /// 基づく。将来の RFC 改訂や erratum で規則が変更される可能性がある。
