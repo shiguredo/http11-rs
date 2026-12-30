@@ -269,7 +269,7 @@ pub struct MultipartParser {
     /// 浪費させる経路を生む。本フィールドにより、境界が見つからない場合の再走査を
     /// 末尾の overlap のみに抑え、境界候補の直後判定待ちでは同じ候補だけを再判定する。
     ///
-    /// 検索開始位置は、`padding_scan_offset` が `None` のときは `Initial` で
+    /// 検索開始位置は、`Initial` では `padding_scan_offset` が `None` のときに
     /// `max(self.pos, self.boundary_scan_offset)`、`InPart` のボディ境界検索では
     /// `max(body_start, self.boundary_scan_offset)` で算出する (pos が前進した場合は
     /// scan_offset が古いオフセットを指していても無害)。
@@ -280,7 +280,8 @@ pub struct MultipartParser {
     /// 場合を含む) に `Some(padded)` を保存する。次回は候補探索と行頭判定をスキップし、
     /// この位置から transport-padding の走査を続ける。`None` のときは padding の再開待ち
     /// ではない。候補位置は `boundary_scan_offset` に保存する。`Some` になるのは `Initial`
-    /// だけで、状態遷移、`InvalidPart`、`Incomplete` 以外のエラーで `None` に戻す。
+    /// だけで、`Incomplete` では保持し、`InPart` / `Finished` への状態遷移と `InvalidPart` で
+    /// `None` に戻す。
     padding_scan_offset: Option<usize>,
 }
 
@@ -667,7 +668,8 @@ impl MultipartParser {
                                 self.header_scan_offset.saturating_sub(drained);
                             // 現状の状態遷移では Initial から InPart へ遷移する時点で
                             // padding_scan_offset は None になるため到達しない。
-                            // 将来 Initial 以外で drain する変更に備えて補正する。
+                            // 将来 padding_scan_offset が Some のまま drain する変更に
+                            // 備えて補正する。
                             if let Some(offset) = self.padding_scan_offset {
                                 self.padding_scan_offset = Some(offset.saturating_sub(drained));
                             }
@@ -1492,10 +1494,10 @@ mod tests {
 
     /// Initial の Incomplete 後に走査済み padding が再走査されないことを確認する
     ///
-    /// 走査済みの padding バイトを同じ長さの非 padding バイトに書き換えても
-    /// 受理されることで、前回の走査位置から再開していることを確認する。
-    /// 再走査する実装では書き換えたバイトを padding として扱えず
-    /// `InvalidPart` になる。
+    /// 検証済みの境界候補と走査済みの padding バイトを同じ長さの別バイトに
+    /// 書き換えても受理されることで、候補を再探索せず前回の走査位置から
+    /// 再開していることを確認する。再探索・再走査する実装では、書き換えた
+    /// バイトを境界や padding として扱えず失敗する。
     #[test]
     fn test_parser_initial_padding_is_not_rescanned_after_incomplete() {
         let mut parser = MultipartParser::new("boundary")
@@ -1513,10 +1515,13 @@ mod tests {
             "padding の走査済み位置が保存されるはず (実装バグ)"
         );
 
-        // 走査済みの padding を非 padding の `X` に書き換える。同じ長さなので
-        // 後続のオフセットはずれない。
-        for byte in &mut parser.buffer[10..14] {
+        // 検証済みの境界候補を `X`、走査済みの padding を `Y` に書き換える。
+        // 同じ長さなので後続のオフセットはずれない。
+        for byte in &mut parser.buffer[0..10] {
             *byte = b'X';
+        }
+        for byte in &mut parser.buffer[10..14] {
+            *byte = b'Y';
         }
 
         parser
@@ -1534,6 +1539,33 @@ mod tests {
         assert!(
             parser.is_finished(),
             "終端境界まで処理した後は is_finished() == true になるはず (実装バグ)"
+        );
+    }
+
+    /// Initial の InvalidPart で padding の再開位置が解除されることを確認する
+    #[test]
+    fn test_parser_initial_padding_offset_cleared_on_invalid_part() {
+        let mut parser = MultipartParser::new("boundary")
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        parser
+            .feed(b"--boundary  ")
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        assert!(matches!(
+            parser.next_part(),
+            Err(MultipartError::Incomplete)
+        ));
+        assert_eq!(parser.padding_scan_offset, Some(12));
+
+        parser
+            .feed(b"XX")
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        assert!(
+            matches!(parser.next_part(), Err(MultipartError::InvalidPart)),
+            "不正な区切りは InvalidPart で拒否されるはず (実装バグ)"
+        );
+        assert_eq!(
+            parser.padding_scan_offset, None,
+            "InvalidPart 後は padding の再開位置が解除されるはず (実装バグ)"
         );
     }
 }
