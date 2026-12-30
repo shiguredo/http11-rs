@@ -230,7 +230,8 @@ pub struct MultipartParser {
     buffer: Vec<u8>,
     /// バッファ内の読み取り位置オフセット
     /// `buffer[pos..]` がまだ消費されていない有効領域
-    /// 前詰めは `next_part()` がパートを返す直前に閾値判定して `drain` する
+    /// 前詰めは `next_part()` がパートを返す直前のしきい値判定と、`feed()` で
+    /// 追加後の物理バッファ長が `max_buffer_size` を超える場合に行う
     pos: usize,
     /// パース状態
     state: ParserState,
@@ -243,9 +244,9 @@ pub struct MultipartParser {
     /// `InPart` でパートボディの終端境界待ちの `Incomplete` を返すときだけ `Some` で
     /// 保持する。次回 `InPart` の先頭で `take()` し、Part を返す経路ではそのまま Part
     /// へ move する。`Incomplete` 以外の戻り値に進む経路では保持されない。キャッシュ
-    /// 保持中はバッファを前詰めしないため、`body_start` は絶対オフセットとして有効な
-    /// ままである。`feed()` は成功・`BufferOverflow` 失敗を問わず、このキャッシュを
-    /// 破棄しない。
+    /// 保持中に `feed()` が前詰めする場合は `body_start` を drain 量だけ前に移動する
+    /// ため、絶対オフセットとして有効なままである。`feed()` は成功・`BufferOverflow`
+    /// 失敗を問わず、このキャッシュを破棄しない。
     pending_part_headers: Option<ParsedPartHeaders>,
     /// part ヘッダー終端 (`\r\n\r\n`) 検索の再開位置 (絶対オフセット)
     ///
@@ -358,6 +359,15 @@ impl MultipartParser {
     }
 
     /// バッファ最大サイズを設定
+    ///
+    /// `max_buffer_size` は未消費データ長 (`buffer.len() - pos`) に適用し、
+    /// `feed` は未消費データ長 + 追加データ長が上限を超える場合に
+    /// `BufferOverflow` を返す。
+    /// 物理バッファ長 (`buffer.len()`) も上限以下に収めるため、追加後の
+    /// 物理バッファ長が上限を超える場合は消費済みの先頭部分を前詰めしてから
+    /// 追加する。
+    /// `Vec` の `capacity` は `drain` で縮小されず、割り当てメモリ量の上限を
+    /// 保証するものではない。
     pub fn with_max_buffer_size(mut self, max_buffer_size: usize) -> Self {
         self.max_buffer_size = max_buffer_size;
         self
@@ -365,10 +375,12 @@ impl MultipartParser {
 
     /// データを追加
     ///
-    /// バッファサイズが `max_buffer_size` を超える場合は `MultipartError::BufferOverflow` を返す。
-    /// 上限判定は未消費データ長 (`buffer.len() - pos`) に対して行う。
-    /// `pos` 分は次回の `drain` で物理的に解放されるため、上限のセマンティクスは
-    /// 「未消費の有効データ量」とする (オフセット方式に変更する前のセマンティクスを維持する)。
+    /// 未消費データ長 (`buffer.len() - pos`) + `data.len()` が `max_buffer_size` を
+    /// 超える場合は `MultipartError::BufferOverflow` を返し、バッファとオフセットは
+    /// 変更しない。上限判定は未消費データ長に対して行う。
+    /// 上限内でも、追加後の物理バッファ長 (`buffer.len() + data.len()`) が
+    /// `max_buffer_size` を超える場合は、消費済みの先頭部分を前詰めしてから追加し、
+    /// 成功後の `buffer.len()` を `max_buffer_size` 以下に保つ。
     pub fn feed(&mut self, data: &[u8]) -> Result<(), MultipartError> {
         let effective = self.buffer.len() - self.pos;
         let new_size = effective.saturating_add(data.len());
@@ -378,8 +390,35 @@ impl MultipartParser {
                 limit: self.max_buffer_size,
             });
         }
+        // 未消費データ長は上限内だが、追加後の物理バッファ長が上限を超える場合は
+        // 消費済みの先頭部分を前詰めしてから追加する。
+        if self.buffer.len().saturating_add(data.len()) > self.max_buffer_size {
+            self.drain_consumed();
+        }
         self.buffer.extend_from_slice(data);
         Ok(())
+    }
+
+    /// 消費済みの先頭部分を前詰めする
+    ///
+    /// `pos` を 0 に戻し、絶対オフセットの走査位置と
+    /// `pending_part_headers.body_start` を drain 量だけ前に移動する。
+    /// `next_part` のしきい値前詰めと `feed` の強制前詰めの両方から呼ぶ。
+    fn drain_consumed(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        let drained = self.pos;
+        self.buffer.drain(..drained);
+        self.pos = 0;
+        self.boundary_scan_offset = self.boundary_scan_offset.saturating_sub(drained);
+        self.header_scan_offset = self.header_scan_offset.saturating_sub(drained);
+        if let Some(offset) = self.padding_scan_offset {
+            self.padding_scan_offset = Some(offset.saturating_sub(drained));
+        }
+        if let Some(pending) = self.pending_part_headers.as_mut() {
+            pending.body_start = pending.body_start.saturating_sub(drained);
+        }
     }
 
     /// パースが完了したかどうか
@@ -658,21 +697,7 @@ impl MultipartParser {
                         // 累積コピー量を amortized O(N) に抑える前詰め
                         // 発動条件は `pos` が物理バッファの過半を超えたときのみ
                         if self.pos > self.buffer.len() / 2 {
-                            let drained = self.pos;
-                            self.buffer.drain(..drained);
-                            self.pos = 0;
-                            // 前詰めしたので scan_offset も同じだけ前に移動
-                            self.boundary_scan_offset =
-                                self.boundary_scan_offset.saturating_sub(drained);
-                            self.header_scan_offset =
-                                self.header_scan_offset.saturating_sub(drained);
-                            // 現状の状態遷移では Initial から InPart へ遷移する時点で
-                            // padding_scan_offset は None になるため到達しない。
-                            // 将来 padding_scan_offset が Some のまま drain する変更に
-                            // 備えて補正する。
-                            if let Some(offset) = self.padding_scan_offset {
-                                self.padding_scan_offset = Some(offset.saturating_sub(drained));
-                            }
+                            self.drain_consumed();
                         }
 
                         // キャッシュは clone せず Part のフィールドへ move する。
@@ -1209,18 +1234,40 @@ mod tests {
 
         let mut collected = 0usize;
         let mut min_buffer_len_after_drain = usize::MAX;
+        let mut drain_count = 0usize;
+        let mut last_len = parser.buffer.len();
         while let Some(part) = parser
             .next_part()
             .expect("マルチパートのパースは成功するはず (実装バグ)")
         {
             assert_eq!(part.body(), part_body.as_slice());
             collected += 1;
+            assert!(
+                parser.buffer.len() <= total_len,
+                "物理バッファ長が max_buffer_size を超えた (実装バグ)"
+            );
+            if parser.buffer.len() != last_len {
+                drain_count += 1;
+                last_len = parser.buffer.len();
+            }
             // drain 発動済みなら `buffer.len()` は `total_len` より小さくなる
             if parser.buffer.len() < total_len {
                 min_buffer_len_after_drain = min_buffer_len_after_drain.min(parser.buffer.len());
             }
         }
         assert_eq!(collected, parts_count);
+        // しきい値前詰めのたびに残りが半分以下になるため、前詰め回数は
+        // 一括 feed 後の buffer.len() のビット数 + 1 を超えない。
+        let mut max_drains = 1usize;
+        let mut len = total_len;
+        while len > 0 {
+            len /= 2;
+            max_drains += 1;
+        }
+        assert!(
+            drain_count <= max_drains,
+            "前詰め回数が上限を超えた (前詰め回数 {drain_count}, 上限 {max_drains}) (実装バグ)"
+        );
         // drain が一度も発動しないと旧 O(N²) コピー相当のままなので、
         // 少なくとも 1 回は累積入力長を下回る縮小を観測することを要件にする
         assert!(
@@ -1235,9 +1282,7 @@ mod tests {
         );
     }
 
-    /// `feed()` の上限判定は物理バッファ長 (`buffer.len()`) ではなく
-    /// 未消費データ長 (`buffer.len() - pos`) で行う
-    /// (オフセット方式に変更する前のセマンティクスを維持する)
+    /// `feed()` の上限判定は未消費データ長で行い、物理バッファ長は上限以下に保つ
     #[test]
     fn test_feed_buffer_limit_uses_unconsumed_length() {
         let mut parser = MultipartParser::new("b")
@@ -1254,6 +1299,29 @@ mod tests {
         // 未消費長は 10。max_buffer_size = 40 なので 30 バイト追加 feed は可能
         // 物理バッファ長 (30) で判定すると 30 + 30 = 60 > 40 で false positive になる
         assert!(parser.feed(&[b'Y'; 30]).is_ok());
+        assert_eq!(
+            parser.pos, 0,
+            "物理バッファ長が上限を超えるため前詰めされるはず (実装バグ)"
+        );
+        assert_eq!(
+            parser.buffer.len(),
+            40,
+            "前詰め後の物理バッファ長が max_buffer_size と一致するはず (実装バグ)"
+        );
+        assert!(
+            parser.buffer.len() <= parser.max_buffer_size,
+            "物理バッファ長が max_buffer_size を超えた (実装バグ)"
+        );
+        assert_eq!(
+            &parser.buffer[..10],
+            &[b'X'; 10],
+            "未消費の既存データが前詰めで失われないはず (実装バグ)"
+        );
+        assert_eq!(
+            &parser.buffer[10..],
+            &[b'Y'; 30],
+            "追加データが末尾に配置されるはず (実装バグ)"
+        );
         // 未消費長は 40 ぴったり。これ以上は弾く
         assert!(matches!(
             parser.feed(b"Z"),
@@ -1262,6 +1330,15 @@ mod tests {
                 limit: 40
             })
         ));
+        assert_eq!(
+            parser.buffer.len(),
+            40,
+            "BufferOverflow 後は物理バッファ長が変化しないはず (実装バグ)"
+        );
+        assert_eq!(
+            parser.pos, 0,
+            "BufferOverflow 後は pos が変化しないはず (実装バグ)"
+        );
     }
 
     /// 部分 feed をまたいだ pos / buffer の整合性を検証する
@@ -1566,6 +1643,205 @@ mod tests {
         assert_eq!(
             parser.padding_scan_offset, None,
             "InvalidPart 後は padding の再開位置が解除されるはず (実装バグ)"
+        );
+    }
+
+    /// drain_consumed が pos と絶対オフセットを drain 量だけ前に移動する
+    #[test]
+    fn test_parser_drain_consumed_adjusts_offsets() {
+        let mut parser =
+            MultipartParser::new("b").expect("マルチパートのパースは成功するはず (実装バグ)");
+        parser.buffer = b"0123456789".to_vec();
+        parser.pos = 4;
+        parser.boundary_scan_offset = 8;
+        parser.header_scan_offset = 7;
+        parser.padding_scan_offset = Some(6);
+
+        parser.drain_consumed();
+
+        assert_eq!(
+            parser.buffer, b"456789",
+            "消費済みの先頭部分だけが削除されるはず (実装バグ)"
+        );
+        assert_eq!(parser.pos, 0, "前詰め後は pos が 0 になるはず (実装バグ)");
+        assert_eq!(
+            parser.boundary_scan_offset, 4,
+            "boundary_scan_offset が drain 量だけ前に移動するはず (実装バグ)"
+        );
+        assert_eq!(
+            parser.header_scan_offset, 3,
+            "header_scan_offset が drain 量だけ前に移動するはず (実装バグ)"
+        );
+        assert_eq!(
+            parser.padding_scan_offset,
+            Some(2),
+            "padding_scan_offset が drain 量だけ前に移動するはず (実装バグ)"
+        );
+    }
+
+    /// pos > 0 で物理バッファ長が上限を超える feed が前詰めしてヘッダー探索を継続できる
+    #[test]
+    fn test_parser_feed_drains_pos_and_keeps_header_scan_offset() {
+        let boundary = "b";
+        let h1 = "Content-Disposition: form-data; name=\"a\"\r\n\r\n";
+        let pad = "p".repeat(200);
+        let h2 =
+            alloc::format!("Content-Disposition: form-data; name=\"b\"\r\nX-Pad: {pad}\r\n\r\n");
+        let mut body = Vec::new();
+        body.extend_from_slice(b"--b\r\n");
+        body.extend_from_slice(h1.as_bytes());
+        body.extend_from_slice(b"AAAA\r\n--b\r\n");
+        body.extend_from_slice(h2.as_bytes());
+        body.extend_from_slice(b"BBBB\r\n--b--\r\n");
+
+        // 1 つ目のパートを返した直後の pos (2 つ目のヘッダー先頭)
+        let p = 5 + h1.len() + 4 + 7;
+        let cut = p + h2.len() / 2;
+        let max = body.len() - p;
+        assert!(p <= cut / 2, "テスト前提: パート返却時に前詰めされない");
+        assert!(cut <= max, "テスト前提: 最初の feed が上限内");
+
+        let mut parser = MultipartParser::new(boundary)
+            .expect("マルチパートのパースは成功するはず (実装バグ)")
+            .with_max_buffer_size(max);
+        parser
+            .feed(&body[..cut])
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        let part1 = parser
+            .next_part()
+            .expect("マルチパートのパースは成功するはず (実装バグ)")
+            .expect("1 つ目のパートが取得できるはず (実装バグ)");
+        assert_eq!(part1.body(), b"AAAA");
+        assert_eq!(
+            parser.pos, p,
+            "1 つ目のパート返却後は pos が残るはず (実装バグ)"
+        );
+
+        // 2 つ目のヘッダーが未完成なので Incomplete になる
+        assert!(
+            matches!(parser.next_part(), Err(MultipartError::Incomplete)),
+            "未完成のヘッダーは Incomplete になるはず (実装バグ)"
+        );
+        assert!(
+            parser.pending_part_headers.is_none(),
+            "ヘッダー未完成ではキャッシュされないはず (実装バグ)"
+        );
+        let header_offset_before = parser.header_scan_offset;
+
+        // 未消費長は上限以内だが物理バッファ長が上限を超えるため前詰めが起きる
+        parser
+            .feed(&body[cut..])
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        assert!(
+            parser.buffer.len() <= max,
+            "feed 後の物理バッファ長が max_buffer_size を超えた (実装バグ)"
+        );
+        assert_eq!(
+            parser.pos, 0,
+            "feed の前詰めで pos が 0 になるはず (実装バグ)"
+        );
+        assert_eq!(
+            parser.header_scan_offset,
+            header_offset_before - p,
+            "header_scan_offset が drain 量だけ前に移動するはず (実装バグ)"
+        );
+
+        let part2 = parser
+            .next_part()
+            .expect("マルチパートのパースは成功するはず (実装バグ)")
+            .expect("2 つ目のパートが取得できるはず (実装バグ)");
+        assert_eq!(part2.body(), b"BBBB");
+        assert!(
+            parser
+                .next_part()
+                .expect("マルチパートのパースは成功するはず (実装バグ)")
+                .is_none(),
+            "終端境界の後はパートが返らないはず (実装バグ)"
+        );
+    }
+
+    /// キャッシュ済みヘッダーの body_start が feed の前詰めで補正される
+    #[test]
+    fn test_parser_feed_drains_pos_and_keeps_cached_body_start() {
+        let boundary = "b";
+        let h1 = "Content-Disposition: form-data; name=\"a\"\r\n\r\n";
+        let h2 = "Content-Disposition: form-data; name=\"b\"\r\n\r\n";
+        let body2 = "B".repeat(200);
+        let body = alloc::format!("--b\r\n{h1}AAAA\r\n--b\r\n{h2}{body2}\r\n--b--\r\n");
+        let body = body.into_bytes();
+
+        let p = 5 + h1.len() + 4 + 7;
+        let cut = p + h2.len() + 100;
+        let max = body.len() - p;
+        assert!(p <= cut / 2, "テスト前提: パート返却時に前詰めされない");
+        assert!(cut <= max, "テスト前提: 最初の feed が上限内");
+
+        let mut parser = MultipartParser::new(boundary)
+            .expect("マルチパートのパースは成功するはず (実装バグ)")
+            .with_max_buffer_size(max);
+        parser
+            .feed(&body[..cut])
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        let part1 = parser
+            .next_part()
+            .expect("マルチパートのパースは成功するはず (実装バグ)")
+            .expect("1 つ目のパートが取得できるはず (実装バグ)");
+        assert_eq!(part1.body(), b"AAAA");
+        assert_eq!(
+            parser.pos, p,
+            "1 つ目のパート返却後は pos が残るはず (実装バグ)"
+        );
+
+        // 2 つ目のボディが未完成なので、ヘッダーをキャッシュして Incomplete になる
+        assert!(
+            matches!(parser.next_part(), Err(MultipartError::Incomplete)),
+            "未完成のボディは Incomplete になるはず (実装バグ)"
+        );
+        let body_start_before = parser
+            .pending_part_headers
+            .as_ref()
+            .expect("パース済みヘッダーがキャッシュされるはず (実装バグ)")
+            .body_start;
+        let boundary_offset_before = parser.boundary_scan_offset;
+
+        // 未消費長は上限以内だが物理バッファ長が上限を超えるため前詰めが起きる
+        parser
+            .feed(&body[cut..])
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        assert!(
+            parser.buffer.len() <= max,
+            "feed 後の物理バッファ長が max_buffer_size を超えた (実装バグ)"
+        );
+        assert_eq!(
+            parser.pos, 0,
+            "feed の前詰めで pos が 0 になるはず (実装バグ)"
+        );
+        assert_eq!(
+            parser
+                .pending_part_headers
+                .as_ref()
+                .expect("パース済みヘッダーが保持されるはず (実装バグ)")
+                .body_start,
+            body_start_before - p,
+            "body_start が drain 量だけ前に移動するはず (実装バグ)"
+        );
+        assert_eq!(
+            parser.boundary_scan_offset,
+            boundary_offset_before - p,
+            "boundary_scan_offset が drain 量だけ前に移動するはず (実装バグ)"
+        );
+
+        let part2 = parser
+            .next_part()
+            .expect("マルチパートのパースは成功するはず (実装バグ)")
+            .expect("2 つ目のパートが取得できるはず (実装バグ)");
+        assert_eq!(part2.body(), body2.as_bytes());
+        assert!(
+            parser
+                .next_part()
+                .expect("マルチパートのパースは成功するはず (実装バグ)")
+                .is_none(),
+            "終端境界の後はパートが返らないはず (実装バグ)"
         );
     }
 }
