@@ -1,7 +1,7 @@
 # MultipartParser の物理バッファが max_buffer_size の約 2 倍まで増えるのを修正する
 
 - Created: 2026-12-30
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-30
 - Branch: feature/fix-multipart-buffer-physical-limit
 - Polished: 2026-12-30
 
@@ -78,3 +78,29 @@
 - issues/closed/0164-fix-multipart-initial-boundary-line-start.md
 - issues/closed/0183-fix-multipart-initial-padding-rescan.md
 - issues/closed/0184-fix-chunked-body-drain-memmove.md
+
+## 解決方法
+
+- `src/multipart.rs` の `MultipartParser` に private の `drain_consumed` を追加し、`next_part` のしきい値前詰めと `feed` の強制前詰めの両方から呼ぶようにした。
+  - `pos > 0` のとき `buffer.drain(..pos)` し、`pos` を 0 に戻す。`boundary_scan_offset`、`header_scan_offset`、`padding_scan_offset`、`pending_part_headers.body_start` から drain 量を `saturating_sub` で引く。
+  - `padding_scan_offset` の補正は現状の状態遷移では到達しないが、将来の状態遷移変更に備えた防御として残した。
+- `feed` の処理順を変更した。
+  - 先に `effective = buffer.len() - pos`、`new_size = effective.saturating_add(data.len())` を計算し、`new_size > max_buffer_size` なら `BufferOverflow { size: new_size, limit: max_buffer_size }` を返す。エラー時はバッファ、オフセット、キャッシュを変更しない。
+  - 上限内で `buffer.len().saturating_add(data.len()) > max_buffer_size` のときは `drain_consumed` してから追加し、成功後の `buffer.len()` を `max_buffer_size` 以下に保つ。
+- `pos`、`pending_part_headers`、`with_max_buffer_size`、`feed`、`MultipartError::BufferOverflow` の doc を更新した。
+  - `with_max_buffer_size` に、`buffer.len()` の上限、`Vec` の伸長と `drain` では `capacity` が縮小されないこと、データ投入前に設定する前提を明記した。
+  - `feed` に、既知の制約 (pos が小さく `buffer.len()` が上限付近のとき、小さな feed ごとに `drain` が残りの `buffer.len() - pos` バイトを移動する) を実装コメントとして明記した。改善には ring buffer などのバッファ表現の変更が必要で本 issue の範囲外である。
+- テストを追加・更新した。
+  - `test_feed_buffer_limit_uses_unconsumed_length`: `pos > 0` での `BufferOverflow` の `size` と、バッファ、`pos`、`boundary_scan_offset`、`header_scan_offset`、`padding_scan_offset`、`pending_part_headers` の状態不変、前詰め後の `buffer.len()` を確認する。
+  - `test_feed_drain_boundaries`: 物理バッファ長が上限ちょうどなら前詰めせず、上限を超える場合は前詰めする境界を確認する。
+  - `test_parser_feed_drains_pos_and_keeps_header_scan_offset`: パート返却後 `pos > 0` から、物理長超過の feed で前詰めし、`header_scan_offset` を補正して後続パートを取得できることを確認する。
+  - `test_parser_feed_drains_pos_and_keeps_cached_body_start`: `pending_part_headers` 保持中に `feed` の前詰めが起きても `body_start` が補正され、後続パートを取得できること、キャッシュ保持中の `BufferOverflow` で状態が変化しないことを確認する。
+  - `test_parser_drain_consumed_adjusts_offsets`: `pos` と各絶対オフセットの補正を確認する。
+  - `test_parser_drain_keeps_buffer_small`: 一括 feed 後の前詰め回数が初期長のビット数 + 1 以下で、各パート返却後に `buffer.len() <= max_buffer_size` であることを確認する。
+- 性能をリポジトリ外の一時クレートで criterion により計測した。1,000 / 2,000 パート (1 パートのボディ 100 バイト、`max_buffer_size` は入力全体長) の一括 feed と消費の中央値は、修正前が 226.63 µs / 452.38 µs、修正後が 226.58 µs / 446.04 µs (約 1.97 倍) だった。中央値比は 2.5 倍未満で、修正前より遅くない。
+- 検証: `make fmt`、`make clippy`、`make check`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib` (44 passed)、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイルに対する `prek run --files` が成功した。
+  - `cargo test --lib multipart` (26 passed)、`cargo test --test test_multipart` (51 passed) も成功した。nginx を含む E2E テストはローカルで実行せず、CI の e2e-test で確認する。
+- review-diff-code を 3 周実施し、最終確認パスを含めて致命的・重要な指摘は 0 件だった。
+  - 1 周目: `BufferOverflow` の状態不変テストを `pos > 0` とキャッシュ保持中まで拡張し、既知の制約と防御的補正のコメントを追加した。
+  - 2 周目: 致命的・重要 0 件。物理バッファ長の境界テストを追加し、doc とメッセージを整理した。
+  - 3 周目: `with_max_buffer_size` の前提を破った場合の doc を修正し、既知の制約コメントに `drain` の移動量を明記した。最終確認で致命的・重要 0 件を確認した。
