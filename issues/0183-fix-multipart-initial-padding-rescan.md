@@ -1,7 +1,7 @@
 # MultipartParser の Initial で transport-padding を断片 feed ごとに再走査するのを修正する
 
 - Created: 2026-12-30
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-30
 - Branch: feature/fix-multipart-initial-padding-rescan
 - Polished: 2026-12-30
 
@@ -59,3 +59,24 @@
 - issues/closed/0043-fix-multipart-delimiter-transport-padding-validation.md
 - issues/closed/0162-fix-multipart-header-reparse.md
 - issues/0188-fix-multipart-buffer-physical-limit.md
+
+## 解決方法
+
+- `src/multipart.rs` の `MultipartParser` に `padding_scan_offset: Option<usize>` を追加した。
+  - `Initial` で境界候補の直後の 2 バイト判定が完了できず `Incomplete` を返す場合、padding が 0 バイトの場合も含めて `padding_scan_offset = Some(padded)` を保存する。次回の `next_part` は候補探索と行頭判定をスキップし、この位置から transport-padding の走査を続ける。
+  - 候補が見つからない `Incomplete` では `padding_scan_offset` を `None` のままにし、`boundary_scan_offset` に overlap 位置を保存する。`InPart` / `Finished` への状態遷移と `InvalidPart` で `None` に戻す。
+  - `drain` 時に `padding_scan_offset` から drain 量を引く補正を追加した。現状の状態遷移では到達しないが、将来 `padding_scan_offset` が `Some` のまま drain する変更に備えた防御である。
+- `Initial` の 2 バイト判定を transport-padding 走査の後にまとめ、既存の候補探索、行頭判定、`\r\n` / `--` の判定、`InvalidPart` の挙動を維持した。`boundary_scan_offset` と `padding_scan_offset` の doc、`Initial` のコメントを更新し、RFC 2046 Section 5.1.1 が受信者に transport-padding の扱いを MUST としていることを明記した。
+- テストを追加した。
+  - `src/multipart.rs` のモジュール内テストに `test_parser_initial_padding_offset_advances`、`test_parser_initial_padding_is_not_rescanned_after_incomplete`、`test_parser_initial_padding_offset_cleared_on_invalid_part` を追加した。
+  - preamble 付きの入力で候補位置と padding 再開位置を確認し、`Incomplete` 後に境界候補と走査済み padding を同じ長さの別バイトへ書き換えても受理されることで、候補の再探索と padding の再走査を直接検出できるようにした。`InvalidPart` 後に `padding_scan_offset` が `None` に戻ることも確認した。
+  - `tests/test_multipart.rs` に `test_multipart_parser_dash_boundary_long_padding_byte_by_byte` を追加し、長い transport-padding を 1 バイトずつ feed しても正しく境界を受理することを確認した。既存の `test_multipart_parser_dash_boundary_incomplete_during_transport_padding` と断片入力、preamble、transport-padding、バッファ上限のテストも成功した。
+- 性能をリポジトリ外の release ビルドで比較した。`--B` の直後に SP を置いて 1 バイトずつ feed した場合、padding 5,000 / 10,000 / 20,000 / 40,000 個で、修正前が 2,624 / 10,267 / 40,527 / 159,469 µs、修正後が 27 / 49 / 93 / 193 µs だった。padding 長に対して線形になった。
+- 検証:
+  - `make fmt`、`make clippy`、`make check`、`cargo test --test test_multipart` (51 passed)、`cargo test --lib multipart` (22 passed) が成功した。
+  - `cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib` (43 passed)、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイルに対する `prek run --files` が成功した。
+  - nginx を含む E2E テストはローカルで実行せず、CI の e2e-test で確認する。
+- review-diff-code を 3 周実施し、各周で致命的・重要な指摘は 0 件だった。
+  - 1 周目: 外部テストの既存ヘルパー利用、offset テストの preamble 化、doc とコメントの正確化、RFC 2046 の MUST 引用、`§` 表記統一、drain 補正の防御コメントを反映した。
+  - 2 周目: `padding_scan_offset` の doc のリセット条件と検索開始位置の条件を明確化し、再走査検出テストで境界候補のバイトも書き換えて候補探索スキップも検出するようにし、`InvalidPart` 後の解除を確認するテストを追加した。
+  - 3 周目: 追加の修正なし。A/B とも致命的・重要な指摘は 0 件だった。
