@@ -1215,7 +1215,7 @@ fn test_multipart_empty_headers_missing_content_disposition() {
     ));
 }
 
-/// 先頭の空行の後に Content-Disposition が続いてもヘッダーとして受理しない
+// 先頭の空行の後に Content-Disposition が続いてもヘッダーとして受理しない
 #[test]
 fn test_multipart_leading_blank_line_before_content_disposition_is_rejected() {
     let body = b"--boundary\r\n\r\n\
@@ -1237,15 +1237,14 @@ fn test_multipart_leading_blank_line_before_content_disposition_is_rejected() {
     );
 }
 
-/// 先頭の空行の後に Content-Type だけがある入力も MissingContentDisposition になる
-///
-/// Content-Disposition がないため修正前後で同じエラーになる回帰確認である。
-/// 先頭の空行をヘッダーとして解釈しないことを直接検証するのは、Content-Disposition の
-/// テストと 1 バイトずつ feed するテストである。
+// 先頭の空行の後に不正な Content-Type だけがある入力は MissingContentDisposition になる
+//
+// 先頭の空行を読み飛ばして Content-Type をパースする実装では InvalidHeader になる。
+// 修正後は Content-Type をパースせず MissingContentDisposition になる。
 #[test]
 fn test_multipart_leading_blank_line_before_other_header_is_rejected() {
     let body = b"--boundary\r\n\r\n\
-                 Content-Type: text/plain\r\n\r\n\
+                 Content-Type: invalid\r\n\r\n\
                  value\r\n--boundary--\r\n";
 
     let mut parser =
@@ -1259,16 +1258,17 @@ fn test_multipart_leading_blank_line_before_other_header_is_rejected() {
             parser.next_part(),
             Err(MultipartError::MissingContentDisposition)
         ),
-        "先頭の空行の後の Content-Type をヘッダーとして受理してはならない (実装バグ)"
+        "先頭の空行の後に Content-Type だけがある入力は MissingContentDisposition になるはず (実装バグ)"
     );
 }
 
-/// ヘッダー部が空行だけのパートは空のヘッダー部として拒否する
-///
-/// 従来は `Incomplete` だったが、RFC 2046 Section 5.1.1 に合わせて
-/// `MissingContentDisposition` にする意図的な挙動変更である。
+// 境界行の直後に空行が 1 つだけ続くパートは空のヘッダー部として拒否する
+//
+// 従来は Incomplete だったが、RFC 2046 Section 5.1.1 によりヘッダー部なしと解釈し、
+// RFC 7578 Section 4.2 の Content-Disposition MUST により MissingContentDisposition に
+// する意図的な挙動変更である。
 #[test]
-fn test_multipart_empty_header_part_with_single_crlf_is_rejected() {
+fn test_multipart_empty_headers_with_single_crlf_is_rejected() {
     let body = b"--boundary\r\n\r\nvalue\r\n--boundary--\r\n";
 
     let mut parser =
@@ -1286,7 +1286,7 @@ fn test_multipart_empty_header_part_with_single_crlf_is_rejected() {
     );
 }
 
-/// 先頭の空行のパートは 1 バイトずつ feed しても MissingContentDisposition になる
+// 先頭が空行のパートは 1 バイトずつ feed しても MissingContentDisposition になる
 #[test]
 fn test_multipart_leading_blank_line_byte_by_byte_is_rejected() {
     let body = b"--boundary\r\n\r\n\
@@ -1319,7 +1319,7 @@ fn test_multipart_leading_blank_line_byte_by_byte_is_rejected() {
     );
 }
 
-/// 2 つ目のパートの先頭が空行の場合も MissingContentDisposition になる
+// 2 つ目のパートの先頭が空行の場合も MissingContentDisposition になる
 #[test]
 fn test_multipart_second_part_leading_blank_line_is_rejected() {
     let body = b"--boundary\r\n\
