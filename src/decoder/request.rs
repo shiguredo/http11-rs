@@ -168,7 +168,7 @@ impl<D: Decompressor> RequestDecoder<D> {
 
     /// 既にメモリ上にあるバイト列を内部バッファに投入する
     ///
-    /// `data` を `extend_from_slice` でコピーする (1 回の memcpy)。
+    /// `data` を `extend_from_slice` でコピーする (通常は 1 回の memcpy)。
     /// `max_buffer_size` は未消費データ長に適用する。追加後の物理バッファ長が
     /// 上限を超える場合は、消費済みの先頭部分を前詰めするため追加の memmove が
     /// 発生する。
@@ -186,14 +186,16 @@ impl<D: Decompressor> RequestDecoder<D> {
     ///   型 I/O で渡されるバイト列、テスト用バイトリテラル、別経路から受け取った
     ///   バイト列の中継等): `feed` を使う。`mut_buf(len) + copy_from_slice +
     ///   advance_buf(len)` だと「ゼロ初期化 + memcpy」の二段になるが、`feed`
-    ///   は素直に 1 memcpy で済む。
+    ///   は通常 1 memcpy で済む (前詰め時を除く)。
     pub fn feed(&mut self, data: &[u8]) -> Result<(), Error> {
         let max = self.limits.max_buffer_size;
-        // 追加後の物理バッファ長が上限を超える場合は、消費済みの先頭部分を
-        // 前詰めしてから追加する。max_buffer_size は未消費データ長に適用する。
-        if self.body_decoder.buf_offset() > 0 && self.buf.len().saturating_add(data.len()) > max {
-            self.body_decoder.drain_consumed(&mut self.buf);
-        }
+        let physical_len = self.buf.len();
+        self.body_decoder.drain_consumed_before_append(
+            &mut self.buf,
+            physical_len,
+            data.len(),
+            max,
+        );
         buffer::feed(&mut self.buf, self.pending, max, data)
     }
 
@@ -227,15 +229,13 @@ impl<D: Decompressor> RequestDecoder<D> {
     ///
     /// pending 破棄後の `remaining().len() + len` が `max_buffer_size` を
     /// 超える場合は `Err(Error::BufferOverflow)` を返す。
+    /// 物理バッファ長が上限を超える場合は、消費済みの先頭部分を前詰めする
+    /// ため追加の memmove が発生する。
     pub fn mut_buf(&mut self, len: usize) -> Result<&mut [u8], Error> {
         let max = self.limits.max_buffer_size;
-        // pending 破棄後の物理バッファ長 + len が上限を超える場合は、
-        // 消費済みの先頭部分を前詰めしてから枠を確保する。
-        if self.body_decoder.buf_offset() > 0
-            && (self.buf.len() - self.pending).saturating_add(len) > max
-        {
-            self.body_decoder.drain_consumed(&mut self.buf);
-        }
+        let physical_len = self.buf.len() - self.pending;
+        self.body_decoder
+            .drain_consumed_before_append(&mut self.buf, physical_len, len, max);
         buffer::mut_buf(&mut self.buf, &mut self.pending, max, len)
     }
 
@@ -259,14 +259,14 @@ impl<D: Decompressor> RequestDecoder<D> {
     /// を残容量に適応させる用途で使う。
     pub fn available_buf(&self) -> usize {
         buffer::available_buf(
-            &self.buf[self.body_decoder.buf_offset()..],
+            self.body_decoder.unconsumed(&self.buf),
             self.limits.max_buffer_size,
         )
     }
 
     /// バッファの残りデータを取得
     pub fn remaining(&self) -> &[u8] {
-        buffer::remaining(&self.buf[self.body_decoder.buf_offset()..], self.pending)
+        buffer::remaining(self.body_decoder.unconsumed(&self.buf), self.pending)
     }
 
     /// デコーダーをリセット
@@ -304,9 +304,10 @@ impl<D: Decompressor> RequestDecoder<D> {
         self.line_scan_offset = 0;
         // 未消費データだけを返す。消費済みの先頭部分は返さない。
         self.body_decoder.drain_consumed(&mut self.buf);
-        // バッファを空にしたので、BodyDecoder の消費位置も 0 に戻す。
-        self.body_decoder.clear_buf_state();
-        core::mem::take(&mut self.buf)
+        let remaining = core::mem::take(&mut self.buf);
+        // バッファを破棄したので、BodyDecoder の消費位置と行探索位置を 0 に戻す。
+        self.body_decoder.reset_buf_offsets();
+        remaining
     }
 
     /// トンネルモードかどうかを判定
@@ -1141,6 +1142,55 @@ mod tests {
             request.method(),
             "GET",
             "次のリクエストが読めるはず (実装バグ)"
+        );
+    }
+
+    /// pending と buf_offset が同時に残った状態で mut_buf しても上限を超えない
+    #[test]
+    fn test_request_mut_buf_with_pending_and_offset() {
+        let max = CHUNKED_HEAD.len() + CHUNKED_BODY.len() + 2;
+        let mut decoder = partially_consumed_chunked(max);
+        // 1 回目の mut_buf は上限内なので前詰めされず、pending が残る
+        {
+            let buf = decoder
+                .mut_buf(20)
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+            assert_eq!(
+                buf.len(),
+                20,
+                "mut_buf が要求した長さのスライスを返すはず (実装バグ)"
+            );
+        }
+        assert_eq!(
+            decoder.body_decoder.buf_offset(),
+            14,
+            "上限内の mut_buf では buf_offset が保持されるはず (実装バグ)"
+        );
+        // 2 回目の mut_buf は pending 破棄後の物理長 + 70 が上限を超える
+        {
+            let buf = decoder
+                .mut_buf(70)
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+            assert_eq!(
+                buf.len(),
+                70,
+                "mut_buf が要求した長さのスライスを返すはず (実装バグ)"
+            );
+        }
+        assert!(
+            decoder.buf.len() <= max,
+            "pending 破棄後の物理バッファが max_buffer_size を超えた (実装バグ)"
+        );
+        assert_eq!(
+            decoder.body_decoder.buf_offset(),
+            0,
+            "pending と buf_offset が残る上限超過では強制前詰めされるはず (実装バグ)"
+        );
+        decoder.advance_buf(0);
+        assert_eq!(
+            decoder.remaining().len(),
+            17,
+            "pending を破棄すると未消費確定データだけが残るはず (実装バグ)"
         );
     }
 }

@@ -191,7 +191,7 @@
   - transport-padding の走査位置を保存し、1 バイトずつ feed した場合の O(P²) の再走査を解消する
   - @voluntas
 - [FIX] chunked ボディの消費で `Vec::drain` による先頭 memmove が発生するのを修正する
-  - `BodyDecoder` が消費位置を保持し、一定量を超えたときだけ前詰めすることで、多数の小さなチャンクを消費するときの O(B²/C) の memmove を解消する
+  - `BodyDecoder` が消費位置を保持し、一定量を超えたときだけ前詰めすることで、多数の小さなチャンクを消費するときの O(B²/C) の memmove を解消する。Content-Length と close-delimited の消費も同じ方式にする
   - `remaining` / `take_remaining` / `available_buf` / `mut_buf` / `feed` は未消費データだけを対象にし、物理バッファは `max_buffer_size` 以下に収める
   - @voluntas
 

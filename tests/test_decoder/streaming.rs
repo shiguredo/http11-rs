@@ -833,7 +833,11 @@ fn test_chunked_response_streaming_pipeline_next_headers() {
         .decode_headers()
         .expect("結果は存在するはず (実装バグ)")
         .expect("ストリーミングのデコードは成功するはず (実装バグ)");
-    assert_eq!(head1.status_code(), 200);
+    assert_eq!(
+        head1.status_code(),
+        200,
+        "1 件目のレスポンスのステータスコードが一致しない (実装バグ)"
+    );
     assert!(
         matches!(kind1, BodyKind::Chunked),
         "chunked として判定されるはず (実装バグ)"
@@ -901,8 +905,16 @@ fn test_chunked_request_streaming_pipeline_next_headers() {
         .decode_headers()
         .expect("結果は存在するはず (実装バグ)")
         .expect("ストリーミングのデコードは成功するはず (実装バグ)");
-    assert_eq!(head1.method(), "POST");
-    assert_eq!(head1.uri(), "/1");
+    assert_eq!(
+        head1.method(),
+        "POST",
+        "1 件目のリクエストのメソッドが一致しない (実装バグ)"
+    );
+    assert_eq!(
+        head1.uri(),
+        "/1",
+        "1 件目のリクエストの URI が一致しない (実装バグ)"
+    );
     assert!(
         matches!(kind1, BodyKind::Chunked),
         "chunked として判定されるはず (実装バグ)"
@@ -935,7 +947,11 @@ fn test_chunked_request_streaming_pipeline_next_headers() {
         .decode_headers()
         .expect("結果は存在するはず (実装バグ)")
         .expect("ストリーミングのデコードは成功するはず (実装バグ)");
-    assert_eq!(head2.method(), "POST");
+    assert_eq!(
+        head2.method(),
+        "POST",
+        "次のリクエストのメソッドが一致しない (実装バグ)"
+    );
     assert_eq!(
         head2.uri(),
         "/2",

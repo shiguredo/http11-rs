@@ -1959,7 +1959,11 @@ fn test_chunked_request_pipeline_decode_next() {
         .decode()
         .expect("結果は存在するはず (実装バグ)")
         .expect("ボディのデコードは成功するはず (実装バグ)");
-    assert_eq!(first.method(), "POST");
+    assert_eq!(
+        first.method(),
+        "POST",
+        "1 件目のリクエストのメソッドが一致しない (実装バグ)"
+    );
     assert_eq!(
         first.body_bytes(),
         Some(b"hello".as_slice()),
@@ -1970,7 +1974,11 @@ fn test_chunked_request_pipeline_decode_next() {
         .decode()
         .expect("結果は存在するはず (実装バグ)")
         .expect("ボディのデコードは成功するはず (実装バグ)");
-    assert_eq!(second.method(), "POST");
+    assert_eq!(
+        second.method(),
+        "POST",
+        "2 件目のリクエストのメソッドが一致しない (実装バグ)"
+    );
     assert_eq!(
         second.body_bytes(),
         Some(b"world".as_slice()),

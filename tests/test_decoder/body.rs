@@ -2075,3 +2075,79 @@ fn test_chunked_fragmented_feed_with_trailers() {
         "断片 feed した chunked ボディが一致しない (実装バグ)"
     );
 }
+
+/// feed の強制前詰めが行探索の途中で起きても chunked ボディを正しく読める
+#[test]
+fn test_chunked_feed_force_compaction_during_line_scan() {
+    let limits = DecoderLimits {
+        max_buffer_size: 30,
+        ..Default::default()
+    };
+    let mut decoder = ResponseDecoder::with_limits(limits);
+
+    // 上限が小さいため、ヘッダーは 1 行ずつ feed して decode_headers で消費する
+    decoder
+        .feed(b"HTTP/1.1 200 OK\r\n")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .decode_headers()
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .feed(b"Transfer-Encoding: chunked\r\n")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .decode_headers()
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .feed(b"\r\n")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    let (head, kind) = decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        head.status_code(),
+        200,
+        "ステータスコードが一致しない (実装バグ)"
+    );
+    assert!(
+        matches!(kind, BodyKind::Chunked),
+        "chunked として判定されるはず (実装バグ)"
+    );
+
+    // 1 つ目のチャンクと 2 つ目のチャンクサイズ行の先頭まで feed する
+    decoder
+        .feed(b"1\r\nx\r\n2;ext=abc")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .progress()
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        decoder.peek_body(),
+        Some(&b"x"[..]),
+        "1 つ目のチャンクデータが取得できるはず (実装バグ)"
+    );
+    decoder
+        .consume_body(1)
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    let progress = decoder
+        .progress()
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        progress,
+        BodyProgress::NeedData,
+        "未完成のチャンクサイズ行は NeedData を返すはず (実装バグ)"
+    );
+
+    // 残りを feed すると物理バッファ長が max_buffer_size を超えるため、
+    // 行探索の途中で強制前詰めが起きる。
+    decoder
+        .feed(b"def\r\nhi\r\n1\r\nz\r\n0\r\n\r\n")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    let mut body = b"x".to_vec();
+    body.extend_from_slice(&read_response_body_streaming(&mut decoder));
+    assert_eq!(
+        &body, b"xhiz",
+        "行探索中の強制前詰め後も chunked ボディが一致しない (実装バグ)"
+    );
+}
