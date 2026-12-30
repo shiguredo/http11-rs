@@ -56,9 +56,9 @@ pub enum MultipartError {
     MissingName,
     /// Content-Type が不正
     InvalidContentType,
-    /// バッファサイズが上限を超えた
+    /// 未消費データ長と追加データ長の合計が上限を超えた
     BufferOverflow {
-        /// 超過後のサイズ
+        /// 未消費データ長 + 追加データ長
         size: usize,
         /// 設定された上限
         limit: usize,
@@ -369,6 +369,8 @@ impl MultipartParser {
     /// `Vec` の伸長時に `len` 以上の容量を確保することがあり、`drain` でも
     /// `capacity` は縮小されないため、割り当てメモリ量の上限を保証するものでは
     /// ない。
+    /// データ投入前に設定することを前提とする。投入後に上限を下げた場合、
+    /// 次の `feed` までは `buffer.len()` が上限を超えたままになり得る。
     pub fn with_max_buffer_size(mut self, max_buffer_size: usize) -> Self {
         self.max_buffer_size = max_buffer_size;
         self
@@ -395,10 +397,10 @@ impl MultipartParser {
         }
         // 未消費データ長は上限内だが、追加後の物理バッファ長が上限を超える場合は
         // 消費済みの先頭部分を前詰めしてから追加する。
-        // 既知の制約: 未消費データが上限付近で next_part と小さな feed を交互に
-        // 繰り返すと、feed ごとにこの前詰めが起き、ほぼ max_buffer_size バイトを
-        // 移動する。buffer.len() を上限以下に保つためのトレードオフであり、
-        // 改善には ring buffer などのバッファ表現の変更が必要である。
+        // 既知の制約: pos が小さく buffer.len() が上限付近のとき、小さな feed ごとに
+        // この前詰めが起き、1 回で最大 max_buffer_size バイト程度を移動する。
+        // buffer.len() を上限以下に保つためのトレードオフであり、改善には
+        // ring buffer などのバッファ表現の変更が必要である。
         if self.buffer.len().saturating_add(data.len()) > self.max_buffer_size {
             self.drain_consumed();
         }
@@ -412,6 +414,7 @@ impl MultipartParser {
     /// `pending_part_headers.body_start` を drain 量だけ前に移動する。
     /// `next_part` のしきい値前詰めと `feed` の強制前詰めの両方から呼ぶ。
     fn drain_consumed(&mut self) {
+        // 呼び出し元は pos > 0 を保証するが、防御的に早期 return する。
         if self.pos == 0 {
             return;
         }
@@ -1356,10 +1359,6 @@ mod tests {
             40,
             "前詰め後の物理バッファ長が max_buffer_size と一致するはず (実装バグ)"
         );
-        assert!(
-            parser.buffer.len() <= parser.max_buffer_size,
-            "物理バッファ長が max_buffer_size を超えた (実装バグ)"
-        );
         assert_eq!(
             &parser.buffer[..10],
             &[b'X'; 10],
@@ -1386,6 +1385,73 @@ mod tests {
         assert_eq!(
             parser.pos, 0,
             "BufferOverflow 後は pos が変化しないはず (実装バグ)"
+        );
+    }
+
+    /// 物理バッファ長の判定は上限を超える場合だけ前詰めする
+    #[test]
+    fn test_feed_drain_boundaries() {
+        let mut parser = MultipartParser::new("b")
+            .expect("マルチパートのパースは成功するはず (実装バグ)")
+            .with_max_buffer_size(40);
+        parser
+            .feed(&[b'X'; 30])
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        parser.pos = 20;
+
+        // 物理長 30 + 10 = 40 == max、未消費長 10 + 10 = 20 < max。
+        // 上限ちょうどなので前詰めしない。
+        parser
+            .feed(&[b'A'; 10])
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        assert_eq!(
+            parser.pos, 20,
+            "物理バッファ長が上限以下の feed では前詰めしないはず (実装バグ)"
+        );
+        assert_eq!(
+            parser.buffer.len(),
+            40,
+            "前詰めしないので物理バッファ長は 40 のままのはず (実装バグ)"
+        );
+        assert_eq!(
+            &parser.buffer[20..30],
+            &[b'X'; 10],
+            "未消費の既存データが一致しない (実装バグ)"
+        );
+        assert_eq!(
+            &parser.buffer[30..40],
+            &[b'A'; 10],
+            "追加データが末尾に配置されるはず (実装バグ)"
+        );
+
+        // 物理長 40 + 1 = 41 > max、未消費長 20 + 1 = 21 < max。
+        // 上限を超えるので前詰めしてから追加する。
+        parser
+            .feed(b"B")
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        assert_eq!(
+            parser.pos, 0,
+            "物理バッファ長が上限を超える feed では前詰めされるはず (実装バグ)"
+        );
+        assert_eq!(
+            parser.buffer.len(),
+            21,
+            "前詰め後の物理バッファ長が未消費データ長 + 追加長と一致するはず (実装バグ)"
+        );
+        assert_eq!(
+            &parser.buffer[..10],
+            &[b'X'; 10],
+            "未消費の既存データが前詰めで失われないはず (実装バグ)"
+        );
+        assert_eq!(
+            &parser.buffer[10..20],
+            &[b'A'; 10],
+            "前詰め前の追加データが保持されるはず (実装バグ)"
+        );
+        assert_eq!(
+            &parser.buffer[20..],
+            b"B",
+            "追加データが末尾に配置されるはず (実装バグ)"
         );
     }
 
@@ -1743,18 +1809,11 @@ mod tests {
         body.extend_from_slice(b"BBBB\r\n--b--\r\n");
 
         // 1 つ目のパートを返した直後の pos (2 つ目のヘッダー先頭)
-        // 1 つ目のパートを返した直後の pos (2 つ目のヘッダー先頭)
         let p = b"--b\r\n".len() + h1.len() + b"AAAA".len() + b"\r\n--b\r\n".len();
         let cut = p + h2.len() / 2;
         let max = body.len() - p;
-        assert!(
-            p <= cut / 2,
-            "パート返却時に前詰めされないテスト前提が崩れた (テスト前提)"
-        );
-        assert!(
-            cut <= max,
-            "最初の feed が上限内であるテスト前提が崩れた (テスト前提)"
-        );
+        assert!(p <= cut / 2, "パート返却時に前詰めされない (テスト前提)");
+        assert!(cut <= max, "最初の feed が上限内である (テスト前提)");
 
         let mut parser = MultipartParser::new(boundary)
             .expect("マルチパートのパースは成功するはず (実装バグ)")
@@ -1829,14 +1888,8 @@ mod tests {
         let p = b"--b\r\n".len() + h1.len() + b"AAAA".len() + b"\r\n--b\r\n".len();
         let cut = p + h2.len() + 100;
         let max = body.len() - p;
-        assert!(
-            p <= cut / 2,
-            "パート返却時に前詰めされないテスト前提が崩れた (テスト前提)"
-        );
-        assert!(
-            cut <= max,
-            "最初の feed が上限内であるテスト前提が崩れた (テスト前提)"
-        );
+        assert!(p <= cut / 2, "パート返却時に前詰めされない (テスト前提)");
+        assert!(cut <= max, "最初の feed が上限内である (テスト前提)");
 
         let mut parser = MultipartParser::new(boundary)
             .expect("マルチパートのパースは成功するはず (実装バグ)")
