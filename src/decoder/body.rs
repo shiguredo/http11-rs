@@ -96,11 +96,24 @@ pub(crate) struct BodyDecoder {
     body_consumed: u64,
     /// トレーラー数
     trailer_count: usize,
-    /// 行探索の再開位置 (絶対オフセット)
+    /// 行探索の再開位置 (`buf_offset` からの相対オフセット)
     ///
     /// 断片 feed ごとにバッファ先頭から CRLF を再走査すると O(N²) になる。
     /// 前回走査した末尾位置を保持し、次回はその位置から再開する。
+    /// 前詰めは先頭の消費済み部分だけを消して未消費スライスを変えないため、
+    /// 前詰め時にこの位置を補正する必要はない。
     line_scan_offset: usize,
+    /// バッファ先頭から消費済みのバイト数
+    ///
+    /// `buf[..buf_offset]` は消費済みで、未消費領域は `buf[buf_offset..]` である。
+    /// `mut_buf` の `pending` 領域は `buf` の末尾に確保されるため、
+    /// `pending > 0` のときの `buf[buf_offset..]` は確定データと `pending` を
+    /// 含む。未消費の確定データは `buf[buf_offset..buf.len() - pending]` になる。
+    /// 消費のたびに `Vec::drain` で先頭を削除すると、小さなチャンクが多数ある
+    /// 場合に O(B²/C) の memmove が発生する (B は未消費バイト数、C は 1 チャンクの
+    /// フレーミング長)。これを避けるため、消費位置だけを進めて一定量を超えた
+    /// ときだけ前詰めする。
+    buf_offset: usize,
     /// `Trailer:` ヘッダーで sender が事前申告した trailer フィールド名 (ASCII 小文字化済み)
     ///
     /// RFC 9110 Section 6.5.1 のホワイトリスト方式で利用する。本リストに含まれない
@@ -123,17 +136,128 @@ impl BodyDecoder {
             body_consumed: 0,
             trailer_count: 0,
             line_scan_offset: 0,
+            buf_offset: 0,
             declared_trailers: Vec::new(),
         }
     }
 
     /// リセット
+    ///
+    /// 呼び出し側は前詰めまたはバッファ破棄を済ませてから呼ぶ。
     pub fn reset(&mut self) {
         self.trailers.clear();
         self.body_consumed = 0;
         self.trailer_count = 0;
-        self.line_scan_offset = 0;
+        self.reset_buf_offsets();
         self.declared_trailers.clear();
+    }
+
+    /// バッファ先頭から消費済みのバイト数を返す
+    ///
+    /// 本体では直接 `self.buf_offset` を参照する。テストから消費位置を
+    /// 確認するために使う。
+    #[cfg(test)]
+    pub(super) fn buf_offset(&self) -> usize {
+        self.buf_offset
+    }
+
+    /// バッファの消費位置と行探索位置をクリアする
+    ///
+    /// `buf_offset` が 0 の状態 (前詰め済み) またはバッファを破棄した後に呼ぶ。
+    /// 消費済みの先頭部分が残ったまま呼ぶと、その領域が未消費として扱われる。
+    /// `BodyDecoder::reset` は呼び出し側で前詰めまたはバッファ破棄を済ませてから
+    /// このメソッドを呼ぶ。
+    /// `body_consumed` や trailers はクリアしない。
+    pub(super) fn reset_buf_offsets(&mut self) {
+        self.buf_offset = 0;
+        self.line_scan_offset = 0;
+    }
+
+    /// 消費済みの先頭部分を前詰めする (しきい値判定あり)
+    ///
+    /// `buf_offset` が 0 または `buf.len() / 2` 未満のときは何もしない
+    /// (`buf.len() / 2` は整数除算)。
+    /// 消費のたびに呼ぶことで、前詰めのコピー量を消費量のオーダーに抑える。
+    /// `line_scan_offset` は相対位置なので前詰めで変化しない。
+    fn drain_consumed_if_needed(&mut self, buf: &mut Vec<u8>) {
+        if self.buf_offset > 0 && self.buf_offset >= buf.len() / 2 {
+            self.drain_consumed(buf);
+        }
+    }
+
+    /// 消費済みの先頭部分を必ず前詰めする
+    ///
+    /// 物理バッファ長を `max_buffer_size` 以下に保つときと、メッセージ完了時に
+    /// 次のメッセージを `buf[0]` から始めるとき、`take_remaining` で未消費
+    /// データだけを返すときに使う。
+    pub(super) fn drain_consumed(&mut self, buf: &mut Vec<u8>) {
+        if self.buf_offset > 0 {
+            buf.drain(..self.buf_offset);
+            self.buf_offset = 0;
+        }
+    }
+
+    /// 追加後の物理バッファ長が上限を超える場合に消費済みの先頭部分を前詰めする
+    ///
+    /// `physical_len` は追加前の物理バッファ長 (`feed` は `buf.len()`、
+    /// `mut_buf` は `pending` 破棄後の `buf.len() - pending`)、`additional` は
+    /// 追加するバイト数、`max` は `max_buffer_size` である。
+    /// `feed` / `mut_buf` の追加前に呼ぶ。
+    pub(super) fn drain_consumed_before_append(
+        &mut self,
+        buf: &mut Vec<u8>,
+        physical_len: usize,
+        additional: usize,
+        max: usize,
+    ) {
+        if self.buf_offset > 0 && physical_len.saturating_add(additional) > max {
+            self.drain_consumed(buf);
+        }
+    }
+
+    /// 未消費データだけを返し、バッファとオフセットをクリアする
+    ///
+    /// 消費済みの先頭部分は返さない。`take_remaining` から呼ぶ。
+    pub(super) fn take_unconsumed(&mut self, buf: &mut Vec<u8>) -> Vec<u8> {
+        self.drain_consumed(buf);
+        let remaining = core::mem::take(buf);
+        self.reset_buf_offsets();
+        remaining
+    }
+
+    /// 未消費領域の先頭から `len` バイトを消費し、しきい値を超えていれば前詰めする
+    ///
+    /// `line_scan_offset` は未消費領域の先頭からの相対位置なので、
+    /// ここに来る時点で 0 でなければならない (行探索が成功した直後に 0 に戻す)。
+    fn consume_prefix(&mut self, buf: &mut Vec<u8>, len: usize) {
+        debug_assert_eq!(
+            self.line_scan_offset, 0,
+            "consume_prefix called with non-zero line_scan_offset"
+        );
+        debug_assert!(
+            self.buf_offset + len <= buf.len(),
+            "consume_prefix len exceeds unconsumed data"
+        );
+        self.buf_offset += len;
+        self.drain_consumed_if_needed(buf);
+    }
+
+    /// 未消費領域のスライスを返す
+    ///
+    /// `pending > 0` のときは確定データと `pending` の両方を含む。
+    pub(super) fn unconsumed<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        debug_assert!(
+            self.buf_offset <= buf.len(),
+            "buf_offset exceeds buffer length"
+        );
+        &buf[self.buf_offset..]
+    }
+
+    /// 未消費領域の長さを返す
+    ///
+    /// `pending > 0` のときは確定データと `pending` の両方を含む。
+    fn unconsumed_len(&self, buf: &[u8]) -> usize {
+        self.unconsumed(buf).len()
     }
 
     /// `Trailer:` ヘッダーで申告された trailer フィールド名リストを設定する
@@ -146,6 +270,7 @@ impl BodyDecoder {
 
     /// 利用可能なボディデータを覗く（ゼロコピー）
     pub fn peek_body<'a>(&self, buf: &'a [u8], phase: &DecodePhase) -> Option<&'a [u8]> {
+        let buf = self.unconsumed(buf);
         match phase {
             DecodePhase::BodyContentLength { remaining } => {
                 if buf.is_empty() {
@@ -204,13 +329,13 @@ impl BodyDecoder {
                         "consume_body: len exceeds remaining".to_string(),
                     ));
                 }
-                if len > buf.len() {
+                if len > self.unconsumed_len(buf) {
                     return Err(Error::InvalidData(
                         "consume_body: len exceeds buffer".to_string(),
                     ));
                 }
 
-                buf.drain(..len);
+                self.consume_prefix(buf, len);
                 *remaining -= len as u64;
                 self.body_consumed =
                     self.body_consumed
@@ -258,7 +383,7 @@ impl BodyDecoder {
                         "consume_body: len exceeds chunk remaining".to_string(),
                     ));
                 }
-                if len > buf.len() {
+                if len > self.unconsumed_len(buf) {
                     return Err(Error::InvalidData(
                         "consume_body: len exceeds buffer".to_string(),
                     ));
@@ -269,7 +394,7 @@ impl BodyDecoder {
                     return Ok(BodyProgress::NeedData);
                 }
 
-                buf.drain(..len);
+                self.consume_prefix(buf, len);
                 *remaining -= len as u64;
                 self.body_consumed =
                     self.body_consumed
@@ -283,14 +408,14 @@ impl BodyDecoder {
                     // チャンクデータ終了、CRLF 待ちへ遷移
                     *phase = DecodePhase::BodyChunkedDataCrlf;
                     // CRLF が既にバッファにあれば即座に処理
-                    if buf.len() >= 2 {
-                        if buf[..2] != *b"\r\n" {
+                    if self.unconsumed_len(buf) >= 2 {
+                        if self.unconsumed(buf)[..2] != *b"\r\n" {
                             return Err(Error::InvalidData(
                                 "invalid chunked encoding: expected CRLF after chunk data"
                                     .to_string(),
                             ));
                         }
-                        buf.drain(..2);
+                        self.consume_prefix(buf, 2);
                         *phase = DecodePhase::BodyChunkedSize;
                     }
                 }
@@ -310,13 +435,13 @@ impl BodyDecoder {
                     "BodyChunkedDataCrlf では consume_body ではなく progress を使うこと"
                 );
                 // CRLF 待ち状態: バッファに CRLF があれば処理
-                if buf.len() >= 2 {
-                    if buf[..2] != *b"\r\n" {
+                if self.unconsumed_len(buf) >= 2 {
+                    if self.unconsumed(buf)[..2] != *b"\r\n" {
                         return Err(Error::InvalidData(
                             "invalid chunked encoding: expected CRLF after chunk data".to_string(),
                         ));
                     }
-                    buf.drain(..2);
+                    self.consume_prefix(buf, 2);
                     *phase = DecodePhase::BodyChunkedSize;
                     Ok(BodyProgress::Advanced)
                 } else {
@@ -341,7 +466,7 @@ impl BodyDecoder {
             DecodePhase::BodyCloseDelimited => {
                 // close-delimited: バッファにあるデータをすべて消費可能
                 // Complete への遷移は ResponseDecoder 側の EOF 判定で行う
-                if len > buf.len() {
+                if len > self.unconsumed_len(buf) {
                     return Err(Error::InvalidData(
                         "consume_body: len exceeds buffer".to_string(),
                     ));
@@ -367,7 +492,7 @@ impl BodyDecoder {
                     });
                 }
 
-                buf.drain(..len);
+                self.consume_prefix(buf, len);
                 self.body_consumed = new_size;
 
                 // BodyDecoder は EOF を関知しないため Advanced を返す
@@ -397,7 +522,7 @@ impl BodyDecoder {
             return Ok(());
         }
 
-        if let Some(pos) = find_line_from(buf, &mut self.line_scan_offset) {
+        if let Some(pos) = find_line_from(&buf[self.buf_offset..], &mut self.line_scan_offset) {
             // チャンクサイズ行の長さ制限チェック
             if pos > limits.max_chunk_line_size {
                 return Err(Error::ChunkLineTooLong {
@@ -411,7 +536,7 @@ impl BodyDecoder {
             // RFC 準拠のために処理しているが、内容は破棄する。
             // chunk-ext の quoted-string は obs-text を含む可能性があるため
             // UTF-8 変換せずバイト列として処理する。セミコロンまでを chunk-size として解釈。
-            let line_bytes = &buf[..pos];
+            let line_bytes = &self.unconsumed(buf)[..pos];
 
             // セミコロンの位置を探す (chunk-ext の開始)
             let semi_pos = line_bytes.iter().position(|&b| b == b';');
@@ -473,8 +598,8 @@ impl BodyDecoder {
                 validate_chunk_ext(&line_bytes[sp..])?;
             }
 
-            buf.drain(..pos + 2);
             self.line_scan_offset = 0;
+            self.consume_prefix(buf, pos + 2);
 
             if chunk_size == 0 {
                 *phase = DecodePhase::ChunkedTrailer;
@@ -514,10 +639,10 @@ impl BodyDecoder {
     ) -> Result<bool, Error> {
         let mut advanced = false;
         while matches!(phase, DecodePhase::ChunkedTrailer) {
-            if let Some(pos) = find_line_from(buf, &mut self.line_scan_offset) {
+            if let Some(pos) = find_line_from(&buf[self.buf_offset..], &mut self.line_scan_offset) {
                 if pos == 0 {
-                    buf.drain(..2);
                     self.line_scan_offset = 0;
+                    self.consume_prefix(buf, 2);
                     *phase = DecodePhase::Complete;
                     return Ok(true);
                 } else {
@@ -537,10 +662,10 @@ impl BodyDecoder {
                         });
                     }
 
-                    let line = String::from_utf8(buf[..pos].to_vec())
+                    let line = String::from_utf8(self.unconsumed(buf)[..pos].to_vec())
                         .map_err(|e| Error::InvalidData(alloc::format!("invalid UTF-8: {e}")))?;
-                    buf.drain(..pos + 2);
                     self.line_scan_offset = 0;
+                    self.consume_prefix(buf, pos + 2);
 
                     // 不正なトレーラー行はエラーにする
                     let (name, value) = parse_header_line(&line)?;
@@ -775,8 +900,8 @@ fn is_qdtext(b: u8) -> bool {
 /// CRLF で終わる行を探す
 /// CRLF を前回の走査位置から探す。
 ///
-/// `offset` は次回の走査開始位置 (絶対オフセット) を保持する。
-/// 見つかった場合は `offset` を 0 に戻す (呼び出し側が先頭行を drain するため)。
+/// `offset` は次回の走査開始位置 (渡されたスライス先頭からの相対オフセット) を保持する。
+/// 見つかった場合は `offset` を 0 に戻す (呼び出し側が先頭行を消費するため)。
 /// 見つからなかった場合は、次回の部分一致に備えてバッファ末尾の 1 バイトを
 /// 含む位置まで進める。
 pub(crate) fn find_line_from(buf: &[u8], offset: &mut usize) -> Option<usize> {
@@ -1600,4 +1725,612 @@ pub(crate) fn resolve_body_headers_for_response(
     }
 
     Ok((TransferEncodingResult::None, content_length))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1 バイトのチャンクを多数消費しても、チャンクごとにバッファ先頭が削除されない
+    #[test]
+    fn test_body_decoder_chunked_offset_avoids_per_chunk_drain() {
+        let chunk_count = 100usize;
+        let mut buf = Vec::new();
+        for _ in 0..chunk_count {
+            buf.extend_from_slice(b"1\r\nx\r\n");
+        }
+        buf.extend_from_slice(b"0\r\n\r\n");
+        let original_len = buf.len();
+        let mut phase = DecodePhase::BodyChunkedSize;
+        let limits = DecoderLimits {
+            max_buffer_size: 1024,
+            ..Default::default()
+        };
+        let mut decoder = BodyDecoder::new();
+        let mut body = Vec::new();
+        let mut shrinks = 0usize;
+        let mut last_len = original_len;
+        let mut max_offset = 0usize;
+
+        loop {
+            match decoder
+                .consume_body(&mut buf, &mut phase, 0, &limits)
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+            {
+                BodyProgress::Complete { .. } => break,
+                BodyProgress::Advanced | BodyProgress::NeedData => {}
+            }
+            let peeked_len = if let Some(data) = decoder.peek_body(&buf, &phase) {
+                body.extend_from_slice(data);
+                Some(data.len())
+            } else {
+                None
+            };
+            if let Some(len) = peeked_len {
+                decoder
+                    .consume_body(&mut buf, &mut phase, len, &limits)
+                    .expect("ボディのデコードは成功するはず (実装バグ)");
+            }
+            if buf.len() != last_len {
+                shrinks += 1;
+                last_len = buf.len();
+            }
+            assert!(
+                decoder.buf_offset() == 0 || decoder.buf_offset() < buf.len() / 2,
+                "しきい値前詰めの不変条件が崩れた (実装バグ)"
+            );
+            assert!(
+                buf.len() <= limits.max_buffer_size,
+                "物理バッファが max_buffer_size を超えた (実装バグ)"
+            );
+            max_offset = max_offset.max(decoder.buf_offset());
+        }
+
+        assert_eq!(
+            body,
+            vec![b'x'; chunk_count],
+            "ボディが一致しない (実装バグ)"
+        );
+        assert!(
+            max_offset > 0,
+            "消費位置がバッファ先頭より前へ進むはず (実装バグ)"
+        );
+        // 前詰めのたびに残りが半分以下になるため、前詰め回数は初期長の
+        // ビット数 + 1 を超えない。チャンクごとの削除なら 100 回を超える。
+        let mut max_shrinks = 1usize;
+        let mut len = original_len;
+        while len > 0 {
+            len /= 2;
+            max_shrinks += 1;
+        }
+        assert!(
+            shrinks <= max_shrinks,
+            "前詰め回数が上限を超えた (前詰め回数 {shrinks}, 上限 {max_shrinks}) (実装バグ)"
+        );
+        assert_eq!(
+            decoder.buf_offset(),
+            0,
+            "完了時は前詰めされて消費位置が 0 になるはず (実装バグ)"
+        );
+        assert!(
+            buf.is_empty(),
+            "完了時は物理バッファが空になるはず (実装バグ)"
+        );
+    }
+
+    /// Content-Length の小分け消費でも毎回バッファ先頭が削除されない
+    #[test]
+    fn test_body_decoder_content_length_offset_avoids_per_call_drain() {
+        let mut buf = vec![b'a'; 1024];
+        let mut phase = DecodePhase::BodyContentLength { remaining: 1024 };
+        let limits = DecoderLimits {
+            max_buffer_size: 1024,
+            ..Default::default()
+        };
+        let mut decoder = BodyDecoder::new();
+        let mut shrinks = 0usize;
+        let mut last_len = buf.len();
+
+        decoder
+            .consume_body(&mut buf, &mut phase, 1, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            decoder.buf_offset(),
+            1,
+            "1 バイト消費後は消費位置だけが進むはず (実装バグ)"
+        );
+        assert_eq!(
+            buf.len(),
+            1024,
+            "1 バイト消費後は物理バッファが削除されないはず (実装バグ)"
+        );
+
+        for _ in 1..1024 {
+            decoder
+                .consume_body(&mut buf, &mut phase, 1, &limits)
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+            if buf.len() != last_len {
+                shrinks += 1;
+                last_len = buf.len();
+            }
+            assert!(
+                decoder.buf_offset() == 0 || decoder.buf_offset() < buf.len() / 2,
+                "しきい値前詰めの不変条件が崩れた (実装バグ)"
+            );
+            assert!(
+                buf.len() <= limits.max_buffer_size,
+                "物理バッファが max_buffer_size を超えた (実装バグ)"
+            );
+        }
+
+        assert!(
+            matches!(phase, DecodePhase::Complete),
+            "Content-Length をすべて消費したら Complete になるはず (実装バグ)"
+        );
+        // 前詰めのたびに残りが半分以下になるため、前詰め回数は初期長の
+        // ビット数 + 1 を超えない。
+        let mut max_shrinks = 1usize;
+        let mut len = 1024usize;
+        while len > 0 {
+            len /= 2;
+            max_shrinks += 1;
+        }
+        assert!(
+            shrinks <= max_shrinks,
+            "前詰め回数が上限を超えた (前詰め回数 {shrinks}, 上限 {max_shrinks}) (実装バグ)"
+        );
+        assert_eq!(
+            decoder.buf_offset(),
+            0,
+            "完了時は前詰めされて消費位置が 0 になるはず (実装バグ)"
+        );
+        assert!(
+            buf.is_empty(),
+            "完了時は物理バッファが空になるはず (実装バグ)"
+        );
+    }
+
+    /// close-delimited の消費でも毎回バッファ先頭が削除されない
+    #[test]
+    fn test_body_decoder_close_delimited_offset_avoids_per_call_drain() {
+        let mut buf = vec![b'b'; 512];
+        let mut phase = DecodePhase::BodyCloseDelimited;
+        let limits = DecoderLimits {
+            max_buffer_size: 512,
+            ..Default::default()
+        };
+        let mut decoder = BodyDecoder::new();
+
+        decoder
+            .consume_body(&mut buf, &mut phase, 1, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            decoder.buf_offset(),
+            1,
+            "1 バイト消費後は消費位置だけが進むはず (実装バグ)"
+        );
+        assert_eq!(
+            buf.len(),
+            512,
+            "1 バイト消費後は物理バッファが削除されないはず (実装バグ)"
+        );
+
+        decoder
+            .consume_body(&mut buf, &mut phase, 511, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            decoder.buf_offset(),
+            0,
+            "しきい値を超えたら前詰めされて消費位置が 0 になるはず (実装バグ)"
+        );
+        assert!(
+            buf.is_empty(),
+            "しきい値を超えたら物理バッファが空になるはず (実装バグ)"
+        );
+        assert!(
+            buf.len() <= limits.max_buffer_size,
+            "物理バッファが max_buffer_size を超えた (実装バグ)"
+        );
+    }
+
+    /// 強制前詰めで消費済みの先頭部分だけが削除される
+    #[test]
+    fn test_body_decoder_drain_consumed_resets_offset() {
+        let mut buf = b"abcdef".to_vec();
+        let mut phase = DecodePhase::BodyContentLength { remaining: 6 };
+        let limits = DecoderLimits::default();
+        let mut decoder = BodyDecoder::new();
+
+        decoder
+            .consume_body(&mut buf, &mut phase, 2, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            decoder.buf_offset(),
+            2,
+            "2 バイト消費後は buf_offset が 2 になるはず (実装バグ)"
+        );
+        assert_eq!(
+            &buf, b"abcdef",
+            "しきい値未満なので物理バッファは削除されないはず (実装バグ)"
+        );
+
+        decoder.drain_consumed(&mut buf);
+        assert_eq!(
+            decoder.buf_offset(),
+            0,
+            "強制前詰め後は消費位置が 0 になるはず (実装バグ)"
+        );
+        assert_eq!(
+            &buf, b"cdef",
+            "消費済みの先頭 2 バイトだけが削除されるはず (実装バグ)"
+        );
+    }
+
+    /// reset_buf_offsets は消費位置だけを戻し、消費バイト数を保持する
+    #[test]
+    fn test_body_decoder_reset_buf_offsets_keeps_body_consumed() {
+        let mut buf = b"abcdef".to_vec();
+        let mut phase = DecodePhase::BodyContentLength { remaining: 6 };
+        let limits = DecoderLimits::default();
+        let mut decoder = BodyDecoder::new();
+
+        decoder
+            .consume_body(&mut buf, &mut phase, 2, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        // バッファを破棄してからオフセットを戻す契約に従う。
+        buf.clear();
+        decoder.reset_buf_offsets();
+        assert_eq!(
+            decoder.buf_offset(),
+            0,
+            "reset_buf_offsets 後は消費位置が 0 になるはず (実装バグ)"
+        );
+        assert_eq!(
+            decoder.body_consumed, 2,
+            "reset_buf_offsets は消費バイト数をクリアしないはず (実装バグ)"
+        );
+    }
+
+    /// reset_buf_offsets は途中まで走査した行探索位置を 0 に戻す
+    #[test]
+    fn test_body_decoder_reset_buf_offsets_resets_line_scan_offset() {
+        // CRLF を含まない 2 バイトのチャンクサイズ行を渡し、行探索位置を
+        // 0 より大きい状態にする。
+        let mut buf = b"12".to_vec();
+        let mut phase = DecodePhase::BodyChunkedSize;
+        let limits = DecoderLimits::default();
+        let mut decoder = BodyDecoder::new();
+
+        decoder
+            .consume_body(&mut buf, &mut phase, 0, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            decoder.line_scan_offset, 1,
+            "CRLF 未到着の行探索位置が保存されるはず (実装バグ)"
+        );
+
+        decoder.reset_buf_offsets();
+        assert_eq!(
+            decoder.line_scan_offset, 0,
+            "reset_buf_offsets 後は行探索位置が 0 になるはず (実装バグ)"
+        );
+    }
+
+    /// buf_offset > 0 でチャンクサイズ行が feed を跨いでも正しく切り出される
+    #[test]
+    fn test_body_decoder_split_chunk_size_line_with_offset() {
+        // 1 バイトチャンクの後に、chunk-ext 付きのチャンクサイズ行を分割して渡す。
+        let mut buf = b"1\r\nx\r\n2;ext=abc".to_vec();
+        let mut phase = DecodePhase::BodyChunkedSize;
+        let limits = DecoderLimits::default();
+        let mut decoder = BodyDecoder::new();
+        let mut body = Vec::new();
+
+        // 1 つ目のチャンクを消費して buf_offset を 6 にする
+        decoder
+            .consume_body(&mut buf, &mut phase, 0, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let peeked_len = {
+            let data = decoder
+                .peek_body(&buf, &phase)
+                .expect("チャンクデータがあるはず (実装バグ)");
+            body.extend_from_slice(data);
+            data.len()
+        };
+        decoder
+            .consume_body(&mut buf, &mut phase, peeked_len, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            decoder.buf_offset(),
+            6,
+            "1 つ目のチャンク消費後は buf_offset が 6 になるはず (実装バグ)"
+        );
+
+        // 2 つ目のチャンクサイズ行が未完成なので Incomplete (NeedData) になる
+        let progress = decoder
+            .consume_body(&mut buf, &mut phase, 0, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::NeedData,
+            "未完成のチャンクサイズ行は NeedData を返すはず (実装バグ)"
+        );
+        assert!(
+            decoder.line_scan_offset > 0,
+            "未完成の行探索位置が保存されるはず (実装バグ)"
+        );
+        assert_eq!(
+            decoder.buf_offset(),
+            6,
+            "行探索では buf_offset が進まないはず (実装バグ)"
+        );
+
+        // 残りのチャンクサイズ行・チャンクデータ・終端を追加して再開する
+        buf.extend_from_slice(b"def\r\nhi\r\n0\r\n\r\n");
+        decoder
+            .consume_body(&mut buf, &mut phase, 0, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            decoder.peek_body(&buf, &phase),
+            Some(&b"hi"[..]),
+            "buf_offset > 0 のまま分割された行の後続チャンクデータが取れるはず (実装バグ)"
+        );
+        let peeked_len = {
+            let data = decoder
+                .peek_body(&buf, &phase)
+                .expect("チャンクデータがあるはず (実装バグ)");
+            body.extend_from_slice(data);
+            data.len()
+        };
+        decoder
+            .consume_body(&mut buf, &mut phase, peeked_len, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        loop {
+            match decoder
+                .consume_body(&mut buf, &mut phase, 0, &limits)
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+            {
+                BodyProgress::Complete { .. } => break,
+                BodyProgress::Advanced | BodyProgress::NeedData => {}
+            }
+            let peeked_len = {
+                let data = decoder
+                    .peek_body(&buf, &phase)
+                    .expect("チャンクデータがあるはず (実装バグ)");
+                body.extend_from_slice(data);
+                data.len()
+            };
+            decoder
+                .consume_body(&mut buf, &mut phase, peeked_len, &limits)
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+        }
+        assert_eq!(
+            &body, b"xhi",
+            "分割された行のチャンクボディが一致しない (実装バグ)"
+        );
+    }
+
+    /// buf_offset > 0 でトレーラー行が feed を跨いでも正しく切り出される
+    #[test]
+    fn test_body_decoder_split_trailer_line_with_offset() {
+        // 1 バイトチャンク 2 つの後に、トレーラー行を分割して渡す。
+        // トレーラー行を長くして、前詰めが起きず buf_offset が残るようにする。
+        let mut buf = b"1\r\nx\r\n1\r\ny\r\n0\r\nX-Test: abcdefghi".to_vec();
+        let mut phase = DecodePhase::BodyChunkedSize;
+        let limits = DecoderLimits::default();
+        let mut decoder = BodyDecoder::new();
+        decoder.set_declared_trailers(vec!["x-test".to_string()]);
+
+        // 2 つのチャンクを消費してから終端チャンクのサイズ行を処理する
+        for _ in 0..2 {
+            decoder
+                .consume_body(&mut buf, &mut phase, 0, &limits)
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+            let peeked_len = {
+                let data = decoder
+                    .peek_body(&buf, &phase)
+                    .expect("チャンクデータがあるはず (実装バグ)");
+                data.len()
+            };
+            decoder
+                .consume_body(&mut buf, &mut phase, peeked_len, &limits)
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+        }
+        assert!(
+            decoder.buf_offset() > 0,
+            "チャンク消費後は buf_offset が残るはず (実装バグ)"
+        );
+
+        // 終端チャンクのサイズ行とトレーラー行の先頭まで処理し、行を未完成で止める
+        let progress = decoder
+            .consume_body(&mut buf, &mut phase, 0, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Advanced,
+            "終端チャンクのサイズ行処理で ChunkedTrailer へ遷移するはず (実装バグ)"
+        );
+        assert!(
+            decoder.buf_offset() > 0,
+            "終端チャンクのサイズ行消費後は buf_offset が残るはず (実装バグ)"
+        );
+        assert!(
+            decoder.line_scan_offset > 0,
+            "未完成のトレーラー行の探索位置が保存されるはず (実装バグ)"
+        );
+
+        // 残りのトレーラー行と終端の空行を追加して再開する
+        buf.extend_from_slice(b"j\r\n\r\n");
+        let progress = decoder
+            .consume_body(&mut buf, &mut phase, 0, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Complete {
+                trailers: vec![(
+                    HeaderName::from_validated_bytes(b"X-Test".to_vec()),
+                    "abcdefghij".to_string(),
+                )],
+            },
+            "分割されたトレーラー行が正しく取得できるはず (実装バグ)"
+        );
+    }
+
+    /// buf_offset > 0 で未消費データ長を超える消費はエラーになる
+    #[test]
+    fn test_body_decoder_consume_exceeds_unconsumed_with_offset() {
+        let limits = DecoderLimits::default();
+        for (label, phase) in [
+            (
+                "ContentLength",
+                DecodePhase::BodyContentLength { remaining: 20 },
+            ),
+            (
+                "ChunkedData",
+                DecodePhase::BodyChunkedData { remaining: 20 },
+            ),
+            ("CloseDelimited", DecodePhase::BodyCloseDelimited),
+        ] {
+            let mut buf = vec![b'a'; 10];
+            let mut decoder = BodyDecoder::new();
+            let mut phase = phase;
+            decoder
+                .consume_body(&mut buf, &mut phase, 2, &limits)
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+            assert_eq!(
+                decoder.buf_offset(),
+                2,
+                "{label}: 2 バイト消費後は buf_offset が 2 になるはず (実装バグ)"
+            );
+            // 未消費は 8 バイトなので 9 バイト消費はエラーになる。
+            // remaining は 18 バイトあるため、バッファ長のチェックが先に失敗する。
+            let result = decoder.consume_body(&mut buf, &mut phase, 9, &limits);
+            assert!(
+                matches!(
+                    &result,
+                    Err(Error::InvalidData(message)) if message == "consume_body: len exceeds buffer"
+                ),
+                "{label}: 未消費データ長を超える消費はバッファ長エラーになるはず (実装バグ)"
+            );
+            assert_eq!(
+                decoder.buf_offset(),
+                2,
+                "{label}: エラー後も buf_offset は変化しないはず (実装バグ)"
+            );
+        }
+    }
+
+    /// 行探索の途中で強制前詰めしても相対的な行探索位置が保たれる
+    #[test]
+    fn test_body_decoder_drain_consumed_during_line_scan_keeps_relative_offset() {
+        let mut buf = b"1\r\nx\r\n2;ext=abc".to_vec();
+        let mut phase = DecodePhase::BodyChunkedSize;
+        let limits = DecoderLimits::default();
+        let mut decoder = BodyDecoder::new();
+
+        // 1 つ目のチャンクを消費し、2 つ目のチャンクサイズ行の先頭まで進める
+        decoder
+            .consume_body(&mut buf, &mut phase, 0, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let peeked_len = {
+            let data = decoder
+                .peek_body(&buf, &phase)
+                .expect("チャンクデータがあるはず (実装バグ)");
+            data.len()
+        };
+        decoder
+            .consume_body(&mut buf, &mut phase, peeked_len, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            decoder.buf_offset(),
+            6,
+            "1 つ目のチャンク消費後は buf_offset が 6 になるはず (実装バグ)"
+        );
+        let progress = decoder
+            .consume_body(&mut buf, &mut phase, 0, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::NeedData,
+            "未完成のチャンクサイズ行は NeedData を返すはず (実装バグ)"
+        );
+        assert_eq!(
+            decoder.buf_offset(),
+            6,
+            "行探索では buf_offset が進まないはず (実装バグ)"
+        );
+        let scan_offset = decoder.line_scan_offset;
+        assert!(
+            scan_offset > 0,
+            "未完成の行探索位置が保存されるはず (実装バグ)"
+        );
+
+        // feed / mut_buf の上限超過時と同じ強制前詰めを行う
+        decoder.drain_consumed(&mut buf);
+        assert_eq!(
+            decoder.buf_offset(),
+            0,
+            "強制前詰め後は buf_offset が 0 になるはず (実装バグ)"
+        );
+        assert_eq!(
+            decoder.line_scan_offset, scan_offset,
+            "相対的な行探索位置は前詰めで変化しないはず (実装バグ)"
+        );
+        assert_eq!(
+            &buf, b"2;ext=abc",
+            "消費済みの先頭部分だけが削除されるはず (実装バグ)"
+        );
+
+        buf.extend_from_slice(b"def\r\nhi\r\n0\r\n\r\n");
+        let progress = decoder
+            .consume_body(&mut buf, &mut phase, 0, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Advanced,
+            "分割されたチャンクサイズ行が処理されるはず (実装バグ)"
+        );
+        assert_eq!(
+            decoder.peek_body(&buf, &phase),
+            Some(&b"hi"[..]),
+            "前詰め後も分割された行の後続チャンクデータが取れるはず (実装バグ)"
+        );
+    }
+
+    /// buf_offset > 0 でもチャンクサイズ行の長さは未消費領域の相対位置で判定される
+    #[test]
+    fn test_body_decoder_chunk_line_too_long_with_offset() {
+        // 1 バイトチャンクの後に 20 バイトのチャンクサイズ行を置く
+        let mut buf = b"1\r\nx\r\n12345678901234567890\r\n".to_vec();
+        let mut phase = DecodePhase::BodyChunkedSize;
+        let limits = DecoderLimits {
+            max_chunk_line_size: 5,
+            ..Default::default()
+        };
+        let mut decoder = BodyDecoder::new();
+
+        decoder
+            .consume_body(&mut buf, &mut phase, 0, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let peeked_len = {
+            let data = decoder
+                .peek_body(&buf, &phase)
+                .expect("チャンクデータがあるはず (実装バグ)");
+            data.len()
+        };
+        decoder
+            .consume_body(&mut buf, &mut phase, peeked_len, &limits)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            decoder.buf_offset(),
+            6,
+            "1 つ目のチャンク消費後は buf_offset が 6 になるはず (実装バグ)"
+        );
+
+        let result = decoder.consume_body(&mut buf, &mut phase, 0, &limits);
+        assert!(
+            matches!(result, Err(Error::ChunkLineTooLong { size: 20, limit: 5 })),
+            "チャンクサイズ行の長さが相対位置で判定されるはず (実装バグ)"
+        );
+    }
 }

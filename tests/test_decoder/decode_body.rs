@@ -11,6 +11,7 @@
 //! - absolute-form の IPv6 ブラケット整合性検証
 //! - Transfer-Encoding token の RFC 9110 token 規則検証
 //! - chunk-ext の ABNF 検証 (chunk-ext-name / chunk-ext-val / quoted-string)
+//! - chunked 完了後のパイプライン処理
 //!
 //! ## なぜ PBT (Property-Based Testing) ではテストできないのか
 //!
@@ -1905,5 +1906,82 @@ fn test_chunk_ext_unterminated_quoted_string() {
     assert!(
         result.unwrap_err().to_string().contains("chunk-ext"),
         "expected chunk-ext error"
+    );
+}
+
+// ========================================
+// chunked 完了後のパイプライン処理
+// ========================================
+
+/// chunked レスポンスの完了後にパイプラインされた次のレスポンスを decode() で読める
+#[test]
+fn test_chunked_response_pipeline_decode_next() {
+    let mut decoder = ResponseDecoder::new();
+    let data = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n\
+                 HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld";
+    decoder
+        .feed(data)
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+
+    let first = decoder
+        .decode()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        first.body_bytes(),
+        Some(b"hello".as_slice()),
+        "1 件目の chunked ボディが一致しない (実装バグ)"
+    );
+
+    let second = decoder
+        .decode()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        second.body_bytes(),
+        Some(b"world".as_slice()),
+        "2 件目のボディが一致しない (実装バグ)"
+    );
+}
+
+/// chunked リクエストの完了後にパイプラインされた次のリクエストを decode() で読める
+#[test]
+fn test_chunked_request_pipeline_decode_next() {
+    let mut decoder = RequestDecoder::new();
+    let data = b"POST /1 HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 5\r\nhello\r\n0\r\n\r\n\
+                 POST /2 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nworld";
+    decoder
+        .feed(data)
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+
+    let first = decoder
+        .decode()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        first.method(),
+        "POST",
+        "1 件目のリクエストのメソッドが一致しない (実装バグ)"
+    );
+    assert_eq!(
+        first.body_bytes(),
+        Some(b"hello".as_slice()),
+        "1 件目の chunked ボディが一致しない (実装バグ)"
+    );
+
+    let second = decoder
+        .decode()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        second.method(),
+        "POST",
+        "2 件目のリクエストのメソッドが一致しない (実装バグ)"
+    );
+    assert_eq!(
+        second.body_bytes(),
+        Some(b"world".as_slice()),
+        "2 件目のボディが一致しない (実装バグ)"
     );
 }

@@ -133,7 +133,8 @@ pub(super) fn advance_buf(buf: &mut Vec<u8>, pending: &mut usize, len: usize) {
 
 /// 書き込み可能な残り容量を返す
 ///
-/// `max` から現在のバッファ長 (確定済みデータ + 未確定 `pending`) を引いた値。
+/// `max` から渡されたスライスの長さを引いた値。呼び出し側は未消費データ長
+/// (確定済みデータ + 未確定 `pending`) のスライスを渡す。
 pub(super) fn available_buf(buf: &[u8], max: usize) -> usize {
     max.saturating_sub(buf.len())
 }

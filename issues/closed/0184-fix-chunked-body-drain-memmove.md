@@ -1,7 +1,7 @@
 # chunked ボディの消費で Vec::drain による先頭 memmove が発生するのを修正する
 
 - Created: 2026-12-30
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-30
 - Branch: feature/fix-chunked-body-drain-memmove
 - Polished: 2026-12-30
 
@@ -91,3 +91,29 @@
 - issues/closed/0162-fix-multipart-header-reparse.md
 - issues/0172-fix-zstd-decompressor-redecode.md (open)
 - issues/0188-fix-multipart-buffer-physical-limit.md (open)
+
+## 解決方法
+
+- `src/decoder/body.rs` の `BodyDecoder` に `buf_offset: usize` を追加し、`buf[..buf_offset]` を消費済み、`buf[buf_offset..]` を未消費領域として扱うようにした。
+  - `consume_prefix` で未消費領域の先頭から消費し、`buf_offset >= buf.len() / 2` のときだけ `drain_consumed_if_needed` で前詰めする。`consume_prefix` は `line_scan_offset == 0` と `buf_offset + len <= buf.len()` を `debug_assert!` で確認する。
+  - `drain_consumed` で強制前詰め、`drain_consumed_before_append` で `feed` / `mut_buf` の追加後に物理長が上限を超える場合の前詰め、`take_unconsumed` で `take_remaining` 用の未消費データ返却とオフセットリセットを行う。`reset_buf_offsets` は `buf_offset` と `line_scan_offset` を 0 にする (消費バイト数と trailers は保持する)。
+  - `line_scan_offset` を `buf_offset` からの相対位置にし、`find_line_from` と行の切り出しを未消費領域に対して行う。前詰めで未消費スライスが変わらないため補正は不要である。
+  - `consume_body` の `BodyContentLength` / `BodyChunkedData` / `BodyChunkedDataCrlf` / `BodyCloseDelimited`、`process_chunked_size`、`process_trailers` の `Vec::drain` を `buf_offset` の前進に置き換えた。ヘッダー解析の `drain` は対象外として残した。
+  - `peek_body`、`consume_body` の長さチェック、`process_chunked_size`、`process_trailers` は `unconsumed` / `unconsumed_len` を使う。
+- `src/decoder/request.rs` と `src/decoder/response.rs` を `buf_offset` に対応させた。
+  - `feed` / `mut_buf` は `drain_consumed_before_append` で前詰めしてから既存の `buffer.rs` ヘルパーを呼ぶ。`available_buf` / `remaining` は未消費データだけを対象にする。`take_remaining` は `BodyDecoder::take_unconsumed` に一本化した。
+  - `decode_headers` の `DecodePhase::Complete` 分岐と `decode()` の完了処理で、`body_decoder.reset()` より前に `drain_consumed` する。`reset` は `buf.clear()` 後に `body_decoder.reset()` を呼ぶ。
+  - `ResponseDecoder` の `mark_eof` / `close_delimited_eof_ready` / `record_response_completion` の `buf.is_empty()` を `has_unconsumed_buf()` (`unconsumed` の空判定) に置き換えた。
+- テストを追加した。
+  - `src/decoder/body.rs`: 1 バイトチャンク 100 個の消費、`BodyContentLength` の 1024 バイト小分け消費、`BodyCloseDelimited` の消費、`drain_consumed` の前詰め、`reset_buf_offsets` の `body_consumed` 保持と `line_scan_offset` リセット、`buf_offset > 0` での分割チャンクサイズ行 (chunk-ext 付き)・分割トレーラー行・強制前詰め中の行探索・`ChunkLineTooLong`・長さ超過エラー。
+  - `src/decoder/request.rs` / `response.rs`: `buf_offset` が残る状態での `feed` / `mut_buf` の上限超過と上限内、`mut_buf` の `BufferOverflow` の `size`、pending と `buf_offset` の同時状態、`feed_unchecked`、`reset` 後に次のメッセージをデコードできること。
+  - `tests/test_decoder/body.rs` / `direct_buffer.rs` / `decode_body.rs` / `streaming.rs`: 1 バイトチャンク 1000 個、Content-Length / close-delimited の小分け消費、`remaining` / `take_remaining` / `available_buf`、`BufferOverflow` の `size` を確認する。
+  - 同テスト: `decode()` と streaming API のパイプライン (request / response)、断片 feed とトレーラー、行探索中の強制前詰めを確認する。
+- 修正前の develop (`8393fcd`) の一時 worktree で、同じ前詰め回数上限 (11 回) を課す回帰チェックが失敗する (チャンクごとに 100 回削除される) ことを確認した。外部 API のテストは旧実装でも同じ結果になるため、性能と物理バッファ長の回帰はモジュール内テストと計測で確認する。
+- 性能をリポジトリ外の一時クレートで criterion により計測した。1 バイトチャンクを 5,000 個 / 10,000 個一括 feed して消費した時間の中央値は、修正前が 932.77 µs / 3.9370 ms (約 4.22 倍)、修正後が 132.70 µs / 271.40 µs (約 2.05 倍) だった。比は 2.5 倍未満で、修正前より速い。
+- 検証: `make fmt`、`make clippy`、`make check`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib` (43 passed)、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイルに対する `prek run --files` が成功した。
+  - `cargo test --lib` (87 passed)、`cargo test --test test_decoder` (261 passed) も成功した。nginx を含む E2E テストはローカルで実行せず、CI の e2e-test で確認する。
+- review-diff-code を 3 周実施し、最終確認パスを含めて致命的・重要な指摘は 0 件だった。
+  - 1 周目: Request の streaming pipeline テスト、`buf_offset > 0` の分割行と長さ超過エラーのテスト、`reset_buf_offsets` の doc 契約、上限内 `feed` / `mut_buf` のテストを追加した。
+  - 2 周目: 長さ超過テストの `remaining` を 20 にしてバッファ長チェックへ到達させ、行探索中の強制前詰めと pending 同時状態のテストを追加し、`drain_consumed_before_append` と `take_unconsumed` を共通化した。
+  - 3 周目: 致命的・重要 0 件。doc の明確化とヘルパー集約、pending と `buf_offset` の同時状態での `BufferOverflow` テストを追加した。
