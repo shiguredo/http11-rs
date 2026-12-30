@@ -202,6 +202,10 @@
   - リクエスト送信の開始からレスポンスのボディ完了までの総時間上限 (既定 300 秒) を設け、write_all / flush / read には個別の 30 秒と残り時間の短い方を適用する
   - 期限超過時は `total timeout exceeded` を返す
   - @voluntas
+- [FIX] MultipartParser の物理バッファが max_buffer_size の約 2 倍まで増えるのを修正する
+  - `feed` で追加後の `buffer.len()` が `max_buffer_size` を超える場合に消費済みの先頭部分を前詰めし、`buffer.len()` を上限以下に保つ
+  - 前詰め時に `pending_part_headers.body_start` と各走査オフセットを補正する。未消費データ長の上限判定と `BufferOverflow` の `size` は維持する
+  - @voluntas
 
 ### misc
 
