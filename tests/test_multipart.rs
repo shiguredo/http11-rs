@@ -1199,8 +1199,8 @@ fn test_multipart_missing_content_disposition() {
 #[test]
 fn test_multipart_empty_headers_missing_content_disposition() {
     // ヘッダーなしのパートはエラー
-    // Initial 状態が --boundary\r\n を消費するため、
-    // 空ヘッダーセクションは \r\n\r\n として表現する
+    // 境界行の直後の空行 (CRLF) がヘッダー部の終端になる。
+    // この入力ではヘッダー部が空で、ボディは CRLF で始まる。
     let body = b"--boundary\r\n\r\n\r\nvalue\r\n--boundary--\r\n";
 
     let mut parser =
@@ -1213,6 +1213,101 @@ fn test_multipart_empty_headers_missing_content_disposition() {
         parser.next_part(),
         Err(MultipartError::MissingContentDisposition)
     ));
+}
+
+/// 先頭の空行の後に Content-Disposition が続いてもヘッダーとして受理しない
+#[test]
+fn test_multipart_leading_blank_line_before_content_disposition_is_rejected() {
+    let body = b"--boundary\r\n\r\n\
+                 Content-Disposition: form-data; name=\"x\"\r\n\r\n\
+                 value\r\n--boundary--\r\n";
+
+    let mut parser =
+        MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
+    parser
+        .feed(body)
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+
+    assert!(
+        matches!(
+            parser.next_part(),
+            Err(MultipartError::MissingContentDisposition)
+        ),
+        "先頭の空行の後の Content-Disposition をヘッダーとして受理してはならない (実装バグ)"
+    );
+}
+
+/// 先頭の空行の後に Content-Type が続いてもヘッダーとして受理しない
+#[test]
+fn test_multipart_leading_blank_line_before_other_header_is_rejected() {
+    let body = b"--boundary\r\n\r\n\
+                 Content-Type: text/plain\r\n\r\n\
+                 value\r\n--boundary--\r\n";
+
+    let mut parser =
+        MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
+    parser
+        .feed(body)
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+
+    assert!(
+        matches!(
+            parser.next_part(),
+            Err(MultipartError::MissingContentDisposition)
+        ),
+        "先頭の空行の後の Content-Type をヘッダーとして受理してはならない (実装バグ)"
+    );
+}
+
+/// 境界行の直後に空行だけがあるパートは空のヘッダー部として拒否する
+#[test]
+fn test_multipart_empty_header_part_with_single_crlf_is_rejected() {
+    let body = b"--boundary\r\n\r\nvalue\r\n--boundary--\r\n";
+
+    let mut parser =
+        MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
+    parser
+        .feed(body)
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+
+    assert!(
+        matches!(
+            parser.next_part(),
+            Err(MultipartError::MissingContentDisposition)
+        ),
+        "空のヘッダー部は MissingContentDisposition になるはず (実装バグ)"
+    );
+}
+
+/// 先頭の空行のパートは 1 バイトずつ feed しても MissingContentDisposition になる
+#[test]
+fn test_multipart_leading_blank_line_byte_by_byte_is_rejected() {
+    let body = b"--boundary\r\n\r\n\
+                 Content-Disposition: form-data; name=\"x\"\r\n\r\n\
+                 value\r\n--boundary--\r\n";
+
+    let mut parser =
+        MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
+    let mut error = None;
+    for byte in body {
+        parser
+            .feed(core::slice::from_ref(byte))
+            .expect("マルチパートのパースは成功するはず (実装バグ)");
+        match parser.next_part() {
+            Ok(Some(_)) => panic!("先頭が空行のパートが受理されてはならない (実装バグ)"),
+            Ok(None) => {}
+            Err(MultipartError::Incomplete) => continue,
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+
+    assert!(
+        matches!(error, Some(MultipartError::MissingContentDisposition)),
+        "1 バイトずつ feed しても MissingContentDisposition になるはず (実装バグ)"
+    );
 }
 
 // RFC 7578 Section 4.2: disposition type は "form-data" でなければならない

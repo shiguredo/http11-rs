@@ -451,10 +451,25 @@ impl MultipartParser {
     /// ない。ヘッダー本体は `self.pos` から終端までをパースする。
     /// `header_search_start >= self.pos` かつ `header_search_start <= self.buffer.len()` を
     /// 前提とする。
+    /// ヘッダー部の先頭が空行の場合は、ヘッダー部が空であるとして
+    /// `MissingContentDisposition` を返す。
     fn parse_part_headers(
         &self,
         header_search_start: usize,
     ) -> Result<Option<ParsedPartHeaders>, MultipartError> {
+        // RFC 2046 Section 5.1: boundary delimiter line の後、各 body part は
+        // ヘッダー領域、空行、ボディ領域からなる。Section 5.1.1: boundary delimiter は
+        // 2 つの CRLF で終端する場合はヘッダー欄がない。したがって
+        // self.buffer[self.pos..] が空行 (\r\n) で始まる場合はヘッダー部が空であり、
+        // 後続の行をヘッダーとして解析してはならない。
+        // RFC 7578 Section 4.2 は各パートに Content-Disposition ヘッダーを MUST とするため、
+        // 空のヘッダー部は MissingContentDisposition で拒否する。
+        // 本実装は本リリース時点の RFC 2046 / RFC 7578 に基づく。将来の RFC 改訂や
+        // erratum で規則が変わる可能性がある。
+        if self.buffer[self.pos..].starts_with(b"\r\n") {
+            return Err(MultipartError::MissingContentDisposition);
+        }
+
         let view = &self.buffer[header_search_start..];
         let Some(header_end_rel) = find_bytes(view, b"\r\n\r\n") else {
             return Ok(None);
@@ -473,9 +488,8 @@ impl MultipartParser {
         let mut headers = Vec::new();
 
         for line in headers_str.split("\r\n") {
-            if line.is_empty() {
-                continue;
-            }
+            // 空行は先頭の早期 return と \r\n\r\n 探索により通常は現れない。
+            // 現れた場合はヘッダー行として受理せず InvalidHeader にする (防御的分岐)。
             let (name, value) = line.split_once(':').ok_or(MultipartError::InvalidHeader)?;
             let value = trim_ows(value);
 
