@@ -1,7 +1,7 @@
 # ボディを持たないレスポンスの Content-Length / Transfer-Encoding を検証する
 
 - Created: 2026-12-26
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-30
 - Branch: feature/fix-bodyless-response-framing-validation
 - Polished: 2026-12-30
 
@@ -133,3 +133,28 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n   (set_request_method("HEAD")
 - issues/0147-change-101-switching-protocols-state.md
 - issues/0149-fix-tokio-http11-decoder-error-responses.md
 - issues/0174-fix-proxy-304-content-length.md
+
+## 解決方法
+
+- `src/decoder/response.rs` の `determine_body_kind` で、bodyless 早期 return の前に `validate_bodyless_framing_headers` を呼ぶようにした。検証順序は version 検査 → CONNECT 2xx 判定 → bodyless フレーミング検証 → `BodyKind::None` の返却で、CONNECT 2xx は既存どおり Tunnel とヘッダー除去を維持する。
+  - 1xx / 204 は `Transfer-Encoding`、`Content-Length` の順にヘッダー行の存在を確認し、存在する時点で `Error::InvalidData` を返す。HEAD リクエストへの 1xx / 204 応答でも同じ。version は問わず、エンコーダーと対称に拒否する。
+  - 1xx / 204 以外の HEAD 応答と 304 は `resolve_body_headers_for_response` で Transfer-Encoding の構文と Content-Length の ABNF、値の異なる重複、Transfer-Encoding と Content-Length の共存を検証し、結果のボディ種別を使わずに `BodyKind::None` を返す。
+  - 引用は Transfer-Encoding の構文が RFC 9112 Section 6.1 / RFC 9110 Section 10.1.4 / RFC 9112 Section 7.1、Content-Length が RFC 9110 Section 8.6 / RFC 9112 Section 6.3 item 5、共存が RFC 9112 Section 6.3 item 3 に基づく。
+  - `Content-Length: 5, 5` のような同一値のカンマ区切りと同一値の Content-Length 重複ヘッダー行、空の Transfer-Encoding は受理する。HEAD / 304 の Content-Length が表現長と一致するかは検証せず、`max_body_size` も適用しない。
+  - エラーメッセージは `Transfer-Encoding not allowed for {status_code} response (RFC 9112 Section 6.1)` と `Content-Length not allowed for {status_code} response (RFC 9110 Section 8.6)` で、エンコーダーの既存文言と揃えた。新しい `Error` variant は追加しない。
+- `src/decoder/response.rs` の `set_request_method`、`determine_body_kind`、`validate_bodyless_framing_headers` の doc コメントとインラインコメントを更新した。`skills/shiguredo-http11/SKILL.md` の bodyless 応答の説明と framing fault 時の接続クローズ責務を追記し、`CHANGES.md` の `## develop` に `[FIX]` を追記した。
+- 既存テストを更新した。
+  - `tests/test_decoder/body.rs` の `test_204_ignores_invalid_te`、`test_204_ignores_te_and_cl`、`test_head_ignores_invalid_cl` を新仕様のエラー期待に変更し、`test_304_ignores_invalid_te` と `test_head_ignores_invalid_te` は有効な TE を受理するテストに整理した。
+  - `tests/test_decoder/streaming.rs` の `test_connect_non_2xx_normal_body` から 1xx のケースを分離し、`pbt/tests/prop_decoder/response/body_decoding.rs`、`status_line.rs`、`streaming.rs` の bodyless 前提の PBT を更新した。
+- 回帰テストを追加した。
+  - 1xx / 204 の Content-Length と Transfer-Encoding の拒否 (構文不正な TE では禁止ヘッダーのエラーを優先)、HEAD + 1xx / 204 の禁止、304 / HEAD の不正な Content-Length と値の異なる重複 (カンマ区切りと重複ヘッダー行)、304 / HEAD の構文不正な Transfer-Encoding と共存。
+  - 同一値 Content-Length と空の Transfer-Encoding の受理、`max_body_size` 非適用、HTTP/1.0 と RTSP/1.0 の 1xx / 204 + Content-Length の拒否、CONNECT + 1xx のエラーと非トンネル確認。
+- 修正前の develop (`8c83bee`) の一時 worktree にテスト差分を適用したところ、追加したエラー期待テストのうち decoder 10 件と PBT 5 件が失敗することを確認した。修正後は `cargo test --test test_decoder` 248 passed、`cargo test -p pbt --test prop_decoder` 206 passed だった。
+- 検証:
+  - `make fmt`、`make clippy`、`make check`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib` (43 passed)、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイルに対する `prek run --files` が成功した。
+  - nginx を含む E2E テストはローカルで実行せず、CI の e2e-test で確認する。
+- review-diff-code を 3 周実施し、各周で致命的・重要な指摘は 0 件だった。
+  - 1 周目: 重複テストの削除、1xx / 204 の TE 構文不正と優先順位、HEAD + 1xx / 204 + TE、304 / HEAD の重複 Content-Length、`max_body_size` 非適用、非 HTTP/1.1 の 1xx / 204 + Content-Length、CONNECT + 1xx テストの分離、CHANGES / SKILL.md の CONNECT 2xx 除外、PBT の確率コメントを改善した。
+  - 2 周目: RFC 引用を Section 6.1 / 10.1.4 / 7.1 に分けて明記、重複していた HEAD の重複 Content-Length テストの整理、テスト名と doc の修正、HEAD + 1xx / 204 と非 HTTP/1.1 の 101 追加、PBT の 204 置換を bodyless な 304 に変更、新規 assert / panic メッセージの `(実装バグ)`、helper doc の補足、HEAD + 205 のコメント修正、SKILL.md の framing fault 注記を改善した。
+  - 3 周目: framing fault の RFC 引用の範囲、CONNECT + 101 (禁止ヘッダーなし) の非トンネル確認、テストモジュール doc を改善した。
+- 残課題: HEAD / 304 で有効な Transfer-Encoding と不正な Content-Length が共存する場合、デコーダーは既存 resolver の順序で Content-Length の構文エラー、エンコーダーは共存エラーを返す。どちらもエラーであり、既存の検証順序による差として残している。非 chunked の transfer-coding パラメータの ABNF 検証は既存の `parse_transfer_encoding_for_response` の範囲外であり、本 issue では変更していない。
