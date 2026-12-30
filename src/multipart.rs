@@ -451,6 +451,7 @@ impl MultipartParser {
     /// ない。ヘッダー本体は `self.pos` から終端までをパースする。
     /// `header_search_start >= self.pos` かつ `header_search_start <= self.buffer.len()` を
     /// 前提とする。
+    ///
     /// ヘッダー部の先頭が空行の場合は、ヘッダー部が空であるとして
     /// `MissingContentDisposition` を返す。
     fn parse_part_headers(
@@ -458,8 +459,8 @@ impl MultipartParser {
         header_search_start: usize,
     ) -> Result<Option<ParsedPartHeaders>, MultipartError> {
         // RFC 2046 Section 5.1: boundary delimiter line の後、各 body part は
-        // ヘッダー領域、空行、ボディ領域からなる。Section 5.1.1: boundary delimiter は
-        // 2 つの CRLF で終端する場合はヘッダー欄がない。したがって
+        // ヘッダー部、空行、ボディ部からなる。Section 5.1.1: boundary delimiter は
+        // 2 つの CRLF で終端する場合はヘッダー部がない。したがって
         // self.buffer[self.pos..] が空行 (\r\n) で始まる場合はヘッダー部が空であり、
         // 後続の行をヘッダーとして解析してはならない。
         // RFC 7578 Section 4.2 は各パートに Content-Disposition ヘッダーを MUST とするため、

@@ -208,7 +208,7 @@
   - @voluntas
 - [FIX] MultipartParser がパート先頭の空行を読み飛ばして後続をヘッダーとして受理するのを修正する
   - ヘッダー部の先頭が空行の場合はヘッダー部が空であるとして `MissingContentDisposition` で拒否する
-  - ヘッダー行の空行スキップを削除し、境界行の直後に空行だけがある入力も `MissingContentDisposition` にする
+  - ヘッダー行の空行スキップを削除し、境界行の直後のヘッダー部が空行だけの入力も `MissingContentDisposition` にする
   - @voluntas
 
 ### misc

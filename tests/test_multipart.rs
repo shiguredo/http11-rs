@@ -1237,7 +1237,11 @@ fn test_multipart_leading_blank_line_before_content_disposition_is_rejected() {
     );
 }
 
-/// 先頭の空行の後に Content-Type が続いてもヘッダーとして受理しない
+/// 先頭の空行の後に Content-Type だけがある入力も MissingContentDisposition になる
+///
+/// Content-Disposition がないため修正前後で同じエラーになる回帰確認である。
+/// 先頭の空行をヘッダーとして解釈しないことを直接検証するのは、Content-Disposition の
+/// テストと 1 バイトずつ feed するテストである。
 #[test]
 fn test_multipart_leading_blank_line_before_other_header_is_rejected() {
     let body = b"--boundary\r\n\r\n\
@@ -1259,7 +1263,10 @@ fn test_multipart_leading_blank_line_before_other_header_is_rejected() {
     );
 }
 
-/// 境界行の直後に空行だけがあるパートは空のヘッダー部として拒否する
+/// ヘッダー部が空行だけのパートは空のヘッダー部として拒否する
+///
+/// 従来は `Incomplete` だったが、RFC 2046 Section 5.1.1 に合わせて
+/// `MissingContentDisposition` にする意図的な挙動変更である。
 #[test]
 fn test_multipart_empty_header_part_with_single_crlf_is_rejected() {
     let body = b"--boundary\r\n\r\nvalue\r\n--boundary--\r\n";
@@ -1289,6 +1296,8 @@ fn test_multipart_leading_blank_line_byte_by_byte_is_rejected() {
     let mut parser =
         MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
     let mut error = None;
+    // 既存の `parse_byte_by_byte_parts` は `Incomplete` 以外のエラーで panic するため、
+    // `MissingContentDisposition` を捕まえる専用のループで検証する。
     for byte in body {
         parser
             .feed(core::slice::from_ref(byte))
@@ -1307,6 +1316,36 @@ fn test_multipart_leading_blank_line_byte_by_byte_is_rejected() {
     assert!(
         matches!(error, Some(MultipartError::MissingContentDisposition)),
         "1 バイトずつ feed しても MissingContentDisposition になるはず (実装バグ)"
+    );
+}
+
+/// 2 つ目のパートの先頭が空行の場合も MissingContentDisposition になる
+#[test]
+fn test_multipart_second_part_leading_blank_line_is_rejected() {
+    let body = b"--boundary\r\n\
+                 Content-Disposition: form-data; name=\"a\"\r\n\r\n\
+                 value1\r\n--boundary\r\n\r\n\
+                 Content-Disposition: form-data; name=\"b\"\r\n\r\n\
+                 value2\r\n--boundary--\r\n";
+
+    let mut parser =
+        MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
+    parser
+        .feed(body)
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+
+    let first = parser
+        .next_part()
+        .expect("マルチパートのパースは成功するはず (実装バグ)")
+        .expect("1 つ目のパートが取得できるはず (実装バグ)");
+    assert_eq!(first.name(), Some("a"));
+    assert_eq!(first.body(), b"value1");
+    assert!(
+        matches!(
+            parser.next_part(),
+            Err(MultipartError::MissingContentDisposition)
+        ),
+        "2 つ目のパートの先頭の空行の後の Content-Disposition をヘッダーとして受理してはならない (実装バグ)"
     );
 }
 
