@@ -42,8 +42,8 @@ where
     }
 }
 
-/// 1 接続だけ受け付けて固定の応答を返すローカルサーバーを起動する
-async fn spawn_single_response_server(response: &'static [u8]) -> (u16, JoinHandle<()>) {
+/// ローカルホストの空きポートでリスナーを bind する
+async fn bind_local_listener() -> (TcpListener, u16) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("テストサーバーの bind は成功するはず (実装バグ)");
@@ -51,6 +51,12 @@ async fn spawn_single_response_server(response: &'static [u8]) -> (u16, JoinHand
         .local_addr()
         .expect("テストサーバーの local_addr は成功するはず (実装バグ)")
         .port();
+    (listener, port)
+}
+
+/// 1 接続だけ受け付けて固定の応答を返すローカルサーバーを起動する
+async fn spawn_single_response_server(response: &'static [u8]) -> (u16, JoinHandle<()>) {
+    let (listener, port) = bind_local_listener().await;
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener
             .accept()
@@ -107,7 +113,7 @@ async fn http_request_with_config_receives_response() {
     .await;
     let request_bytes = build_get_request();
     let config = ClientConfig {
-        total_timeout: Duration::from_secs(5),
+        total_timeout: Duration::from_secs(2),
     };
 
     let response = tokio::time::timeout(
@@ -133,13 +139,7 @@ async fn http_request_with_config_receives_response() {
 /// 1 バイトずつ遅れて届く応答は総時間上限を超えると失敗する
 #[tokio::test]
 async fn http_request_with_config_total_timeout_for_slow_response() {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("テストサーバーの bind は成功するはず (実装バグ)");
-    let port = listener
-        .local_addr()
-        .expect("テストサーバーの local_addr は成功するはず (実装バグ)")
-        .port();
+    let (listener, port) = bind_local_listener().await;
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener
             .accept()
@@ -188,13 +188,7 @@ async fn http_request_with_config_total_timeout_for_slow_response() {
 /// ヘッダー後にボディが届かない応答は個別タイムアウトを待たずに総時間上限で失敗する
 #[tokio::test]
 async fn http_request_with_config_total_timeout_for_stalled_response() {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("テストサーバーの bind は成功するはず (実装バグ)");
-    let port = listener
-        .local_addr()
-        .expect("テストサーバーの local_addr は成功するはず (実装バグ)")
-        .port();
+    let (listener, port) = bind_local_listener().await;
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener
             .accept()
@@ -238,13 +232,7 @@ async fn http_request_with_config_total_timeout_for_stalled_response() {
 /// 設定エラーは接続前に返り、リスナーへの接続が発生しない
 #[tokio::test]
 async fn client_config_validation_fails_before_connect() {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("テストサーバーの bind は成功するはず (実装バグ)");
-    let port = listener
-        .local_addr()
-        .expect("テストサーバーの local_addr は成功するはず (実装バグ)")
-        .port();
+    let (listener, port) = bind_local_listener().await;
     let request_bytes = build_get_request();
 
     for (timeout, expected) in [

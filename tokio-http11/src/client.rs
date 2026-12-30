@@ -9,6 +9,8 @@ mod transport;
 use std::time::Duration;
 use tokio::time::Instant;
 
+use crate::Error;
+
 /// リクエスト送信の開始からレスポンス完了までの総時間上限の既定値
 ///
 /// 大きなレスポンスを遅い回線で受信する経路を壊さないための安全側の値である。
@@ -17,17 +19,16 @@ const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 const TOTAL_TIMEOUT_ZERO: &str = "total_timeout must be greater than zero";
 /// `total_timeout` が `Instant` に加算できない場合の設定エラーメッセージ
 const TOTAL_TIMEOUT_TOO_LARGE: &str = "total_timeout is too large";
-/// 総時間上限の期限超過エラーメッセージ
-const TOTAL_TIMEOUT_EXCEEDED: &str = "total timeout exceeded";
 
 /// HTTP / HTTPS クライアントの設定
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    /// リクエスト送信の開始からレスポンス完了までの総時間上限
+    /// リクエスト送信の開始からレスポンス完了 (ボディのデコード完了) までの総時間上限
     ///
     /// 既定値は 300 秒。connect と TLS ハンドシェイクはこの上限に含まれず、
     /// 個別の 30 秒のタイムアウトで抑える。write_all / flush / read には、
     /// 個別の 30 秒とこの残り時間の短い方を適用する。
+    /// 応答の構築と timing ログの出力は完了判定に含めない。
     ///
     /// 0 または `Instant` に加算できない値は設定エラーとなり、
     /// `http_request_with_config` / `https_request_with_config` は接続前に
@@ -51,7 +52,7 @@ impl ClientConfig {
     /// `total_timeout` が 0 の場合と、現在時刻に加算できない場合にエラーを返す。
     /// `http_request_with_config` / `https_request_with_config` の入口で
     /// 接続前に呼ぶ。
-    fn validate(&self) -> Result<(), crate::Error> {
+    fn validate(&self) -> Result<(), Error> {
         if self.total_timeout.is_zero() {
             return Err(TOTAL_TIMEOUT_ZERO.into());
         }

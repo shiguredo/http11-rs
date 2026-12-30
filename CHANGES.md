@@ -67,7 +67,7 @@
   - 当面は非公開 (`version = "0.0.0"`, `publish = false`) とする
   - @voluntas
 - [ADD] `shiguredo_tokio_http11` の client に総時間上限を設定する `ClientConfig` と `http_request_with_config` / `https_request_with_config` を追加する
-  - `ClientConfig::total_timeout` の既定値は 300 秒で、リクエスト送信の開始からレスポンス完了までの総時間上限を指定する
+  - `ClientConfig::total_timeout` の既定値は 300 秒で、リクエスト送信の開始からレスポンスのボディ完了までの総時間上限を指定する
   - connect と TLS ハンドシェイクは総時間上限に含めず、個別の 30 秒のタイムアウトで抑える
   - @voluntas
 - [UPDATE] `skills/shiguredo-http11/SKILL.md` のバージョンと MSRV を更新する
@@ -199,7 +199,7 @@
   - `remaining` / `take_remaining` / `available_buf` / `mut_buf` / `feed` は未消費データだけを対象にし、物理バッファは `max_buffer_size` 以下に収める
   - @voluntas
 - [FIX] `shiguredo_tokio_http11` の client が 1 バイトずつ遅れて届く応答で総時間に上限なく待機するのを修正する
-  - リクエスト送信の開始からレスポンス完了までの総時間上限 (既定 300 秒) を設け、write / read には個別の 30 秒と残り時間の短い方を適用する
+  - リクエスト送信の開始からレスポンスのボディ完了までの総時間上限 (既定 300 秒) を設け、write_all / flush / read には個別の 30 秒と残り時間の短い方を適用する
   - 期限超過時は `total timeout exceeded` を返す
   - @voluntas
 

@@ -27,7 +27,7 @@ use tokio_rustls::TlsConnector;
 use tracing::info;
 
 use super::decompressor::AnyDecompressor;
-use super::{ClientConfig, TOTAL_TIMEOUT_EXCEEDED, TOTAL_TIMEOUT_TOO_LARGE};
+use super::{ClientConfig, TOTAL_TIMEOUT_TOO_LARGE};
 
 /// クライアントのエラー型
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -39,12 +39,14 @@ const READ_CHUNK: usize = 8192;
 /// 8 KiB に固定して大きな body も小さな出力バッファでストリーミング展開できることを
 /// サンプルとして示す。これより大きい展開結果は OutputFull で複数回に分けて受ける。
 const DECOMPRESS_OUTPUT_CAP: usize = 8192;
-/// 接続・TLS ハンドシェイク・1 回の write / read の個別タイムアウト
+/// 接続・TLS ハンドシェイク・1 回の write_all / flush / read の個別タイムアウト
 ///
 /// 総時間上限 (`ClientConfig::total_timeout`) とは別で、connect と TLS
-/// ハンドシェイクにはこの値だけを適用する。write / read にはこの値と
-/// 総時間上限の残り時間の短い方を適用する。
+/// ハンドシェイクにはこの値だけを適用する。write_all / flush / read には
+/// この値と総時間上限の残り時間の短い方を適用する。
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// 総時間上限の期限超過エラーメッセージ
+const TOTAL_TIMEOUT_EXCEEDED: &str = "total timeout exceeded";
 /// 展開後のボディサイズ上限
 ///
 /// `ResponseDecoder` の `max_body_size` は圧縮後のバイト数に適用されるため、
@@ -144,7 +146,7 @@ where
 /// レスポンスボディが抑止されるケース (RFC 9110 §9.3.2 / §9.3.6) を
 /// `BodyKind::None` / `BodyKind::Tunnel` として正しく扱うため。
 /// 既定の総時間上限は 300 秒 (`ClientConfig::default()`) で、リクエスト送信の
-/// 開始からレスポンス完了までに適用する。上限を変える場合は
+/// 開始からレスポンスのボディ完了までに適用する。上限を変える場合は
 /// [`http_request_with_config`] を使う。
 pub async fn http_request(
     host: &str,
@@ -193,7 +195,7 @@ pub async fn http_request_with_config(
 /// レスポンスボディが抑止されるケース (RFC 9110 §9.3.2 / §9.3.6) を
 /// `BodyKind::None` / `BodyKind::Tunnel` として正しく扱うため。
 /// 既定の総時間上限は 300 秒 (`ClientConfig::default()`) で、リクエスト送信の
-/// 開始からレスポンス完了までに適用する。上限を変える場合は
+/// 開始からレスポンスのボディ完了までに適用する。上限を変える場合は
 /// [`https_request_with_config`] を使う。
 pub async fn https_request(
     host: &str,
@@ -241,10 +243,11 @@ pub async fn https_request_with_config(
 
 /// 接続済みストリームへリクエストを送信し、レスポンスを受信する。
 ///
-/// 総時間上限はリクエスト送信の開始からレスポンス完了までとする。
+/// 総時間上限はリクエスト送信の開始からレスポンスのボディ完了までとする。
 /// connect と TLS ハンドシェイクはこの上限に含めず、`IO_TIMEOUT` だけで
-/// 抑える。write と read には `IO_TIMEOUT` と残り時間の短い方を適用し、
-/// 期限超過時は "total timeout exceeded" を返す。
+/// 抑える。write_all / flush / read には `IO_TIMEOUT` と残り時間の短い方を
+/// 適用し、期限超過時は "total timeout exceeded" を返す。応答の構築と
+/// timing ログの出力は完了判定に含めない。
 async fn send_request<S>(
     stream: &mut S,
     request_method: &str,
@@ -264,7 +267,9 @@ where
     let mut output_buf = vec![0u8; DECOMPRESS_OUTPUT_CAP];
 
     'outer: loop {
-        // I/O を待つ前に総時間上限の期限を確認する。展開などの CPU 処理中は
+        // バッファを用意する前に期限を確認する。read_with_timeout も
+        // effective_timeout で期限を確認するが、ここではデコーダーの
+        // バッファ準備より先に期限超過を検出する。展開などの CPU 処理中は
         // 中断できないため、次の反復または次の I/O で検出する。
         if Instant::now() >= deadline {
             return Err(TOTAL_TIMEOUT_EXCEEDED.into());
@@ -305,16 +310,12 @@ where
         }
     }
 
-    // 応答を返す直前にも期限を確認し、期限超過後は応答を返さない。
+    // ボディ完了後、応答を構築する直前にも期限を確認する。応答の構築と
+    // timing ログの出力は完了判定に含めない。
     if Instant::now() >= deadline {
         return Err(TOTAL_TIMEOUT_EXCEEDED.into());
     }
-    let response = session.finish(connect_at, request_sent_at)?;
-    // `finish` の処理中に期限を跨いだ場合も、期限超過後は応答を返さない。
-    if Instant::now() >= deadline {
-        return Err(TOTAL_TIMEOUT_EXCEEDED.into());
-    }
-    Ok(response)
+    session.finish(connect_at, request_sent_at)
 }
 
 /// 1 レスポンスのデコード状態を集約するヘルパー
