@@ -110,8 +110,9 @@ pub(crate) struct BodyDecoder {
     /// `pending > 0` のときの `buf[buf_offset..]` は確定データと `pending` を
     /// 含む。未消費の確定データは `buf[buf_offset..buf.len() - pending]` になる。
     /// 消費のたびに `Vec::drain` で先頭を削除すると、小さなチャンクが多数ある
-    /// 場合に O(B²/C) の memmove が発生するため、消費位置だけを進めて
-    /// 一定量を超えたときだけ前詰めする。
+    /// 場合に O(B²/C) の memmove が発生する (B は未消費バイト数、C は 1 チャンクの
+    /// フレーミング長)。これを避けるため、消費位置だけを進めて一定量を超えた
+    /// ときだけ前詰めする。
     buf_offset: usize,
     /// `Trailer:` ヘッダーで sender が事前申告した trailer フィールド名 (ASCII 小文字化済み)
     ///
@@ -180,8 +181,7 @@ impl BodyDecoder {
     /// `line_scan_offset` は相対位置なので前詰めで変化しない。
     fn drain_consumed_if_needed(&mut self, buf: &mut Vec<u8>) {
         if self.buf_offset > 0 && self.buf_offset >= buf.len() / 2 {
-            buf.drain(..self.buf_offset);
-            self.buf_offset = 0;
+            self.drain_consumed(buf);
         }
     }
 
@@ -199,8 +199,9 @@ impl BodyDecoder {
 
     /// 追加後の物理バッファ長が上限を超える場合に消費済みの先頭部分を前詰めする
     ///
-    /// `physical_len` は追加前の物理バッファ長 (`pending` を含めない長さ)、
-    /// `additional` は追加するバイト数、`max` は `max_buffer_size` である。
+    /// `physical_len` は追加前の物理バッファ長 (`feed` は `buf.len()`、
+    /// `mut_buf` は `pending` 破棄後の `buf.len() - pending`)、`additional` は
+    /// 追加するバイト数、`max` は `max_buffer_size` である。
     /// `feed` / `mut_buf` の追加前に呼ぶ。
     pub(super) fn drain_consumed_before_append(
         &mut self,
@@ -212,6 +213,16 @@ impl BodyDecoder {
         if self.buf_offset > 0 && physical_len.saturating_add(additional) > max {
             self.drain_consumed(buf);
         }
+    }
+
+    /// 未消費データだけを返し、バッファとオフセットをクリアする
+    ///
+    /// 消費済みの先頭部分は返さない。`take_remaining` から呼ぶ。
+    pub(super) fn take_unconsumed(&mut self, buf: &mut Vec<u8>) -> Vec<u8> {
+        self.drain_consumed(buf);
+        let remaining = core::mem::take(buf);
+        self.reset_buf_offsets();
+        remaining
     }
 
     /// 未消費領域の先頭から `len` バイトを消費し、しきい値を超えていれば前詰めする
@@ -232,6 +243,8 @@ impl BodyDecoder {
     }
 
     /// 未消費領域のスライスを返す
+    ///
+    /// `pending > 0` のときは確定データと `pending` の両方を含む。
     pub(super) fn unconsumed<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
         debug_assert!(
             self.buf_offset <= buf.len(),
@@ -241,6 +254,8 @@ impl BodyDecoder {
     }
 
     /// 未消費領域の長さを返す
+    ///
+    /// `pending > 0` のときは確定データと `pending` の両方を含む。
     fn unconsumed_len(&self, buf: &[u8]) -> usize {
         self.unconsumed(buf).len()
     }

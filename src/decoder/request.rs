@@ -172,6 +172,7 @@ impl<D: Decompressor> RequestDecoder<D> {
     /// `max_buffer_size` は未消費データ長に適用する。追加後の物理バッファ長が
     /// 上限を超える場合は、消費済みの先頭部分を前詰めするため追加の memmove が
     /// 発生する。
+    /// `BufferOverflow` の `size` は未消費データ長 + 追加データ長とする。
     ///
     /// # 使い分け
     ///
@@ -265,6 +266,8 @@ impl<D: Decompressor> RequestDecoder<D> {
     }
 
     /// バッファの残りデータを取得
+    ///
+    /// 消費済みの先頭部分は含まず、未消費データだけを返す。
     pub fn remaining(&self) -> &[u8] {
         buffer::remaining(self.body_decoder.unconsumed(&self.buf), self.pending)
     }
@@ -292,6 +295,7 @@ impl<D: Decompressor> RequestDecoder<D> {
     /// 「ヘッダー終端直後からの transparent な転送」を実現するための API。
     ///
     /// 呼び出し後、バッファは空になる。
+    /// 消費済みの先頭部分は含まず、未消費データだけを返す。
     pub fn take_remaining(&mut self) -> Vec<u8> {
         debug_assert!(
             self.pending == 0,
@@ -303,11 +307,7 @@ impl<D: Decompressor> RequestDecoder<D> {
         self.pending = 0;
         self.line_scan_offset = 0;
         // 未消費データだけを返す。消費済みの先頭部分は返さない。
-        self.body_decoder.drain_consumed(&mut self.buf);
-        let remaining = core::mem::take(&mut self.buf);
-        // バッファを破棄したので、BodyDecoder の消費位置と行探索位置を 0 に戻す。
-        self.body_decoder.reset_buf_offsets();
-        remaining
+        self.body_decoder.take_unconsumed(&mut self.buf)
     }
 
     /// トンネルモードかどうかを判定
@@ -996,10 +996,7 @@ mod tests {
                 );
                 assert_eq!(limit, max, "limit は max_buffer_size のはず (実装バグ)");
             }
-            other => panic!(
-                "BufferOverflow を期待したが {:?} だった (実装バグ)",
-                other.is_ok()
-            ),
+            other => panic!("BufferOverflow を期待したが {other:?} だった (実装バグ)"),
         }
         assert_eq!(
             decoder.remaining().len(),
@@ -1082,10 +1079,7 @@ mod tests {
                 );
                 assert_eq!(limit, max, "limit は max_buffer_size のはず (実装バグ)");
             }
-            other => panic!(
-                "BufferOverflow を期待したが {:?} だった (実装バグ)",
-                other.is_ok()
-            ),
+            other => panic!("BufferOverflow を期待したが {other:?} だった (実装バグ)"),
         }
         assert_eq!(
             decoder.remaining().len(),
@@ -1191,6 +1185,39 @@ mod tests {
             decoder.remaining().len(),
             17,
             "pending を破棄すると未消費確定データだけが残るはず (実装バグ)"
+        );
+    }
+
+    /// pending と buf_offset が残る状態で mut_buf が上限を超えると BufferOverflow になる
+    #[test]
+    fn test_request_mut_buf_overflow_with_pending_and_offset() {
+        let max = CHUNKED_HEAD.len() + CHUNKED_BODY.len() + 2;
+        let mut decoder = partially_consumed_chunked(max);
+        {
+            let buf = decoder
+                .mut_buf(20)
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+            assert_eq!(
+                buf.len(),
+                20,
+                "mut_buf が要求した長さのスライスを返すはず (実装バグ)"
+            );
+        }
+        match decoder.mut_buf(100) {
+            Err(Error::BufferOverflow { size, limit }) => {
+                assert_eq!(
+                    size,
+                    17 + 100,
+                    "size は pending 破棄後の未消費データ長 + len のはず (実装バグ)"
+                );
+                assert_eq!(limit, max, "limit は max_buffer_size のはず (実装バグ)");
+            }
+            other => panic!("BufferOverflow を期待したが {other:?} だった (実装バグ)"),
+        }
+        assert_eq!(
+            decoder.remaining().len(),
+            17,
+            "BufferOverflow 後も未消費データは保持されるはず (実装バグ)"
         );
     }
 }
