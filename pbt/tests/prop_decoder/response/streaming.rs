@@ -313,7 +313,8 @@ fn prop_streaming_decode_response() -> noprop::TestResult {
             .feed(data.as_bytes())
             .expect("レスポンスのデコードは成功するはず (実装バグ)");
         // RFC 9110 Section 8.6: 1xx / 204 に Content-Length を送ってはならない。
-        // RFC 9112 Section 6.3 item 1: 304 はボディなしだが Content-Length は許可される。
+        // 304 は Content-Length を保持できる (RFC 9110 Section 8.6) が、
+        // ボディは持たない (RFC 9112 Section 6.3 item 1)。
         if (100..200).contains(&status_code) || status_code == 204 {
             no_body_seen.set(no_body_seen.get() + 1);
             match decoder.decode_headers() {

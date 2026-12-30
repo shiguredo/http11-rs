@@ -32,24 +32,6 @@ fn assert_invalid_data_message<T>(result: Result<T, Error>, expected: &str, labe
     }
 }
 
-/// 204 No Content で Transfer-Encoding があるとエラー
-///
-/// RFC 9112 Section 6.1: 1xx / 204 に Transfer-Encoding を送ってはならない。
-#[test]
-fn test_204_rejects_transfer_encoding() {
-    let mut decoder = ResponseDecoder::new();
-    let response = "HTTP/1.1 204 No Content\r\nTransfer-Encoding: gzip\r\n\r\n";
-    decoder
-        .feed(response.as_bytes())
-        .expect("ボディのデコードは成功するはず (実装バグ)");
-
-    assert_invalid_data_message(
-        decoder.decode_headers(),
-        "Transfer-Encoding not allowed for 204 response (RFC 9112 Section 6.1)",
-        "204 + Transfer-Encoding",
-    );
-}
-
 /// 304 Not Modified で構文上有効な Transfer-Encoding は受理される
 ///
 /// RFC 9112 Section 6.1: 304 では GET に適用されたであろう転送コーディングを
@@ -108,23 +90,30 @@ fn test_head_rejects_mismatched_content_length() {
     );
 }
 
-/// 204 で Transfer-Encoding と Content-Length の両方があればエラー
+/// 1xx / 204 で Transfer-Encoding と Content-Length の両方があればエラー
 ///
 /// RFC 9112 Section 6.1 の Transfer-Encoding 禁止を Content-Length 禁止より先に返す。
 #[test]
-fn test_204_rejects_transfer_encoding_and_content_length() {
-    let mut decoder = ResponseDecoder::new();
-    let response =
-        "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\nContent-Length: 100\r\n\r\n";
-    decoder
-        .feed(response.as_bytes())
-        .expect("ボディのデコードは成功するはず (実装バグ)");
+fn test_1xx_204_rejects_transfer_encoding_and_content_length() {
+    for (status, reason) in [
+        (100, "Continue"),
+        (101, "Switching Protocols"),
+        (204, "No Content"),
+    ] {
+        let mut decoder = ResponseDecoder::new();
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nTransfer-Encoding: chunked\r\nContent-Length: 100\r\n\r\n"
+        );
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
 
-    assert_invalid_data_message(
-        decoder.decode_headers(),
-        "Transfer-Encoding not allowed for 204 response (RFC 9112 Section 6.1)",
-        "204 + Transfer-Encoding + Content-Length",
-    );
+        assert_invalid_data_message(
+            decoder.decode_headers(),
+            &format!("Transfer-Encoding not allowed for {status} response (RFC 9112 Section 6.1)"),
+            &format!("{status} + Transfer-Encoding + Content-Length"),
+        );
+    }
 }
 
 /// 1xx / 204 に Content-Length があるとエラー
@@ -165,7 +154,14 @@ fn test_1xx_204_reject_transfer_encoding() {
         (101, "Switching Protocols"),
         (204, "No Content"),
     ] {
-        for value in ["gzip", "chunked", ""] {
+        for value in [
+            "gzip",
+            "chunked",
+            "",
+            "bad/token",
+            "chunked, chunked",
+            "chunked; q=1",
+        ] {
             let mut decoder = ResponseDecoder::new();
             let response =
                 format!("HTTP/1.1 {status} {reason}\r\nTransfer-Encoding: {value}\r\n\r\n");
@@ -190,18 +186,37 @@ fn test_1xx_204_reject_transfer_encoding() {
 #[test]
 fn test_head_with_1xx_204_rejects_forbidden_headers() {
     for status in [100u16, 204] {
-        let mut decoder = ResponseDecoder::new();
-        decoder.set_request_method("HEAD");
-        let response = format!("HTTP/1.1 {status} OK\r\nContent-Length: 5\r\n\r\n");
-        decoder
-            .feed(response.as_bytes())
-            .expect("ボディのデコードは成功するはず (実装バグ)");
+        for (header, expected) in [
+            (
+                "Content-Length: 5\r\n",
+                format!("Content-Length not allowed for {status} response (RFC 9110 Section 8.6)"),
+            ),
+            (
+                "Transfer-Encoding: chunked\r\n",
+                format!(
+                    "Transfer-Encoding not allowed for {status} response (RFC 9112 Section 6.1)"
+                ),
+            ),
+            (
+                "Transfer-Encoding: bad/token\r\n",
+                format!(
+                    "Transfer-Encoding not allowed for {status} response (RFC 9112 Section 6.1)"
+                ),
+            ),
+        ] {
+            let mut decoder = ResponseDecoder::new();
+            decoder.set_request_method("HEAD");
+            let response = format!("HTTP/1.1 {status} OK\r\n{header}\r\n");
+            decoder
+                .feed(response.as_bytes())
+                .expect("ボディのデコードは成功するはず (実装バグ)");
 
-        assert_invalid_data_message(
-            decoder.decode_headers(),
-            &format!("Content-Length not allowed for {status} response (RFC 9110 Section 8.6)"),
-            &format!("HEAD + {status} + Content-Length"),
-        );
+            assert_invalid_data_message(
+                decoder.decode_headers(),
+                &expected,
+                &format!("HEAD + {status} + {header:?}"),
+            );
+        }
     }
 }
 
@@ -236,20 +251,31 @@ fn test_304_head_reject_mismatched_content_length_list() {
         ("304", None, 304, "Not Modified"),
         ("HEAD", Some("HEAD"), 200, "OK"),
     ] {
-        let mut decoder = ResponseDecoder::new();
-        if let Some(method) = method {
-            decoder.set_request_method(method);
-        }
-        let response = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 5, 10\r\n\r\n");
-        decoder
-            .feed(response.as_bytes())
-            .expect("ボディのデコードは成功するはず (実装バグ)");
+        for (headers, expected) in [
+            (
+                "Content-Length: 5, 10\r\n",
+                "invalid Content-Length: mismatched values in list",
+            ),
+            (
+                "Content-Length: 5\r\nContent-Length: 10\r\n",
+                "invalid Content-Length: mismatched values",
+            ),
+        ] {
+            let mut decoder = ResponseDecoder::new();
+            if let Some(method) = method {
+                decoder.set_request_method(method);
+            }
+            let response = format!("HTTP/1.1 {status} {reason}\r\n{headers}\r\n");
+            decoder
+                .feed(response.as_bytes())
+                .expect("ボディのデコードは成功するはず (実装バグ)");
 
-        assert_invalid_data_message(
-            decoder.decode_headers(),
-            "invalid Content-Length: mismatched values in list",
-            &format!("{label} + Content-Length: 5, 10"),
-        );
+            assert_invalid_data_message(
+                decoder.decode_headers(),
+                expected,
+                &format!("{label} + {headers:?}"),
+            );
+        }
     }
 }
 
@@ -401,6 +427,64 @@ fn test_1xx_204_without_forbidden_headers_is_none() {
             result.1,
             BodyKind::None,
             "{status}: BodyKind::None になるはず"
+        );
+    }
+}
+
+/// HTTP/1.0 と RTSP/1.0 の 1xx / 204 でも Content-Length は拒否される
+///
+/// RFC 9110 Section 8.6 の禁止は HTTP/1.1 に限定されない。本ライブラリは
+/// エンコーダーと対称に version を問わず拒否する。
+#[test]
+fn test_non_http11_1xx_204_rejects_content_length() {
+    for version in ["HTTP/1.0", "RTSP/1.0"] {
+        for (status, reason) in [(100, "Continue"), (204, "No Content")] {
+            let mut decoder = ResponseDecoder::new();
+            let response = format!("{version} {status} {reason}\r\nContent-Length: 5\r\n\r\n");
+            decoder
+                .feed(response.as_bytes())
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+
+            assert_invalid_data_message(
+                decoder.decode_headers(),
+                &format!("Content-Length not allowed for {status} response (RFC 9110 Section 8.6)"),
+                &format!("{version} + {status} + Content-Length"),
+            );
+        }
+    }
+}
+
+/// HEAD 応答と 304 では Content-Length に max_body_size を適用しない
+///
+/// ボディを持たないため、Content-Length が max_body_size を超えても
+/// BodyKind::None を返す。
+#[test]
+fn test_304_head_do_not_apply_max_body_size() {
+    let limits = DecoderLimits {
+        max_body_size: 5,
+        ..DecoderLimits::default()
+    };
+    for (label, method, status, reason) in [
+        ("304", None, 304, "Not Modified"),
+        ("HEAD", Some("HEAD"), 200, "OK"),
+    ] {
+        let mut decoder = ResponseDecoder::with_limits(limits.clone());
+        if let Some(method) = method {
+            decoder.set_request_method(method);
+        }
+        let response = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 100\r\n\r\n");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+
+        let result = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            result.1,
+            BodyKind::None,
+            "{label}: max_body_size に関係なく BodyKind::None になるはず"
         );
     }
 }

@@ -556,19 +556,28 @@ impl<D: Decompressor> ResponseDecoder<D> {
     /// RFC 9112 Section 6.3 item 1 は HEAD 応答、1xx、204、304 のメッセージボディ長を
     /// ヘッダー終了時点で 0 とするが、これはフレーミングヘッダーの妥当性検証を免除
     /// しない。1xx / 204 は Content-Length と Transfer-Encoding の送信自体が
-    /// RFC 9110 Section 8.6 と RFC 9112 Section 6.1 で禁止されているため、存在する
-    /// 時点でエラーにする。1xx / 204 以外の HEAD 応答と 304 は、RFC 9112 Section 6.3
-    /// item 3 と item 5 に従い、Transfer-Encoding の構文、Content-Length の ABNF、
-    /// 値の異なる重複 Content-Length、Transfer-Encoding と Content-Length の共存を
-    /// 検証する。検証結果のボディ種別は使わない。HEAD 応答と 304 の Content-Length が
-    /// 仮想的な 200 応答の表現長と一致するかは検証できないため確認しない。
+    /// RFC 9110 Section 8.6 と RFC 9112 Section 6.1 で禁止されている。本ライブラリは
+    /// 受信側でもエンコーダーと対称に、version を問わず、禁止ヘッダーの行が存在する
+    /// 時点でエラーにする。禁止ヘッダーの存在チェックは構文検証より先に行い、両方が
+    /// 存在する場合は Transfer-Encoding のエラーを先に返す。
+    ///
+    /// 1xx / 204 以外の HEAD 応答と 304 は Transfer-Encoding と Content-Length の
+    /// 存在を許可する (RFC 9112 Section 6.1 / RFC 9110 Section 8.6)。Transfer-Encoding
+    /// の構文は RFC 9112 Section 7.1、Content-Length の ABNF と値の異なる重複は
+    /// RFC 9110 Section 8.6 と RFC 9112 Section 6.3 item 5、Transfer-Encoding と
+    /// Content-Length の共存は RFC 9112 Section 6.3 item 3 に従って検証する。検証結果の
+    /// ボディ種別は使わない。HEAD 応答の Content-Length が同じリクエストを GET にした
+    /// 場合の表現長と一致するか、304 の Content-Length が仮想的な 200 応答の表現長と
+    /// 一致するかは検証できないため確認しない。
     ///
     /// 本実装は本リリース時点の RFC 9110 Section 8.6 と RFC 9112 Section 6.1 / 6.3 に
     /// 基づく。将来の RFC 改訂や erratum で規則が変更される可能性がある。
     fn validate_bodyless_framing_headers(&self, status_code: u16) -> Result<(), Error> {
         // 1xx と 204 は Content-Length / Transfer-Encoding の送信が禁止されている
-        // (RFC 9110 Section 8.6 / RFC 9112 Section 6.1)。値の妥当性に関係なく、
-        // ヘッダー行が存在する時点で拒否する。HEAD リクエストへの応答でも同じ。
+        // (RFC 9110 Section 8.6 / RFC 9112 Section 6.1)。本ライブラリは受信側でも
+        // エンコーダーと対称に、version を問わず、値の妥当性に関係なくヘッダー行が
+        // 存在する時点で拒否する。HEAD リクエストへの応答でも同じ。存在チェックを
+        // 構文検証より先に行い、両方ある場合は Transfer-Encoding を先に返す。
         let is_1xx_or_204 = (100..200).contains(&status_code) || status_code == 204;
         if is_1xx_or_204 {
             if has_transfer_encoding_header(&self.headers) {

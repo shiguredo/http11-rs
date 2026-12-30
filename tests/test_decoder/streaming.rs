@@ -284,37 +284,52 @@ fn test_connect_non_2xx_normal_body() {
         );
         assert!(!decoder.is_tunnel());
     }
+}
 
-    // CONNECT + 1xx はトンネルにならないが、1xx の Content-Length 禁止
-    // (RFC 9110 Section 8.6) によりエラーになる。
+/// CONNECT + 1xx はトンネルにならず、禁止ヘッダーはエラーになる
+///
+/// 1xx は 2xx ではないためトンネルにしない。1xx の Content-Length
+/// (RFC 9110 Section 8.6) と Transfer-Encoding (RFC 9112 Section 6.1) は拒否する。
+#[test]
+fn test_connect_1xx_rejects_forbidden_headers() {
     for status in [100, 101] {
-        let mut decoder = ResponseDecoder::new();
-        decoder.set_request_method("CONNECT");
-        let response = format!("HTTP/1.1 {} Error\r\nContent-Length: 5\r\n\r\n", status);
-        decoder
-            .feed(response.as_bytes())
-            .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+        for (header, expected) in [
+            (
+                "Content-Length: 5\r\n",
+                format!("Content-Length not allowed for {status} response (RFC 9110 Section 8.6)"),
+            ),
+            (
+                "Transfer-Encoding: gzip\r\n",
+                format!(
+                    "Transfer-Encoding not allowed for {status} response (RFC 9112 Section 6.1)"
+                ),
+            ),
+        ] {
+            let mut decoder = ResponseDecoder::new();
+            decoder.set_request_method("CONNECT");
+            let response = format!("HTTP/1.1 {status} Error\r\n{header}\r\n");
+            decoder
+                .feed(response.as_bytes())
+                .expect("ストリーミングのデコードは成功するはず (実装バグ)");
 
-        let err = decoder
-            .decode_headers()
-            .expect_err("CONNECT + 1xx + Content-Length はエラーになるはず (実装バグ)");
-        match err {
-            Error::InvalidData(message) => {
-                assert_eq!(
-                    message,
-                    format!(
-                        "Content-Length not allowed for {status} response (RFC 9110 Section 8.6)"
-                    ),
-                    "CONNECT + {status} + Content-Length のエラーメッセージが異なる"
-                );
+            let err = decoder
+                .decode_headers()
+                .expect_err("CONNECT + 1xx + 禁止ヘッダーはエラーになるはず (実装バグ)");
+            match err {
+                Error::InvalidData(message) => {
+                    assert_eq!(
+                        message, expected,
+                        "CONNECT + {status} + {header:?} のエラーメッセージが異なる"
+                    );
+                }
+                other => {
+                    panic!(
+                        "CONNECT + {status} + {header:?}: InvalidData を期待したが {other:?} だった"
+                    );
+                }
             }
-            other => {
-                panic!(
-                    "CONNECT + {status} + Content-Length: InvalidData を期待したが {other:?} だった"
-                );
-            }
+            assert!(!decoder.is_tunnel());
         }
-        assert!(!decoder.is_tunnel());
     }
 }
 

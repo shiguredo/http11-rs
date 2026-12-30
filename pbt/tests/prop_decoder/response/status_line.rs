@@ -158,8 +158,8 @@ fn prop_head_response_with_transfer_encoding() -> noprop::TestResult {
 
     runner.run(256, |ctx| {
         // HEAD レスポンスは Transfer-Encoding の存在を許可する
-        // (RFC 9112 Section 6.1)。204 は Transfer-Encoding を禁止するため、
-        // 204 を除いたステータスを使う。
+        // (RFC 9112 Section 6.1)。204 は Transfer-Encoding を禁止するため
+        // (HEAD + 204 + TE も拒否される)、204 は 205 に置き換える。
         let mut status_code = noprop::sample_usize_in(ctx, 200..400) as u16;
         if status_code == 204 {
             status_code = 205;
