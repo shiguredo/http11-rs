@@ -258,7 +258,7 @@ fn test_connect_204_tunnel() {
 /// indicates that the tunnel has not yet been formed."
 #[test]
 fn test_connect_non_2xx_normal_body() {
-    for status in [100, 101, 301, 400, 401, 403, 404, 500, 502, 503] {
+    for status in [301, 400, 401, 403, 404, 500, 502, 503] {
         let mut decoder = ResponseDecoder::new();
         decoder.set_request_method("CONNECT");
 
@@ -282,6 +282,38 @@ fn test_connect_non_2xx_normal_body() {
             "CONNECT {} 応答は Tunnel 以外を期待",
             status
         );
+        assert!(!decoder.is_tunnel());
+    }
+
+    // CONNECT + 1xx はトンネルにならないが、1xx の Content-Length 禁止
+    // (RFC 9110 Section 8.6) によりエラーになる。
+    for status in [100, 101] {
+        let mut decoder = ResponseDecoder::new();
+        decoder.set_request_method("CONNECT");
+        let response = format!("HTTP/1.1 {} Error\r\nContent-Length: 5\r\n\r\n", status);
+        decoder
+            .feed(response.as_bytes())
+            .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+
+        let err = decoder
+            .decode_headers()
+            .expect_err("CONNECT + 1xx + Content-Length はエラーになるはず (実装バグ)");
+        match err {
+            Error::InvalidData(message) => {
+                assert_eq!(
+                    message,
+                    format!(
+                        "Content-Length not allowed for {status} response (RFC 9110 Section 8.6)"
+                    ),
+                    "CONNECT + {status} + Content-Length のエラーメッセージが異なる"
+                );
+            }
+            other => {
+                panic!(
+                    "CONNECT + {status} + Content-Length: InvalidData を期待したが {other:?} だった"
+                );
+            }
+        }
         assert!(!decoder.is_tunnel());
     }
 }

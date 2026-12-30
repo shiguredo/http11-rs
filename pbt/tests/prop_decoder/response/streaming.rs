@@ -3,7 +3,7 @@
 //! Keep-Alive / パイプライン / close-delimited ストリーミング / mark_eof / reset /
 //! `feed` と `mut_buf` + `advance_buf` の等価性などを対象にする。
 
-use shiguredo_http11::{BodyKind, BodyProgress, HttpHead, Response, ResponseDecoder};
+use shiguredo_http11::{BodyKind, BodyProgress, Error, HttpHead, Response, ResponseDecoder};
 
 use crate::{body, status_code};
 
@@ -312,26 +312,52 @@ fn prop_streaming_decode_response() -> noprop::TestResult {
         decoder
             .feed(data.as_bytes())
             .expect("レスポンスのデコードは成功するはず (実装バグ)");
-        let (head, body_kind) = decoder
-            .decode_headers()
-            .expect("結果は存在するはず (実装バグ)")
-            .expect("レスポンスのデコードは成功するはず (実装バグ)");
-        assert_eq!(head.status_code(), status_code);
-        // RFC 9112 Section 6.3: 1xx, 204, 304 はボディなし
-        if (100..200).contains(&status_code) || status_code == 204 || status_code == 304 {
-            // 1xx/204/304 側の分岐が一度も実行されないと BodyKind::None の検証が空振りする
+        // RFC 9110 Section 8.6: 1xx / 204 に Content-Length を送ってはならない。
+        // RFC 9112 Section 6.3 item 1: 304 はボディなしだが Content-Length は許可される。
+        if (100..200).contains(&status_code) || status_code == 204 {
             no_body_seen.set(no_body_seen.get() + 1);
+            match decoder.decode_headers() {
+                Err(Error::InvalidData(message)) => {
+                    assert_eq!(
+                        message,
+                        format!(
+                            "Content-Length not allowed for {} response (RFC 9110 Section 8.6)",
+                            status_code
+                        ),
+                        "1xx / 204 の Content-Length エラーメッセージが異なる"
+                    );
+                }
+                other => {
+                    panic!(
+                        "{} + Content-Length: InvalidData を期待したが {other:?} だった",
+                        status_code
+                    );
+                }
+            }
+        } else if status_code == 304 {
+            no_body_seen.set(no_body_seen.get() + 1);
+            let (head, body_kind) = decoder
+                .decode_headers()
+                .expect("結果は存在するはず (実装バグ)")
+                .expect("レスポンスのデコードは成功するはず (実装バグ)");
+            assert_eq!(head.status_code(), status_code);
             assert_eq!(body_kind, BodyKind::None);
         } else {
             body_seen.set(body_seen.get() + 1);
+            let (head, body_kind) = decoder
+                .decode_headers()
+                .expect("結果は存在するはず (実装バグ)")
+                .expect("レスポンスのデコードは成功するはず (実装バグ)");
+            assert_eq!(head.status_code(), status_code);
             assert_eq!(body_kind, BodyKind::ContentLength(body_len as u64));
         }
         Ok(())
     })?;
 
-    // p 推定値: status_code() は全 82 値のうち 1xx/204/304 が 4 値なので
-    // ボディなし側の確率は 4/82 ≈ 0.049。256 ケースでの miss 確率は
-    // (1 - 4/82)^256 ≈ 3e-6。
+    // p 推定値: status_code() は 5 レンジを等確率で選ぶため、bodyless (1xx / 204 / 304) の
+    // 確率は 1/5 + 1/35 + 1/45 = 79/315 ≈ 0.251。256 ケースでの miss 確率は
+    // (1 - 79/315)^256 ≈ 8e-33 で、no_body_seen は 1xx / 204 / 304 の全 bodyless
+    // ケースを数える。
     assert!(
         no_body_seen.get() > 0,
         "1xx/204/304 (ボディなし) 側が一度も検証されなかった\n{runner}"
@@ -422,6 +448,8 @@ fn prop_response_decode_headers_multiple_no_body_messages() -> noprop::TestResul
         let mut decoder = ResponseDecoder::new();
         for i in 0..count {
             let status = base_status + i as u16;
+            // 204 は Content-Length を禁止するため (RFC 9110 Section 8.6)、205 に置き換える。
+            let status = if status == 204 { 205 } else { status };
             let data = format!("HTTP/1.1 {} OK\r\nContent-Length: 0\r\n\r\n", status);
             decoder
                 .feed(data.as_bytes())
@@ -429,11 +457,13 @@ fn prop_response_decode_headers_multiple_no_body_messages() -> noprop::TestResul
         }
 
         for i in 0..count {
+            let status = base_status + i as u16;
+            let status = if status == 204 { 205 } else { status };
             let (head, _) = decoder
                 .decode_headers()
                 .expect("結果は存在するはず (実装バグ)")
                 .expect("レスポンスのデコードは成功するはず (実装バグ)");
-            assert_eq!(head.status_code(), base_status + i as u16);
+            assert_eq!(head.status_code(), status);
         }
 
         // 次のメッセージがなければ Ok(None)
