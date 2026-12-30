@@ -8,7 +8,7 @@
 use shiguredo_http11::compression::{
     CompressionError, CompressionStatus, Decompressor, NoCompression,
 };
-use shiguredo_http11::{BodyKind, Error, HttpHead, RequestDecoder, ResponseDecoder};
+use shiguredo_http11::{BodyKind, BodyProgress, Error, HttpHead, RequestDecoder, ResponseDecoder};
 
 // ========================================
 // Keep-Alive 接続での Decompressor リセット検証
@@ -813,4 +813,75 @@ fn test_response_decode_preserves_request_method_after_1xx() {
         None,
         "HEAD の最終応答はボディなしとして扱うはず"
     );
+}
+
+// ========================================
+// chunked 完了後のパイプライン処理 (streaming API)
+// ========================================
+
+/// chunked レスポンスの完了後に streaming API で次のレスポンスのヘッダーを読める
+#[test]
+fn test_chunked_response_streaming_pipeline_next_headers() {
+    let mut decoder = ResponseDecoder::new();
+    let data = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n\
+                 HTTP/1.1 201 Created\r\nContent-Length: 5\r\n\r\nworld";
+    decoder
+        .feed(data)
+        .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+    let (head1, kind1) = decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+    assert_eq!(head1.status_code(), 200);
+    assert!(
+        matches!(kind1, BodyKind::Chunked),
+        "chunked として判定されるはず (実装バグ)"
+    );
+
+    // 1 件目の chunked ボディを最後まで消費する
+    loop {
+        if let Some(data) = decoder.peek_body() {
+            let len = data.len();
+            let progress = decoder
+                .consume_body(len)
+                .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+            if matches!(progress, BodyProgress::Complete { .. }) {
+                break;
+            }
+            continue;
+        }
+        match decoder
+            .progress()
+            .expect("ストリーミングのデコードは成功するはず (実装バグ)")
+        {
+            BodyProgress::Complete { .. } => break,
+            BodyProgress::Advanced => continue,
+            BodyProgress::NeedData => panic!("追加データが必要になった (実装バグ)"),
+        }
+    }
+
+    // Complete 分岐で前詰めされ、次のレスポンスが buf[0] から始まる
+    let (head2, kind2) = decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ストリーミングのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        head2.status_code(),
+        201,
+        "次のレスポンスのヘッダーが読めるはず (実装バグ)"
+    );
+    assert!(
+        matches!(kind2, BodyKind::ContentLength(5)),
+        "次のレスポンスは Content-Length: 5 として判定されるはず (実装バグ)"
+    );
+    let body = decoder
+        .peek_body()
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        body, b"world",
+        "次のレスポンスのボディが一致しない (実装バグ)"
+    );
+    decoder
+        .consume_body(5)
+        .expect("ボディのデコードは成功するはず (実装バグ)");
 }

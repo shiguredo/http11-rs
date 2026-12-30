@@ -1847,3 +1847,230 @@ fn test_chunk_size_error_display_overflow_keeps_hex_digits() {
         "16 進数字はそのまま表示されるはず (実装バグ)"
     );
 }
+
+// ========================================
+// ボディ消費位置 (buf_offset) の回帰テスト
+// ========================================
+
+/// ストリーミング API でボディをすべて読み切り、ボディを返す
+fn read_response_body_streaming(decoder: &mut ResponseDecoder) -> Vec<u8> {
+    let mut body = Vec::new();
+    loop {
+        if let Some(data) = decoder.peek_body() {
+            body.extend_from_slice(data);
+            let len = data.len();
+            let progress = decoder
+                .consume_body(len)
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+            if matches!(progress, BodyProgress::Complete { .. }) {
+                break;
+            }
+            continue;
+        }
+        match decoder
+            .progress()
+            .expect("ボディのデコードは成功するはず (実装バグ)")
+        {
+            BodyProgress::Complete { .. } => break,
+            BodyProgress::Advanced => continue,
+            BodyProgress::NeedData => {
+                panic!("追加データが必要になった (実装バグ)")
+            }
+        }
+    }
+    body
+}
+
+/// 1 バイトのチャンクを多数含む chunked ボディを一括 feed して消費できる
+#[test]
+fn test_chunked_many_one_byte_chunks_are_consumed() {
+    let chunk_count = 1000usize;
+    let mut response = Vec::new();
+    response.extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    for _ in 0..chunk_count {
+        response.extend_from_slice(b"1\r\nx\r\n");
+    }
+    response.extend_from_slice(b"0\r\n\r\n");
+
+    let mut decoder = ResponseDecoder::new();
+    decoder
+        .feed(&response)
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    let body = read_response_body_streaming(&mut decoder);
+    assert_eq!(
+        body,
+        vec![b'x'; chunk_count],
+        "1 バイトチャンクを多数含むボディが一致しない (実装バグ)"
+    );
+}
+
+/// Content-Length ボディを小分けに消費しても内容が一致する
+#[test]
+fn test_content_length_small_consumption_keeps_body() {
+    let body_data = vec![b'a'; 1024];
+    let mut decoder = ResponseDecoder::new();
+    decoder
+        .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .feed(&body_data)
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+
+    let mut body = Vec::new();
+    loop {
+        if let Some(data) = decoder.peek_body() {
+            let len = data.len().min(7);
+            body.extend_from_slice(&data[..len]);
+            let progress = decoder
+                .consume_body(len)
+                .expect("ボディのデコードは成功するはず (実装バグ)");
+            if matches!(progress, BodyProgress::Complete { .. }) {
+                break;
+            }
+            continue;
+        }
+        match decoder
+            .progress()
+            .expect("ボディのデコードは成功するはず (実装バグ)")
+        {
+            BodyProgress::Complete { .. } => break,
+            BodyProgress::Advanced => continue,
+            BodyProgress::NeedData => panic!("追加データが必要になった (実装バグ)"),
+        }
+    }
+    assert_eq!(
+        body, body_data,
+        "小分けに消費した Content-Length ボディが一致しない (実装バグ)"
+    );
+}
+
+/// close-delimited ボディを小分けに消費しても内容が一致する
+#[test]
+fn test_close_delimited_small_consumption_keeps_body() {
+    let body_data = vec![b'c'; 64];
+    let mut decoder = ResponseDecoder::new();
+    decoder
+        .feed(b"HTTP/1.1 200 OK\r\n\r\n")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .feed(&body_data)
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+
+    let mut body = Vec::new();
+    while body.len() < body_data.len() {
+        let data = decoder
+            .peek_body()
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let len = data.len().min(5);
+        body.extend_from_slice(&data[..len]);
+        let progress = decoder
+            .consume_body(len)
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            progress,
+            BodyProgress::Advanced,
+            "close-delimited は EOF 通知まで Advanced を返すはず (実装バグ)"
+        );
+    }
+    assert_eq!(
+        body, body_data,
+        "小分けに消費した close-delimited ボディが一致しない (実装バグ)"
+    );
+
+    decoder.mark_eof();
+    let progress = decoder
+        .progress()
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        progress,
+        BodyProgress::Complete {
+            trailers: Vec::new()
+        },
+        "EOF 通知後は Complete になるはず (実装バグ)"
+    );
+}
+
+/// chunked ボディとトレーラーを 1 バイトずつ feed しても正しくデコードできる
+#[test]
+fn test_chunked_fragmented_feed_with_trailers() {
+    let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n\
+                     5\r\nhello\r\n5\r\nworld\r\n0\r\nX-Checksum: abc\r\n\r\n";
+    let mut decoder = ResponseDecoder::new();
+    let mut headers_decoded = false;
+    let mut body = Vec::new();
+    let mut complete = false;
+
+    for byte in response {
+        decoder
+            .feed(core::slice::from_ref(byte))
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        if !headers_decoded {
+            if let Some((head, _)) = decoder
+                .decode_headers()
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+            {
+                assert!(head.is_chunked(), "chunked として判定されるはず (実装バグ)");
+                headers_decoded = true;
+            } else {
+                continue;
+            }
+        }
+        loop {
+            if let Some(data) = decoder.peek_body() {
+                body.extend_from_slice(data);
+                let len = data.len();
+                let progress = decoder
+                    .consume_body(len)
+                    .expect("ボディのデコードは成功するはず (実装バグ)");
+                if matches!(progress, BodyProgress::Complete { .. }) {
+                    complete = true;
+                    break;
+                }
+                continue;
+            }
+            match decoder
+                .progress()
+                .expect("ボディのデコードは成功するはず (実装バグ)")
+            {
+                BodyProgress::Complete { trailers } => {
+                    assert_eq!(
+                        trailers.len(),
+                        1,
+                        "トレーラーが 1 件取得できるはず (実装バグ)"
+                    );
+                    assert_eq!(
+                        trailers[0].0, "X-Checksum",
+                        "トレーラー名が一致しない (実装バグ)"
+                    );
+                    assert_eq!(trailers[0].1, "abc", "トレーラー値が一致しない (実装バグ)");
+                    complete = true;
+                    break;
+                }
+                BodyProgress::Advanced => continue,
+                BodyProgress::NeedData => break,
+            }
+        }
+        if complete {
+            break;
+        }
+    }
+
+    assert!(headers_decoded, "ヘッダーがデコードされるはず (実装バグ)");
+    assert!(complete, "ボディが完了するはず (実装バグ)");
+    assert_eq!(
+        body, b"helloworld",
+        "断片 feed した chunked ボディが一致しない (実装バグ)"
+    );
+}

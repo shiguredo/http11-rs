@@ -352,3 +352,124 @@ fn request_mut_buf_decodes_headers() {
     assert_eq!(request.method(), "POST");
     assert_eq!(request.body_bytes(), Some(b"hello".as_slice()));
 }
+
+/// chunked ボディの一部を消費した状態で remaining が未消費データだけを返す
+#[test]
+fn response_remaining_excludes_consumed_prefix() {
+    let mut decoder = ResponseDecoder::new();
+    decoder
+        .feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .progress()
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        decoder.peek_body(),
+        Some(&b"hello"[..]),
+        "チャンクデータが取得できるはず (実装バグ)"
+    );
+    decoder
+        .consume_body(2)
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        decoder.remaining(),
+        b"llo\r\n0\r\n\r\n",
+        "remaining は消費済みの先頭部分を含まないはず (実装バグ)"
+    );
+}
+
+/// chunked ボディの一部を消費した状態で take_remaining が未消費データだけを返す
+#[test]
+fn response_take_remaining_excludes_consumed_prefix() {
+    let mut decoder = ResponseDecoder::new();
+    decoder
+        .feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .progress()
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .consume_body(2)
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        decoder.take_remaining(),
+        b"llo\r\n0\r\n\r\n",
+        "take_remaining は消費済みの先頭部分を含まないはず (実装バグ)"
+    );
+    assert!(
+        decoder.remaining().is_empty(),
+        "take_remaining 後はバッファが空になるはず (実装バグ)"
+    );
+}
+
+/// RequestDecoder の take_remaining も未消費データだけを返す
+#[test]
+fn request_take_remaining_excludes_consumed_prefix() {
+    let mut decoder = RequestDecoder::new();
+    decoder
+        .feed(
+            b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        )
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .progress()
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .consume_body(2)
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        decoder.remaining(),
+        b"llo\r\n0\r\n\r\n",
+        "remaining は消費済みの先頭部分を含まないはず (実装バグ)"
+    );
+    assert_eq!(
+        decoder.take_remaining(),
+        b"llo\r\n0\r\n\r\n",
+        "take_remaining は消費済みの先頭部分を含まないはず (実装バグ)"
+    );
+    assert!(
+        decoder.remaining().is_empty(),
+        "take_remaining 後はバッファが空になるはず (実装バグ)"
+    );
+}
+
+/// available_buf は消費済みの先頭部分を残容量に含めない
+#[test]
+fn response_available_buf_excludes_consumed_prefix() {
+    let limits = DecoderLimits {
+        max_buffer_size: 80,
+        ..Default::default()
+    };
+    let mut decoder = ResponseDecoder::with_limits(limits);
+    decoder
+        .feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n14\r\n01234567890123456789")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .decode_headers()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .progress()
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    decoder
+        .consume_body(2)
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    // 未消費データは 18 バイトなので、残容量は 80 - 18 = 62 になる。
+    assert_eq!(
+        decoder.available_buf(),
+        62,
+        "available_buf は消費済みの先頭部分を残容量に含めないはず (実装バグ)"
+    );
+}
