@@ -1265,7 +1265,7 @@ fn test_multipart_leading_blank_line_before_other_header_is_rejected() {
 // 境界行の直後に空行が 1 つだけ続くパートは空のヘッダー部として拒否する
 //
 // 従来は Incomplete だったが、RFC 2046 Section 5.1.1 によりヘッダー部なしと解釈し、
-// RFC 7578 Section 4.2 の Content-Disposition MUST により MissingContentDisposition に
+// RFC 7578 Section 4.2 の Content-Disposition ヘッダーの MUST 要件により MissingContentDisposition に
 // する意図的な挙動変更である。
 #[test]
 fn test_multipart_empty_headers_with_single_crlf_is_rejected() {
@@ -1283,6 +1283,31 @@ fn test_multipart_empty_headers_with_single_crlf_is_rejected() {
             Err(MultipartError::MissingContentDisposition)
         ),
         "空のヘッダー部は MissingContentDisposition になるはず (実装バグ)"
+    );
+}
+
+// ヘッダー部が非空でボディが CRLF で始まるパートは正常に受理する
+#[test]
+fn test_multipart_body_starting_with_crlf_is_accepted() {
+    let body = b"--boundary\r\n\
+                 Content-Disposition: form-data; name=\"x\"\r\n\r\n\
+                 \r\nvalue\r\n--boundary--\r\n";
+
+    let mut parser =
+        MultipartParser::new("boundary").expect("マルチパートのパースは成功するはず (実装バグ)");
+    parser
+        .feed(body)
+        .expect("マルチパートのパースは成功するはず (実装バグ)");
+
+    let part = parser
+        .next_part()
+        .expect("マルチパートのパースは成功するはず (実装バグ)")
+        .expect("パートが取得できるはず (実装バグ)");
+    assert_eq!(part.name(), Some("x"));
+    assert_eq!(
+        part.body(),
+        b"\r\nvalue",
+        "ボディ先頭の CRLF が保持されるはず (実装バグ)"
     );
 }
 

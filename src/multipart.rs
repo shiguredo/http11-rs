@@ -446,6 +446,8 @@ impl MultipartParser {
     /// `header_search_start` から `\r\n\r\n` を探し、見つかった場合は検証済みの
     /// パートヘッダーとボディ開始位置を返す。見つからなかった場合は `Ok(None)` を
     /// 返し、`header_scan_offset` の更新は呼び出し側に任せる。
+    /// ただし、ヘッダー部の先頭が空行の場合は探索より前に
+    /// `MissingContentDisposition` を返す。
     ///
     /// `header_search_start` はヘッダー終端探索の再開位置であり、ヘッダー先頭では
     /// ない。ヘッダー部は `self.pos` から終端までをパースする。
@@ -461,12 +463,13 @@ impl MultipartParser {
         // RFC 2046 Section 5.1: boundary delimiter line の後、各パートは
         // ヘッダー部、空行、ボディからなる。Section 5.1.1: boundary delimiter は
         // 2 つの CRLF で終端する場合はヘッダー部がない。したがって
-        // self.buffer[self.pos..] が空行 (\r\n) で始まる場合はヘッダー部が空であり、
+        // `self.buffer[self.pos..]` が空行 (`\r\n`) で始まる場合はヘッダー部が空であり、
         // 後続の行をヘッダーとして解析してはならない。
-        // RFC 7578 Section 4.2 は各パートに Content-Disposition ヘッダーを MUST とするため、
-        // 空のヘッダー部は MissingContentDisposition で拒否する。
-        // この判定は \r\n\r\n 探索とヘッダー行のループより前に置き、
-        // header_scan_offset を進めない。
+        // RFC 2046 Section 5.1 自体は空のヘッダー部を許容するが、RFC 7578 Section 4.2 は
+        // 各パートが `Content-Disposition` ヘッダーを含むことを MUST とするため、
+        // 本パーサーは空のヘッダー部を `MissingContentDisposition` で拒否する。
+        // この判定は `\r\n\r\n` 探索とヘッダー行のループより前に置き、
+        // `header_scan_offset` を進めない。
         // 本実装は本リリース時点の RFC 2046 / RFC 7578 に基づく。将来の RFC 改訂や
         // erratum で規則が変わる可能性がある。
         if self.buffer[self.pos..].starts_with(b"\r\n") {
