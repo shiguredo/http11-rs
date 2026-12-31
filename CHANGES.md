@@ -56,6 +56,9 @@
   - `ProxyConfig` に `request_header_timeout` (既定 30 秒)、`request_body_timeout` (既定 300 秒)、`response_header_timeout` (既定 30 秒)、`response_body_timeout` (既定 300 秒)、`read_timeout` (既定 30 秒)、`write_timeout` (既定 30 秒) を追加する
   - 公開フィールド追加のため、構造体リテラルで構築している利用者は `..Default::default()` の追加が必要になる
   - @voluntas
+- [CHANGE] `Error` に `UnsupportedTransferCoding` を追加する
+  - 公開 enum への variant 追加のため、`Error` を網羅的にマッチしている利用者は新しい variant のハンドリングが必要になる
+  - @voluntas
 - [ADD] QUERY メソッド (RFC 10008) と Accept-Query ヘッダー (RFC 10008 Section 3 / RFC 9651 Structured Fields) のサポートを追加する
   - `Method::QUERY` 定数を追加する (safe, idempotent)
   - `accept_query::AcceptQuery` / `accept_query::MediaRangeItem` / `accept_query::AcceptQueryError` を追加する
@@ -223,6 +226,11 @@
   - すべての Content-Encoding ヘッダーを受信順に結合し、既存の `ContentEncoding::parse` で解析して適用順の逆に展開する
   - `identity` はスキップし、未知のコーディングはエラーにする。チェーンでは各段で保持する未消費データと各段の累積入力が 64 MiB、同時に保持するデータが 128 MiB、全体で受け入れる累積データが 128 MiB、非 identity のコーディング数が 16 を上限とする
   - zstd 展開器はストリーム終端後の非空入力をエラーにする
+  - @voluntas
+- [FIX] chunked 以外の Transfer-Encoding のリクエストを 400 と 501 で区別できるようにする
+  - HTTP/1.1 の非 CONNECT リクエストで、chunked が最終かつ他のコーディングを含む場合は `Error::UnsupportedTransferCoding`、chunked が最終でない場合は framing fault の `Error::InvalidData` を返す
+  - リクエストのエンコーダーも HTTP/1.1 の非 CONNECT リクエストで `InvalidHeaderValue` の value を同じ区別に合わせる
+  - CONNECT と HTTP/1.1 以外では新しい variant を返さず、有効な non-chunked コーディングは既存の unsupported coding エラーを維持する。混在入力では構文エラーが先に返る
   - @voluntas
 
 ### misc

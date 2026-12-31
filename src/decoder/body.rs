@@ -1422,6 +1422,22 @@ pub(crate) enum TransferEncodingResult {
     Other,
 }
 
+/// リクエストの Transfer-Encoding 分類
+///
+/// パーサーは構文エラーだけを `Error::InvalidData` として返し、HTTP version と
+/// メソッドに依存するエラーはこの分類を呼び出し側が公開 Error に変換する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestTransferEncoding {
+    /// 有効な transfer-coding がない (ヘッダーなし、または空・空要素だけ)
+    None,
+    /// chunked のみ (chunked フレーミング)
+    Chunked,
+    /// chunked が最終で、chunked 以外のコーディングを含む
+    UnsupportedCoding,
+    /// 有効なトークンがあり、chunked がないか最終でない framing fault
+    FramingFault,
+}
+
 /// Transfer-Encoding ヘッダーが存在するかどうかを判定する (空または空要素だけの値でも true)
 ///
 /// RFC 9112 Section 6.3 は Transfer-Encoding ヘッダーの有無を基準にフレーミングを
@@ -1441,24 +1457,33 @@ pub(crate) fn has_transfer_encoding_header(headers: &[(HeaderName, String)]) -> 
 
 /// Transfer-Encoding ヘッダーを解析 (リクエスト用)
 ///
-/// RFC 9112 Section 6.3 item 4: リクエストでは chunked 以外のエンコーディングを
-/// サーバーがサポートしているか不明なため、chunked のみ許可する
+/// RFC 9112 Section 6.1: transfer-coding は適用順に列挙され、chunked 以外の
+/// コーディングをリクエストに適用する場合は chunked を最終コーディングにしなければ
+/// ならない。RFC 9112 Section 6.3 item 4: chunked が最終エンコーディングでない
+/// リクエストはボディ長を決められないため framing fault とする。
 ///
-/// - chunked のみ → Ok(true)
-/// - chunked 以外がある → Err (RFC: 400 Bad Request)
-/// - Transfer-Encoding ヘッダーがない、または空または空要素だけの場合 → Ok(false)
+/// - 有効なトークンなし (ヘッダーなし、または空・空要素だけ) → Ok(None)
+/// - chunked のみ → Ok(Chunked)
+/// - chunked が最終で、chunked 以外のコーディングを含む → Ok(UnsupportedCoding)
+/// - chunked がないか最終でない → Ok(FramingFault)
+/// - token 不正、chunked のパラメータ、重複 chunked の構文エラー → Err(InvalidData)
 ///
-/// 空または空要素だけの場合はトークン解析としては chunked なしの Ok(false) を
+/// 空または空要素だけの場合はトークン解析としては有効なトークンなしの Ok(None) を
 /// 返す。RFC 9110 Section 5.6.1.2 の空リスト要素の無視はフィールド値の解析規則で
-/// あり、ヘッダー自体の存在を否定しない。ヘッダー自体の存在判定は decoder では
-/// `resolve_body_headers_for_request` が、encoder では `has_header` が行う。
+/// あり、ヘッダー自体の存在を否定しない。ヘッダー自体の存在判定と空 TE の framing
+/// fault は `resolve_body_headers_for_request` が、encoder では呼び出し側が行う。
+/// 分類をどの公開 Error に変換するかは呼び出し側が HTTP version とメソッドを見て
+/// 決める。
 ///
-/// 本実装は本リリース時点の RFC 9110 Section 5.6.1.2 に基づく。将来の RFC 改訂や
-/// erratum で規則が変更される可能性がある。
+/// 本実装は本リリース時点の RFC 9112 Section 6.1 / Section 6.3 item 4 と
+/// RFC 9110 Section 5.6.1.2 に基づく。将来の RFC 改訂や erratum で規則が変更される
+/// 可能性がある。
 pub(crate) fn parse_transfer_encoding_for_request(
     headers: &[(HeaderName, String)],
-) -> Result<bool, Error> {
+) -> Result<RequestTransferEncoding, Error> {
     let mut chunked_count = 0;
+    let mut coding_count = 0;
+    let mut last_coding_is_chunked = false;
 
     for (name, value) in headers {
         if name == "Transfer-Encoding" {
@@ -1492,17 +1517,23 @@ pub(crate) fn parse_transfer_encoding_for_request(
                             "invalid Transfer-Encoding: duplicate chunked".to_string(),
                         ));
                     }
-                } else {
-                    // リクエストでは chunked 以外のエンコーディングはサポートしない
-                    return Err(Error::InvalidData(
-                        "invalid Transfer-Encoding: unsupported coding".to_string(),
-                    ));
                 }
+                coding_count += 1;
+                last_coding_is_chunked = base_coding.eq_ignore_ascii_case("chunked");
             }
         }
     }
 
-    Ok(chunked_count == 1)
+    if coding_count == 0 {
+        return Ok(RequestTransferEncoding::None);
+    }
+    if !last_coding_is_chunked {
+        return Ok(RequestTransferEncoding::FramingFault);
+    }
+    if coding_count == 1 {
+        return Ok(RequestTransferEncoding::Chunked);
+    }
+    Ok(RequestTransferEncoding::UnsupportedCoding)
 }
 
 /// Transfer-Encoding ヘッダーを解析 (レスポンス用)
@@ -1638,22 +1669,39 @@ fn parse_content_length_value(input: &str) -> Result<u64, Error> {
 ///
 /// RFC 9112 Section 6.3:
 /// - Transfer-Encoding と Content-Length の両方がある場合はエラー
-/// - リクエストでは chunked 以外の Transfer-Encoding は拒否
-/// - Transfer-Encoding ヘッダーが存在して chunked が最終エンコーディングでない
-///   場合 (空または空要素だけの値を含む) はエラー (400 相当)。RFC 9112 Section 6.3
-///   item 4 は 400 応答と接続クローズを MUST とするため、接続クローズは呼び出し側の
-///   責務とする。
+/// - 空または空要素だけの Transfer-Encoding ヘッダーは、Content-Length と共存しなければ
+///   `invalid Transfer-Encoding: empty or no final chunked coding` のエラーになる
+/// - 有効なトークンがあり chunked が最終でない場合は framing fault (Section 6.3 item 4 の
+///   400 相当)、chunked が最終で他のコーディングを含む場合は未対応コーディング
+///   (Section 6.1 の 501 相当) の分類結果を返す。Error への変換は呼び出し側が HTTP
+///   version とメソッドを見て行う
+///
+/// 非空の Transfer-Encoding が未対応コーディングまたは framing fault の場合は、
+/// Content-Length の解析と TE+CL 共存チェックより前に分類結果を返す。空の
+/// Transfer-Encoding は Content-Length を解析したうえで共存エラー、なければ既存の
+/// 空 TE framing エラーにする。chunked と Transfer-Encoding なしは Content-Length を
+/// 解析したうえで共存エラーを判定する。`max_body_size` はこの関数では扱わない。
 ///
 /// RFC 9112 Section 6.1 は TE + CL のリクエストを拒否した場合も、応答後に接続を
-/// 閉じることを MUST とする。接続クローズは呼び出し側の責務とする。
+/// 閉じることを MUST とする。Section 6.3 item 4 も chunked が最終でないリクエストに
+/// 接続クローズを MUST とする。接続クローズは呼び出し側の責務とする。
 ///
 /// 本実装は本リリース時点の RFC 9112 Section 6.1 と Section 6.3 に基づく。将来の
 /// RFC 改訂や erratum でフレーミング規則が変更される可能性がある。
 pub(crate) fn resolve_body_headers_for_request(
     headers: &[(HeaderName, String)],
-) -> Result<(bool, Option<u64>), Error> {
+) -> Result<(RequestTransferEncoding, Option<u64>), Error> {
     let has_transfer_encoding = has_transfer_encoding_header(headers);
-    let transfer_encoding_chunked = parse_transfer_encoding_for_request(headers)?;
+    let transfer_encoding = parse_transfer_encoding_for_request(headers)?;
+
+    // 非空 TE の分類エラーは Content-Length の解析より先に返す。
+    if matches!(
+        transfer_encoding,
+        RequestTransferEncoding::UnsupportedCoding | RequestTransferEncoding::FramingFault
+    ) {
+        return Ok((transfer_encoding, None));
+    }
+
     let content_length = parse_content_length(headers)?;
 
     if has_transfer_encoding && content_length.is_some() {
@@ -1662,7 +1710,7 @@ pub(crate) fn resolve_body_headers_for_request(
         ));
     }
 
-    if has_transfer_encoding && !transfer_encoding_chunked {
+    if has_transfer_encoding && transfer_encoding == RequestTransferEncoding::None {
         // RFC 9112 Section 6.3 item 4: Transfer-Encoding ヘッダーが存在し、
         // chunked が最終エンコーディングでないリクエストはボディ長を決められない。
         // 空または空要素だけの Transfer-Encoding ヘッダーも「chunked が最終でない」
@@ -1672,7 +1720,7 @@ pub(crate) fn resolve_body_headers_for_request(
         ));
     }
 
-    Ok((transfer_encoding_chunked, content_length))
+    Ok((transfer_encoding, content_length))
 }
 
 /// レスポンス用: ボディヘッダー解決

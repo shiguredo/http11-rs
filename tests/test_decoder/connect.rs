@@ -229,12 +229,47 @@ fn test_connect_request_rejected_error_messages() {
         "invalid message: both Transfer-Encoding and Content-Length",
     );
     assert_connect_request_rejected_with_message(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding:\r\nContent-Length: 0\r\n\r\n",
+        "invalid message: both Transfer-Encoding and Content-Length",
+    );
+    assert_connect_request_rejected_with_message(
         "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 0, 3\r\n\r\n",
         "invalid Content-Length: mismatched values in list",
     );
     assert_connect_request_rejected_with_message(
         "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 0\r\nContent-Length: 3\r\n\r\n",
         "invalid Content-Length: mismatched values",
+    );
+}
+
+/// CONNECT の未対応コーディングは新しい variant を返さず既存の unsupported coding になる
+///
+/// HTTP/1.1 の非 CONNECT リクエストで追加する `Error::UnsupportedTransferCoding` は
+/// CONNECT には適用しない。gzip + Content-Length では unsupported coding が共存
+/// エラーより先に返り、混在入力では構文エラーが先に返る。
+#[test]
+fn test_connect_request_non_chunked_te_keeps_existing_error() {
+    for te_value in ["gzip, chunked", "chunked, gzip", "gzip"] {
+        let request = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: {te_value}\r\n\r\n"
+        );
+        assert_connect_request_rejected_with_message(
+            &request,
+            "invalid Transfer-Encoding: unsupported coding",
+        );
+    }
+
+    assert_connect_request_rejected_with_message(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\n",
+        "invalid Transfer-Encoding: unsupported coding",
+    );
+    assert_connect_request_rejected_with_message(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: gzip, bad/token\r\n\r\n",
+        "invalid Transfer-Encoding: not a valid token",
+    );
+    assert_connect_request_rejected_with_message(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: gzip, chunked; q=1\r\n\r\n",
+        "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)",
     );
 }
 

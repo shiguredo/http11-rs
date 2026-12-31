@@ -10,6 +10,23 @@ use crate::compression::CompressionError;
 pub enum Error {
     /// 不正なデータ
     InvalidData(String),
+    /// 未対応の Transfer-Encoding coding
+    ///
+    /// RFC 9112 Section 6.1: サーバーは理解できない transfer coding を受けた
+    /// リクエストメッセージに 501 (Not Implemented) を返すべき (SHOULD)。
+    /// 本実装は chunked 以外の transfer coding を展開しないため、HTTP/1.1 の
+    /// 非 CONNECT リクエストで chunked が最終コーディングかつ他のコーディングを
+    /// 含む場合にこのエラーを返す。
+    ///
+    /// このエラーはヘッダー段階で返り、ライブラリはリクエストボディを読み切らない。
+    /// 呼び出し側は 501 などの応答を返した後、RFC 9112 Section 9.3 に従って接続を
+    /// 再利用せずに閉じる責務を持つ。
+    ///
+    /// CONNECT リクエストと HTTP/1.1 以外のリクエストでは返さない。
+    ///
+    /// 本実装は本リリース時点の RFC 9112 Section 6.1 に基づく。将来の RFC 改訂や
+    /// erratum で規則が変更される可能性がある。
+    UnsupportedTransferCoding,
     /// バッファサイズ超過
     BufferOverflow {
         /// 必要なバッファサイズ (バイト)
@@ -60,6 +77,12 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::InvalidData(msg) => write!(f, "invalid data: {}", msg),
+            Error::UnsupportedTransferCoding => {
+                write!(
+                    f,
+                    "unsupported Transfer-Encoding coding (RFC 9112 Section 6.1)"
+                )
+            }
             Error::BufferOverflow { size, limit } => {
                 write!(f, "buffer overflow: {} > {}", size, limit)
             }
@@ -129,7 +152,8 @@ pub enum EncodeError {
     },
     /// 不正なヘッダー値
     ///
-    /// Transfer-Encoding の構文エラーや version 制約違反では、実際のヘッダー値ではなく
+    /// Transfer-Encoding の構文エラー、version 制約違反、未対応コーディング、
+    /// chunked が最終でないことによる framing fault では、実際のヘッダー値ではなく
     /// エラー理由の説明文を `value` に格納する。
     InvalidHeaderValue {
         /// 対象のヘッダー名

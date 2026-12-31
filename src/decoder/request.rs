@@ -25,8 +25,8 @@ use crate::validate::{
 };
 
 use super::body::{
-    BodyDecoder, BodyKind, BodyProgress, collect_declared_trailers, find_line_from,
-    has_transfer_encoding_header, parse_header_line, parse_request_target_form,
+    BodyDecoder, BodyKind, BodyProgress, RequestTransferEncoding, collect_declared_trailers,
+    find_line_from, has_transfer_encoding_header, parse_header_line, parse_request_target_form,
     resolve_body_headers_for_request, validate_request_target_for_method,
 };
 use super::buffer;
@@ -344,10 +344,20 @@ impl<D: Decompressor> RequestDecoder<D> {
     /// 本実装は本リリース時点の RFC 9110 Section 9.3.6 と RFC 9112 Section 6 / 6.1 /
     /// 6.3 に基づく。将来の RFC 改訂や erratum で規則が変更される可能性がある。
     fn validate_connect_request_framing(&self) -> Result<(), Error> {
-        let (_, content_length) = resolve_body_headers_for_request(&self.headers)?;
-        // Transfer-Encoding ヘッダーの有無で判定する。現在の
-        // resolve_body_headers_for_request は chunked 以外の Transfer-Encoding を
-        // エラーにするが、将来の受理範囲変更で CONNECT の TE がすり抜けないようにする。
+        let (te_result, content_length) = resolve_body_headers_for_request(&self.headers)?;
+        // CONNECT では未対応コーディングと chunked が最終でない framing fault を
+        // 既存の unsupported coding エラーに揃える。chunked 以外のコーディングを
+        // 新たに区別せず、既存の拒否挙動を維持する。
+        if matches!(
+            te_result,
+            RequestTransferEncoding::UnsupportedCoding | RequestTransferEncoding::FramingFault
+        ) {
+            return Err(Error::InvalidData(
+                "invalid Transfer-Encoding: unsupported coding".to_string(),
+            ));
+        }
+        // Transfer-Encoding ヘッダーの有無で判定する。将来の受理範囲変更で
+        // CONNECT の TE がすり抜けないようにする。
         if has_transfer_encoding_header(&self.headers)
             || content_length.is_some_and(|length| length != 0)
         {
@@ -358,6 +368,49 @@ impl<D: Decompressor> RequestDecoder<D> {
         Ok(())
     }
 
+    /// `resolve_body_headers_for_request` の分類を通常リクエスト用の Error に変換する
+    ///
+    /// HTTP/1.1 の非 CONNECT リクエストでは、chunked が最終で他のコーディングを
+    /// 含む場合に `Error::UnsupportedTransferCoding` (RFC 9112 Section 6.1 の 501
+    /// 相当)、chunked がないか最終でない場合に framing fault (Section 6.3 item 4 の
+    /// 400 相当) を返す。HTTP/1.1 以外のリクエストでは version 検査より先に返る
+    /// 既存の順序を維持するため、どちらも unsupported coding の `InvalidData` にする。
+    ///
+    /// 呼び出し側は非 CONNECT のリクエストにだけこの関数を使う。CONNECT は
+    /// `validate_connect_request_framing` が別途処理し、`UnsupportedTransferCoding`
+    /// を返さない。
+    ///
+    /// 本実装は本リリース時点の RFC 9112 Section 6.1 と Section 6.3 item 4 に基づく。
+    /// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
+    fn request_transfer_encoding_error(
+        classification: RequestTransferEncoding,
+        version: &str,
+    ) -> Option<Error> {
+        match classification {
+            RequestTransferEncoding::None | RequestTransferEncoding::Chunked => None,
+            RequestTransferEncoding::UnsupportedCoding => {
+                if version == "HTTP/1.1" {
+                    Some(Error::UnsupportedTransferCoding)
+                } else {
+                    Some(Error::InvalidData(
+                        "invalid Transfer-Encoding: unsupported coding".to_string(),
+                    ))
+                }
+            }
+            RequestTransferEncoding::FramingFault => {
+                if version == "HTTP/1.1" {
+                    Some(Error::InvalidData(
+                        "invalid Transfer-Encoding: chunked must be the final coding".to_string(),
+                    ))
+                } else {
+                    Some(Error::InvalidData(
+                        "invalid Transfer-Encoding: unsupported coding".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+
     /// ボディモードを決定
     ///
     /// RFC 9112 Section 6.1 (Transfer-Encoding は HTTP/1.1 のみで定義) および
@@ -365,12 +418,20 @@ impl<D: Decompressor> RequestDecoder<D> {
     /// HTTP/1.1 完全一致以外で Transfer-Encoding が出現した場合は error 化する。
     /// HTTP/1.2 が将来定義された場合は別途検討する (将来変更される可能性がある)。
     ///
-    /// RFC 9112 Section 6.3 item 4: リクエストでは chunked 以外の Transfer-Encoding は拒否
+    /// RFC 9112 Section 6.3 item 4: HTTP/1.1 の非 CONNECT リクエストでは、chunked が
+    /// 最終エンコーディングでない場合は 400 相当の framing fault とする。chunked が
+    /// 最終で他のコーディングを含む場合は RFC 9112 Section 6.1 の 501 相当として
+    /// `Error::UnsupportedTransferCoding` にする。HTTP/1.1 以外のリクエストでは、
+    /// version 検査より先に返る既存の順序を維持するため unsupported coding の
+    /// `Error::InvalidData` にする。
     fn determine_body_kind(&self, version: &str) -> Result<BodyKind, Error> {
-        let (transfer_encoding_chunked, content_length) =
-            resolve_body_headers_for_request(&self.headers)?;
+        let (transfer_encoding, content_length) = resolve_body_headers_for_request(&self.headers)?;
 
-        if transfer_encoding_chunked {
+        if let Some(error) = Self::request_transfer_encoding_error(transfer_encoding, version) {
+            return Err(error);
+        }
+
+        if transfer_encoding == RequestTransferEncoding::Chunked {
             // RFC 9112 Section 6.1 / RFC 2326 Section 5: HTTP/1.1 完全一致以外で
             // Transfer-Encoding が出現した場合は framing fault として reject する。
             // HRS (CWE-444) の足場となる version 偽装 (HTTP/0.9 / 2.0 / 3.0 / RTSP/x /

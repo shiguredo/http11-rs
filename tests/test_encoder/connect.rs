@@ -269,24 +269,99 @@ fn test_encode_request_connect_framing_header_errors() {
     ));
 
     // Transfer-Encoding の構文違反と未対応 coding
-    for value in ["gzip", "", "chu/nked", "chunked, chunked", "chunked; q=1.0"] {
+    // CONNECT では分類結果を区別せず、既存の unsupported coding
+    // メッセージに揃える。
+    for (value, expected_value) in [
+        (
+            "gzip",
+            "invalid data: invalid Transfer-Encoding: unsupported coding",
+        ),
+        (
+            "gzip, chunked",
+            "invalid data: invalid Transfer-Encoding: unsupported coding",
+        ),
+        (
+            "chunked, gzip",
+            "invalid data: invalid Transfer-Encoding: unsupported coding",
+        ),
+        ("", "empty or unsupported Transfer-Encoding"),
+        (
+            "chu/nked",
+            "invalid data: invalid Transfer-Encoding: not a valid token",
+        ),
+        (
+            "chunked, chunked",
+            "invalid data: invalid Transfer-Encoding: duplicate chunked",
+        ),
+        (
+            "chunked; q=1.0",
+            "invalid data: invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)",
+        ),
+    ] {
         let req = connect_request()
             .header(HeaderName::from_static(b"Transfer-Encoding"), value)
             .expect("Transfer-Encoding の設定は成功するはず (実装バグ)");
-        assert!(
-            matches!(
-                encode_request(&req),
-                Err(EncodeError::InvalidHeaderValue { .. })
-            ),
-            "encode_request: Transfer-Encoding {value:?} は InvalidHeaderValue になるはず"
-        );
-        assert!(
-            matches!(
-                encode_request_headers(&req),
-                Err(EncodeError::InvalidHeaderValue { .. })
-            ),
-            "encode_request_headers: Transfer-Encoding {value:?} は InvalidHeaderValue になるはず"
-        );
+        for (label, result) in [
+            ("encode_request", encode_request(&req)),
+            ("encode_request_headers", encode_request_headers(&req)),
+            ("Request::encode", req.encode()),
+            ("Request::encode_headers", req.encode_headers()),
+        ] {
+            match result {
+                Err(EncodeError::InvalidHeaderValue {
+                    name,
+                    value: error_value,
+                }) => {
+                    assert_eq!(
+                        name, "Transfer-Encoding",
+                        "{label}: CONNECT TE={value:?} のヘッダー名が異なる"
+                    );
+                    assert_eq!(
+                        error_value.as_str(),
+                        expected_value,
+                        "{label}: CONNECT TE={value:?} のエラー value が異なる"
+                    );
+                }
+                other => {
+                    panic!(
+                        "{label}: CONNECT TE={value:?} は InvalidHeaderValue になるはず: {other:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // CONNECT の未対応 coding は Content-Length の共存より先に分類エラーになる
+    let req = connect_request()
+        .header(HeaderName::from_static(b"Transfer-Encoding"), "gzip")
+        .expect("Transfer-Encoding の設定は成功するはず (実装バグ)")
+        .header(HeaderName::from_static(b"Content-Length"), "5")
+        .expect("Content-Length の設定は成功するはず (実装バグ)");
+    for (label, result) in [
+        ("encode_request", encode_request(&req)),
+        ("encode_request_headers", encode_request_headers(&req)),
+        ("Request::encode", req.encode()),
+        ("Request::encode_headers", req.encode_headers()),
+    ] {
+        match result {
+            Err(EncodeError::InvalidHeaderValue {
+                name,
+                value: error_value,
+            }) => {
+                assert_eq!(
+                    name, "Transfer-Encoding",
+                    "{label}: CONNECT の TE + CL のヘッダー名が異なる"
+                );
+                assert_eq!(
+                    error_value.as_str(),
+                    "invalid data: invalid Transfer-Encoding: unsupported coding",
+                    "{label}: CONNECT の TE + CL のエラー value が異なる"
+                );
+            }
+            other => {
+                panic!("{label}: CONNECT の TE + CL は InvalidHeaderValue になるはず: {other:?}");
+            }
+        }
     }
 
     // TE + CL 共存

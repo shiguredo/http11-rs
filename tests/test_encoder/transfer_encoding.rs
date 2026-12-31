@@ -1,12 +1,13 @@
-//! Transfer-Encoding の version 制約と既存エラー優先順位のテスト
+//! Transfer-Encoding の version 制約、分類エラー、既存エラー優先順位のテスト
 //!
 //! RFC 9112 Section 6.1 と RFC 2326 Section 5 の HTTP/1.1 完全一致制約を
 //! 送信側 4 関数で固定し、既存の検証・エラーが version 検査より先に返ることを
-//! 確認する。
+//! 確認する。HTTP/1.1 非 CONNECT リクエストの 400 / 501 分類メッセージと、
+//! レスポンスの gzip, chunked の chunked フレーミングも検証する。
 
 use shiguredo_http11::{
-    EncodeError, HeaderName, Method, Request, Response, StatusCode, encode_request,
-    encode_request_headers, encode_response, encode_response_headers,
+    EncodeError, HeaderName, Method, Request, Response, ResponseDecoder, StatusCode,
+    encode_request, encode_request_headers, encode_response, encode_response_headers,
 };
 
 /// Transfer-Encoding の InvalidHeaderValue と value を検証する
@@ -33,6 +34,22 @@ fn assert_transfer_encoding_version_error(result: Result<Vec<u8>, EncodeError>, 
         "Transfer-Encoding is only defined for HTTP/1.1",
         label,
     );
+}
+
+/// リクエストの 4 エンコード経路で Transfer-Encoding の InvalidHeaderValue と value を検証する
+fn assert_request_transfer_encoding_error_value(
+    request: &Request,
+    expected_value: &str,
+    label: &str,
+) {
+    for (path, result) in [
+        ("encode_request", encode_request(request)),
+        ("encode_request_headers", encode_request_headers(request)),
+        ("Request::encode", request.encode()),
+        ("Request::encode_headers", request.encode_headers()),
+    ] {
+        assert_transfer_encoding_error_value(result, expected_value, &format!("{label} ({path})"));
+    }
 }
 
 /// HTTP/1.1 以外のリクエストで Transfer-Encoding は拒否される (4 経路)
@@ -457,4 +474,165 @@ fn test_transfer_encoding_version_preserves_existing_errors() {
             }
         }
     }
+}
+
+/// HTTP/1.1 の非 CONNECT リクエストでは chunked 以外のコーディングを分類する
+#[test]
+fn test_encode_request_http11_non_chunked_te_messages() {
+    for (te_value, expected) in [
+        (
+            "gzip, chunked",
+            "unsupported Transfer-Encoding coding (RFC 9112 Section 6.1)",
+        ),
+        (
+            "chunked, gzip",
+            "invalid data: invalid Transfer-Encoding: chunked must be the final coding",
+        ),
+        (
+            "gzip",
+            "invalid data: invalid Transfer-Encoding: chunked must be the final coding",
+        ),
+    ] {
+        let req = Request::new(Method::POST, "/")
+            .expect("リクエストの構築は成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Host"), "example.com")
+            .expect("Host の設定は成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Transfer-Encoding"), te_value)
+            .expect("Transfer-Encoding の設定は成功するはず (実装バグ)");
+        assert_request_transfer_encoding_error_value(
+            &req,
+            expected,
+            &format!("HTTP/1.1 リクエスト TE={te_value:?}"),
+        );
+    }
+}
+
+/// HTTP/1.1 以外と CONNECT のリクエストは既存の unsupported coding メッセージを維持する
+#[test]
+fn test_encode_request_non_http11_and_connect_keep_unsupported_coding_message() {
+    for version in ["HTTP/1.0", "RTSP/1.0"] {
+        for te_value in ["gzip, chunked", "chunked, gzip", "gzip"] {
+            let req = Request::with_version(Method::POST, "/", version)
+                .expect("リクエストの構築は成功するはず (実装バグ)")
+                .header(HeaderName::from_static(b"Host"), "example.com")
+                .expect("Host の設定は成功するはず (実装バグ)")
+                .header(HeaderName::from_static(b"Transfer-Encoding"), te_value)
+                .expect("Transfer-Encoding の設定は成功するはず (実装バグ)");
+            assert_request_transfer_encoding_error_value(
+                &req,
+                "invalid data: invalid Transfer-Encoding: unsupported coding",
+                &format!("{version} リクエスト TE={te_value:?}"),
+            );
+        }
+    }
+
+    for te_value in ["gzip, chunked", "chunked, gzip", "gzip"] {
+        let req = Request::new(Method::CONNECT, "example.com:443")
+            .expect("リクエストの構築は成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Host"), "example.com:443")
+            .expect("Host の設定は成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Transfer-Encoding"), te_value)
+            .expect("Transfer-Encoding の設定は成功するはず (実装バグ)");
+        assert_request_transfer_encoding_error_value(
+            &req,
+            "invalid data: invalid Transfer-Encoding: unsupported coding",
+            &format!("CONNECT リクエスト TE={te_value:?}"),
+        );
+    }
+}
+
+/// リクエストの Transfer-Encoding 構文エラーは分類より先に返る
+#[test]
+fn test_encode_request_transfer_encoding_syntax_errors_precede_classification() {
+    for version in ["HTTP/1.1", "HTTP/1.0", "RTSP/1.0"] {
+        for (te_value, expected) in [
+            (
+                "gzip, bad/token",
+                "invalid data: invalid Transfer-Encoding: not a valid token",
+            ),
+            (
+                "gzip, chunked; q=1",
+                "invalid data: invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)",
+            ),
+        ] {
+            let req = Request::with_version(Method::POST, "/", version)
+                .expect("リクエストの構築は成功するはず (実装バグ)")
+                .header(HeaderName::from_static(b"Host"), "example.com")
+                .expect("Host の設定は成功するはず (実装バグ)")
+                .header(HeaderName::from_static(b"Transfer-Encoding"), te_value)
+                .expect("Transfer-Encoding の設定は成功するはず (実装バグ)");
+            assert_request_transfer_encoding_error_value(
+                &req,
+                expected,
+                &format!("{version} リクエスト TE={te_value:?}"),
+            );
+        }
+    }
+}
+
+/// 非空 TE の分類エラーは Content-Length の共存エラーより先に返る
+#[test]
+fn test_encode_request_classification_error_precedes_content_length_conflict() {
+    for (te_value, expected) in [
+        (
+            "gzip",
+            "invalid data: invalid Transfer-Encoding: chunked must be the final coding",
+        ),
+        (
+            "chunked, gzip",
+            "invalid data: invalid Transfer-Encoding: chunked must be the final coding",
+        ),
+        (
+            "gzip, chunked",
+            "unsupported Transfer-Encoding coding (RFC 9112 Section 6.1)",
+        ),
+    ] {
+        let req = Request::new(Method::POST, "/")
+            .expect("リクエストの構築は成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Host"), "example.com")
+            .expect("Host の設定は成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Transfer-Encoding"), te_value)
+            .expect("Transfer-Encoding の設定は成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Content-Length"), "0")
+            .expect("Content-Length の設定は成功するはず (実装バグ)");
+        assert_request_transfer_encoding_error_value(
+            &req,
+            expected,
+            &format!("HTTP/1.1 リクエスト TE={te_value:?} + Content-Length"),
+        );
+    }
+}
+
+/// レスポンスの gzip, chunked は chunked フレーミングで出力する
+#[test]
+fn test_encode_response_gzip_chunked_uses_chunked_framing() {
+    let res = Response::new(200, "OK")
+        .expect("レスポンスの構築は成功するはず (実装バグ)")
+        .header(
+            HeaderName::from_static(b"Transfer-Encoding"),
+            "gzip, chunked",
+        )
+        .expect("Transfer-Encoding の設定は成功するはず (実装バグ)")
+        .body(b"hello".to_vec());
+
+    let encoded = encode_response(&res).expect("エンコードは成功するはず (実装バグ)");
+    assert!(
+        encoded.ends_with(b"5\r\nhello\r\n0\r\n\r\n"),
+        "gzip, chunked は chunked フレーミングで出力するはず: {:?}",
+        core::str::from_utf8(&encoded)
+    );
+
+    let mut decoder = ResponseDecoder::new();
+    decoder
+        .feed(&encoded)
+        .expect("デコードは成功するはず (実装バグ)");
+    let decoded = decoder
+        .decode()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("デコードは成功するはず (実装バグ)");
+    assert_eq!(
+        decoded.get_header("Transfer-Encoding"),
+        Some("gzip, chunked")
+    );
+    assert_eq!(decoded.body_bytes(), Some(&b"hello"[..]));
 }
