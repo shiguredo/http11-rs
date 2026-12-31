@@ -4,7 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-client-content-encoding-error-log
 - Polished: {YYYY-MM-DD}
-- Deps-Open: 0170
+- Deps-Closed: 0170
 
 ## 目的
 

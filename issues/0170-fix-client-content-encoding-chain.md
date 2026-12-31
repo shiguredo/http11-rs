@@ -1,7 +1,7 @@
 # client が複数ヘッダーとチェーンの Content-Encoding を正しく扱わないのを修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2027-01-01
 - Branch: feature/fix-client-content-encoding-chain
 - Polished: 2027-01-01
 
@@ -70,3 +70,23 @@
 - issues/0171-fix-client-truncated-compressed-body.md (open。展開器の終端検証。`Decompressor` トレイトや `CompressionStatus` を変更する場合はチェーン展開器も追従する)
 - issues/0180-fix-zstd-decompressor-empty-input.md (open。zstd 展開器)
 - issues/0172-fix-zstd-decompressor-redecode.md (open。zstd 展開器)
+
+## 解決方法
+
+- `tokio-http11/src/client/decompressor.rs` に crate 内部の `DecompressorChain` を追加した。`Content-Encoding` の全ヘッダー値を受信順に `ContentEncoding::parse` で解析し、`identity` を除いたコーディングを適用順の逆に並べて `AnyDecompressor` の段を構築する。未知のコーディングと解析エラーは既存の `Err` 経路で返し、本文を成功として返さない。
+  - `identity` のみまたはヘッダーなしの場合は段 0 個の展開なしとして動作する。`AnyDecompressor` の公開 API と単一トークン用 `for_encoding` の挙動 (`trim()` を含む) は変更し、doc に `ContentEncoding::parse` の利用と逆順の並べ方を追記した。
+  - チェーンは段間で未消費の出力を保持し、下流の段から処理する。完了した段は同じ種類の空の展開器へ置き換えて内部バッファを解放し、`reset()` で再利用できるようにした。完了済みおよび未処理のない段への入力を除き、zstd の内部入力は展開成功時に解放する。
+  - 段間入力バッファの前詰めは、消費済みがバッファ長の半分以上になった場合だけ行い、転送ごとの不要な memmove を避ける。
+  - 防御上限として、非 identity のコーディング数を 16、各段の累積入力と各段で保持する未消費データを 64 MiB、チェーン全体で受け入れる累積データを 128 MiB、チェーンの段と各展開器が同時に保持するデータ (段間の未消費データと展開器内部の未展開・展開済みバッファ) を 128 MiB に制限する。上限超過時は `Content-Encoding data too large` で失敗する。
+  - `ZstdDecompressor` は展開成功後に内部入力を解放し、ストリーム終端後の非空入力を `InvalidData` で拒否する。チェーン経路では未完了の zstd 段へ空入力を渡さない。
+- `tokio-http11/src/client/transport.rs` の `ResponseSession` はチェーン展開器を持ち、すべての `Content-Encoding` ヘッダー値を受信順に渡す。ログの `encoding` ラベルは受信値を順序どおり結合する。`MAX_DECOMPRESSED_BODY` は `decompressor.rs` へ移し、transport とチェーンで共有する。
+- テストを追加した。
+  - `tokio-http11/src/client/decompressor.rs` の単体テスト: 付与順の逆展開 (`gzip, deflate`、`gzip, zstd`、3 段 `gzip, deflate, zstd`)、非 identity の複数ヘッダー順序、展開なし、ASCII OWS 拒否、チェーンでの不正データ、終端後データ拒否、zstd 空入力ガード、未完了 zstd 段への空入力。
+  - 単体テスト: コーディング数上限、チェーン全体の累積データ上限 (3 段パススルー)、段ごとの累積入力上限、zstd 内部出力を含む保持データ上限、`reset` 後の再利用、段入力バッファの前詰めしきい値、同一入力の連結 zstd フレーム。
+  - `tokio-http11/tests/client.rs`: 複数 `Content-Encoding` ヘッダー (`identity` + `gzip` と非 identity の `gzip` + `deflate`)、`gzip, deflate` と `gzip, zstd` のチェーン、未知のコーディング、NBSP を含むヘッダーの拒否。
+- `skills/shiguredo-tokio-http11/SKILL.md` に全ヘッダーの受信順結合、逆順展開、`identity` スキップ、ASCII OWS のみの受理、上限値、zstd 終端後入力を追記した。`CHANGES.md` の `## develop` に `[FIX]` を追記した。
+- 既知の制限: zstd の複数フレームは 1 回の入力に連結されていれば展開できるが、フレーム境界で分割されて届くと現在の `ZstdDecompressor` は後続フレームを終端後データとして拒否する。zstd 展開器の複数フレーム対応と再復号の改善は関連 issue で扱う。
+- 検証:
+  - `make fmt`、`make clippy`、`make check`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib` (64 passed)、`cargo test -p shiguredo_tokio_http11 --test client` (10 passed) が成功した。
+  - nginx 以外の `shiguredo_tokio_http11` 結合テスト、nginx テストの `--no-run`、変更ファイルを引数に渡した `prek run --files` が成功した。nginx を含む E2E テストはローカルで実行せず CI の e2e-test で確認する。
+- review-diff-code を 3 周と最終確認パスで実施し、致命的・重要な指摘は 0 件だった。
