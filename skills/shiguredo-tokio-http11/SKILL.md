@@ -137,7 +137,7 @@ serve_proxy(listener, config, shutdown_signal()).await?;
 - `ProxyConfig` のデフォルト値は upstream URL が `https://example.com`、`max_connections` が 1024、`request_header_timeout` が 30 秒、`request_body_timeout` が 300 秒、`response_header_timeout` が 30 秒、`response_body_timeout` が 300 秒、`read_timeout` が 30 秒、`write_timeout` が 30 秒、`shutdown_timeout` が 30 秒
 - `max_connections` は 1 から `Semaphore::MAX_PERMITS` の範囲。範囲外は起動時にエラーになる
 - downstream の接続数は `max_connections` で制限する。upstream 接続プールはホストあたり最大 10 接続、アイドル 60 秒、最大生存 300 秒
-- リクエストヘッダー、リクエストボディ、upstream のレスポンスヘッダー、upstream のレスポンスボディはそれぞれの `*_timeout` の総時間上限で打ち切る。各 read には `read_timeout` と期限までの残り時間の短い方を、すべての書き込みには `write_timeout` を適用する
+- リクエストヘッダー、リクエストボディ、upstream のレスポンスヘッダー、upstream のレスポンスボディはそれぞれの `*_timeout` の総時間上限で打ち切る。各 read には `read_timeout` と期限までの残り時間の短い方を、`write_all` / `flush` による書き込みには `write_timeout` を適用する (101 後のトンネル転送は対象外)
 - 以下はプロキシが処理する
   - hop-by-hop ヘッダーの除去と Via ヘッダーの付与
   - absolute-form から origin-form への request-target 変換
@@ -187,6 +187,7 @@ assert_eq!(url.path(), "/path?q=1");
 - `tokio-http11/src/server/date.rs`: HTTP-date の整形
 - `tokio-http11/src/server/tls.rs`: PEM からの TLS アクセプター構築
 - `tokio-http11/src/proxy.rs`: 接続プール、転送、Upgrade、同時接続数、graceful shutdown
+- `tokio-http11/src/timeout.rs`: server と proxy で共有するタイムアウト付き書き込みヘルパー
 - `tokio-http11/src/url.rs`: URL 解析、`ParsedUrl`
 - `examples/`: `client` / `server` / `proxy` の CLI サンプル
 - `tokio-http11/tests/`: コア API を使う結合テストと nginx を使う E2E テスト

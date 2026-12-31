@@ -7,17 +7,20 @@
 //! - クライアントが読まないと `write_timeout` で切断され permit が解放されること
 //! - タイムアウト後に接続数セマフォの permit が解放されること
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use shiguredo_http11::{Request, Response, StatusCode};
 use shiguredo_tokio_http11::server::{Handler, ServerConfig, serve_http};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::JoinHandle;
 
 mod helpers;
 
-use helpers::{assert_connection_closed, read_until_close, spawn_http_server_with_config};
+use helpers::{
+    abort_task, assert_connection_closed, read_until_close, spawn_http_server_with_config,
+};
 
 /// テスト内の I/O 待ちタイムアウト
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -149,7 +152,46 @@ async fn stalled_body_is_closed_at_request_body_timeout() {
         .await
         .expect("リクエストの送信は成功するはず (実装バグ)");
 
-    assert_connection_closed(&mut stream, READ_TIMEOUT).await;
+    let response = read_until_close(&mut stream, READ_TIMEOUT).await;
+    assert!(
+        response.is_empty(),
+        "request_body_timeout で切断される場合は応答を返さないはず (実装バグ)"
+    );
+}
+
+/// ボディを送り続けても request_body_timeout で切断される
+#[tokio::test(flavor = "current_thread")]
+async fn slow_body_is_closed_at_request_body_timeout() {
+    let config = ServerConfig {
+        request_body_timeout: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let server = spawn_http_server_with_config(config).await;
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port))
+        .await
+        .expect("テストサーバーへの接続は成功するはず (実装バグ)");
+
+    stream
+        .write_all(b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n")
+        .await
+        .expect("リクエストの送信は成功するはず (実装バグ)");
+
+    // 1 バイトの送信間隔 (30 ms) は request_body_timeout (200 ms) より短いが、
+    // ボディ全体では 3 秒かかり 200 ms を超える。データが届くたびに期限が
+    // 延長される実装なら受理されて応答が返るため、応答がないことで総時間上限が
+    // 効いていることを確認できる。
+    for _ in 0..100 {
+        if stream.write_all(b"x").await.is_err() {
+            break;
+        }
+        tokio::time::sleep(SLOW_INTERVAL).await;
+    }
+
+    let response = read_until_close(&mut stream, READ_TIMEOUT).await;
+    assert!(
+        response.is_empty(),
+        "request_body_timeout を超えてボディを送り続けた場合は応答を返さずに切断されるはず (実装バグ)"
+    );
 }
 
 /// 次のリクエストを送らないと keep_alive_timeout で切断される
@@ -312,7 +354,14 @@ async fn write_timeout_closes_connection_when_client_does_not_read() {
 
     // 1 接続目は 16 MiB の応答を読まずに保持する。write_timeout で接続タスクが
     // 終了しないと permit が解放されず、2 接続目は受理されない。
-    let mut stalled = TcpStream::connect(("127.0.0.1", port))
+    // クライアントの受信バッファを小さくして、サーバーの書き込みが確実に詰まる
+    // ようにする。
+    let socket = TcpSocket::new_v4().expect("クライアントソケットの作成は成功するはず (実装バグ)");
+    socket
+        .set_recv_buffer_size(4096)
+        .expect("受信バッファサイズの設定は成功するはず (実装バグ)");
+    let mut stalled = socket
+        .connect(SocketAddr::from(([127, 0, 0, 1], port)))
         .await
         .expect("テストサーバーへの接続は成功するはず (実装バグ)");
     stalled
@@ -340,8 +389,7 @@ async fn write_timeout_closes_connection_when_client_does_not_read() {
         "2 接続目の応答ボディが一致しない (実装バグ)"
     );
 
-    server_task.abort();
-    let _ = server_task.await;
+    abort_task(server_task).await;
 }
 
 /// タイムアウト後に接続数セマフォの permit が解放される

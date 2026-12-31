@@ -1,23 +1,25 @@
 //! reverse proxy の接続タイムアウトの結合テスト
 //!
 //! - downstream の slowloris が `request_header_timeout` で切断されること
-//! - downstream のボディ停止が `request_body_timeout` で切断されること
+//! - downstream のボディ停止と送信継続が `request_body_timeout` で切断されること
 //! - upstream のレスポンスヘッダー停止が `response_header_timeout` で切断されること
 //! - upstream のレスポンスボディ停止が `response_body_timeout` で切断されること
 //! - `read_timeout` が downstream と upstream の read に適用されること
 //! - downstream が読まない場合に `write_timeout` で切断され permit が解放されること
 //! - タイムアウト後に接続数セマフォの permit が解放されること
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use shiguredo_tokio_http11::proxy::ProxyConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 mod helpers;
 
 use helpers::{
-    assert_connection_closed, find_header_end, read_until_close, start_reverse_proxy_with_config,
+    abort_task, assert_connection_closed, find_header_end, read_until_close,
+    start_reverse_proxy_with_config,
 };
 
 /// テスト内の I/O 待ちタイムアウト
@@ -43,16 +45,16 @@ async fn spawn_upstream_listener() -> (TcpListener, u16) {
 
 /// 1 接続を受け付けてリクエストヘッダー終端まで読み取る
 async fn accept_and_read_headers(listener: &TcpListener) -> TcpStream {
-    let (mut conn, _) = listener
-        .accept()
+    let (mut conn, _) = tokio::time::timeout(READ_TIMEOUT, listener.accept())
         .await
+        .expect("上流の接続受付がタイムアウトした (実装バグ)")
         .expect("上流への接続受付は成功するはず (実装バグ)");
     let mut received = Vec::new();
     let mut buf = [0u8; 4096];
     while find_header_end(&received).is_none() {
-        let n = conn
-            .read(&mut buf)
+        let n = tokio::time::timeout(READ_TIMEOUT, conn.read(&mut buf))
             .await
+            .expect("上流のリクエスト受信がタイムアウトした (実装バグ)")
             .expect("上流のリクエスト受信は成功するはず (実装バグ)");
         assert!(n > 0, "上流へのリクエストが途中で切断された (実装バグ)");
         received.extend_from_slice(&buf[..n]);
@@ -74,7 +76,7 @@ async fn slow_downstream_header_is_closed_at_request_header_timeout() {
         .expect("reverse proxy への接続は成功するはず (実装バグ)");
 
     // 1 バイトの送信間隔 (30 ms) は request_header_timeout (200 ms) より短いが、
-    // リクエスト全体では約 1.7 秒かかり 200 ms を超える。データが届くたびに
+    // リクエスト全体では約 1.1 秒かかり 200 ms を超える。データが届くたびに
     // 期限が延長される実装なら受理されて upstream に転送される。
     let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
     for &byte in request {
@@ -115,7 +117,51 @@ async fn downstream_body_stall_is_closed_at_request_body_timeout() {
         .await
         .expect("リクエストの送信は成功するはず (実装バグ)");
 
-    assert_connection_closed(&mut stream, READ_TIMEOUT).await;
+    let response = read_until_close(&mut stream, READ_TIMEOUT).await;
+    assert!(
+        response.is_empty(),
+        "request_body_timeout で切断される場合は応答を返さないはず (実装バグ)"
+    );
+}
+
+/// downstream のボディを送り続けても request_body_timeout で切断される
+#[tokio::test(flavor = "current_thread")]
+async fn slow_downstream_body_is_closed_at_request_body_timeout() {
+    let (listener, upstream_port) = spawn_upstream_listener().await;
+    let config = ProxyConfig {
+        request_body_timeout: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let (_proxy, proxy_port) = start_reverse_proxy_with_config(upstream_port, config).await;
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("reverse proxy への接続は成功するはず (実装バグ)");
+
+    stream
+        .write_all(b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100\r\n\r\n")
+        .await
+        .expect("リクエストの送信は成功するはず (実装バグ)");
+
+    // 1 バイトの送信間隔 (30 ms) は request_body_timeout (200 ms) より短いが、
+    // ボディ全体では 3 秒かかり 200 ms を超える。データが届くたびに期限が
+    // 延長される実装なら受理されて upstream に転送される。
+    for _ in 0..100 {
+        if stream.write_all(b"x").await.is_err() {
+            break;
+        }
+        tokio::time::sleep(SLOW_INTERVAL).await;
+    }
+
+    let response = read_until_close(&mut stream, READ_TIMEOUT).await;
+    assert!(
+        response.is_empty(),
+        "request_body_timeout を超えてボディを送り続けた場合は応答を返さずに切断されるはず (実装バグ)"
+    );
+    let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+    assert!(
+        accepted.is_err(),
+        "ボディが完了していないリクエストは upstream に転送されないはず (実装バグ)"
+    );
 }
 
 /// upstream のレスポンスヘッダー停止は response_header_timeout で切断される
@@ -140,9 +186,12 @@ async fn upstream_response_header_stall_is_closed_at_response_header_timeout() {
         .await
         .expect("リクエストの送信は成功するはず (実装バグ)");
 
-    assert_connection_closed(&mut client, READ_TIMEOUT).await;
-    upstream_task.abort();
-    let _ = upstream_task.await;
+    let response = read_until_close(&mut client, READ_TIMEOUT).await;
+    assert!(
+        response.is_empty(),
+        "response_header_timeout で切断される場合は応答を返さないはず (実装バグ)"
+    );
+    abort_task(upstream_task).await;
 }
 
 /// upstream のレスポンスボディ停止は response_body_timeout で切断される
@@ -174,8 +223,7 @@ async fn upstream_response_body_stall_is_closed_at_response_body_timeout() {
         .expect("リクエストの送信は成功するはず (実装バグ)");
 
     assert_connection_closed(&mut client, READ_TIMEOUT).await;
-    upstream_task.abort();
-    let _ = upstream_task.await;
+    abort_task(upstream_task).await;
 }
 
 /// read_timeout は upstream のレスポンスヘッダーの read に適用される
@@ -210,8 +258,7 @@ async fn read_timeout_is_applied_to_upstream_response_header() {
         .expect("リクエストの送信は成功するはず (実装バグ)");
 
     assert_connection_closed(&mut client, SHORT_TIMEOUT).await;
-    upstream_task.abort();
-    let _ = upstream_task.await;
+    abort_task(upstream_task).await;
 }
 
 /// read_timeout は upstream のレスポンスボディの read に適用される
@@ -245,8 +292,7 @@ async fn read_timeout_is_applied_to_upstream_response_body() {
         .expect("リクエストの送信は成功するはず (実装バグ)");
 
     assert_connection_closed(&mut client, SHORT_TIMEOUT).await;
-    upstream_task.abort();
-    let _ = upstream_task.await;
+    abort_task(upstream_task).await;
 }
 
 /// read_timeout は downstream のリクエストヘッダーの read に適用される
@@ -272,6 +318,33 @@ async fn read_timeout_is_applied_to_downstream_request_header() {
     assert!(
         accepted.is_err(),
         "ヘッダーが完了していないリクエストは upstream に転送されないはず (実装バグ)"
+    );
+}
+
+/// read_timeout は downstream のリクエストボディの read に適用される
+#[tokio::test(flavor = "current_thread")]
+async fn read_timeout_is_applied_to_downstream_request_body() {
+    let (listener, upstream_port) = spawn_upstream_listener().await;
+    let config = ProxyConfig {
+        request_header_timeout: Duration::from_secs(30),
+        request_body_timeout: Duration::from_secs(30),
+        read_timeout: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let (_proxy, proxy_port) = start_reverse_proxy_with_config(upstream_port, config).await;
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("reverse proxy への接続は成功するはず (実装バグ)");
+    client
+        .write_all(b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100\r\n\r\nx")
+        .await
+        .expect("リクエストの送信は成功するはず (実装バグ)");
+
+    assert_connection_closed(&mut client, SHORT_TIMEOUT).await;
+    let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+    assert!(
+        accepted.is_err(),
+        "ボディが完了していないリクエストは upstream に転送されないはず (実装バグ)"
     );
 }
 
@@ -311,7 +384,14 @@ async fn write_timeout_closes_connection_when_downstream_does_not_read() {
 
     // 1 接続目は応答を読まずに保持する。write_timeout で接続タスクが終了しないと
     // permit が解放されず、2 接続目は受理されない。
-    let mut stalled = TcpStream::connect(("127.0.0.1", proxy_port))
+    // クライアントの受信バッファを小さくして、proxy の書き込みが確実に詰まる
+    // ようにする。
+    let socket = TcpSocket::new_v4().expect("クライアントソケットの作成は成功するはず (実装バグ)");
+    socket
+        .set_recv_buffer_size(4096)
+        .expect("受信バッファサイズの設定は成功するはず (実装バグ)");
+    let mut stalled = socket
+        .connect(SocketAddr::from(([127, 0, 0, 1], proxy_port)))
         .await
         .expect("reverse proxy への接続は成功するはず (実装バグ)");
     stalled
@@ -339,8 +419,7 @@ async fn write_timeout_closes_connection_when_downstream_does_not_read() {
         "2 接続目の応答ボディが一致しない (実装バグ)"
     );
 
-    upstream_task.abort();
-    let _ = upstream_task.await;
+    abort_task(upstream_task).await;
 }
 
 /// タイムアウト後に接続数セマフォの permit が解放される
@@ -392,6 +471,5 @@ async fn permit_is_released_after_request_header_timeout() {
         "2 接続目の応答ボディが一致しない (実装バグ)"
     );
 
-    upstream_task.abort();
-    let _ = upstream_task.await;
+    abort_task(upstream_task).await;
 }

@@ -772,7 +772,8 @@ async fn handle_client(
     debug!(count = req_head.headers().len(), "Received headers");
 
     // リクエストヘッダーが完了した時点からボディのデッドラインを開始する。
-    // Expect への応答や 405 応答の書き込みもこのデッドラインの対象に含める。
+    // Expect への応答書き込みに要した時間は、後続のボディ read の残り時間に
+    // 含まれる。
     let body_deadline = deadline_after(timeouts.request_body);
 
     // CONNECT (RFC 9110 Section 9.3.6) のうち受理されたもの (ヘッダーのみ /
@@ -1004,7 +1005,7 @@ async fn handle_client(
 
     // エラーの場合はログに出力
     if let Err(ref e) = result {
-        debug!(error = %e, "Upstream error");
+        debug!(error = %e, "Proxy forwarding error");
     }
 
     result

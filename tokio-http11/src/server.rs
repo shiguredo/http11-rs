@@ -357,7 +357,7 @@ where
     };
     let mut state = StreamingState::new();
     // リクエストヘッダーのデッドライン。最初の 1 バイトを受信した時点で開始する。
-    // `header_started` は、次リクエストのヘッダー受信を開始したかどうかを表す。
+    // `header_started` は、処理対象のリクエストのヘッダー受信を開始したかどうかを表す。
     let mut header_started = false;
     let mut header_deadline: Option<Instant> = None;
     // リクエストボディのデッドライン。ヘッダー完了時に開始する。
@@ -422,8 +422,9 @@ where
             if state.head.is_none() {
                 match decoder.decode_headers()? {
                     Some((h, k)) => {
-                        // ヘッダーが完了したので、ボディのデッドラインに切り替える。
-                        // Expect への応答書き込みもこのデッドラインの対象に含める。
+                        // ヘッダーが完了した時点でボディのデッドラインを開始する。
+                        // Expect への応答書き込みに要した時間は、後続のボディ read の
+                        // 残り時間に含まれる。
                         header_started = false;
                         header_deadline = None;
                         body_deadline = deadline_after(config.request_body_timeout);

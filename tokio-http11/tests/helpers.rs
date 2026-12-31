@@ -554,7 +554,7 @@ async fn spawn_server_with_config(
             None => serve_http(listener, TestApp, std::future::pending(), config).await,
         };
         if let Err(e) = result {
-            panic!("テストサーバーがエラーで終了した: {e}");
+            panic!("テストサーバーがエラーで終了した: {e} (実装バグ)");
         }
     });
     ServerHandle {
@@ -747,6 +747,8 @@ pub(crate) async fn start_reverse_proxy_with_options(
 }
 
 /// 設定を指定して reverse proxy を in-process で起動する
+///
+/// `upstream_url` は `upstream_port` の値で上書きする。
 pub(crate) async fn start_reverse_proxy_with_config(
     upstream_port: u16,
     mut config: ProxyConfig,
@@ -781,41 +783,43 @@ pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// 接続が閉じるまで読み取り、`read_timeout` 以内に EOF になることを確認する
+/// 接続が閉じるまで読み取り、`read_timeout` 以内に閉じた場合の受信バイト列を返す
 ///
 /// `read_timeout` は読み取り全体に対する期限で、読み取りごとの期限ではない。
-pub(crate) async fn assert_connection_closed(stream: &mut TcpStream, read_timeout: Duration) {
-    let closed = tokio::time::timeout(read_timeout, async {
+pub(crate) async fn read_until_close(stream: &mut TcpStream, read_timeout: Duration) -> Vec<u8> {
+    let collected = tokio::time::timeout(read_timeout, async {
+        let mut data = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
             match stream.read(&mut buf).await {
-                Ok(0) => return,
-                Ok(_) => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return,
+                Ok(0) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
                 Err(e) => panic!("接続の読み取りが予期しないエラーになった: {e} (実装バグ)"),
             }
         }
+        data
     })
     .await;
-    if closed.is_err() {
-        panic!("接続がタイムアウト内に閉じなかった (実装バグ)");
+    match collected {
+        Ok(data) => data,
+        Err(_) => panic!("接続がタイムアウト内に閉じなかった (実装バグ)"),
     }
 }
 
-/// 接続が閉じるまで読み取り、受信したバイト列を返す
-pub(crate) async fn read_until_close(stream: &mut TcpStream, read_timeout: Duration) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match tokio::time::timeout(read_timeout, stream.read(&mut buf)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => data.extend_from_slice(&buf[..n]),
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
-            Ok(Err(e)) => panic!("接続の読み取りが予期しないエラーになった: {e} (実装バグ)"),
-            Err(_) => panic!("接続の読み取りがタイムアウトした (実装バグ)"),
-        }
+/// 接続が閉じるまで読み取り、`read_timeout` 以内に EOF になることを確認する
+pub(crate) async fn assert_connection_closed(stream: &mut TcpStream, read_timeout: Duration) {
+    let _ = read_until_close(stream, read_timeout).await;
+}
+
+/// テストタスクを中止し、panic していないことを確認する
+pub(crate) async fn abort_task(task: tokio::task::JoinHandle<()>) {
+    task.abort();
+    match task.await {
+        Ok(()) => {}
+        Err(e) if e.is_cancelled() => {}
+        Err(e) => panic!("テストタスクが panic した: {e} (実装バグ)"),
     }
-    data
 }
 
 /// ヘッダー行に指定した行が完全一致で含まれるか確認する (大文字小文字は区別しない)
