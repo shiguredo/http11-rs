@@ -67,7 +67,13 @@ let bytes = response.encode()?;
 - HTTP/1.1 の非 CONNECT リクエストでは、有効な Transfer-Encoding が chunked 以外のコーディングを含む場合の扱いを 400 / 501 で区別する (デコーダーはエラー種別、エンコーダーは `InvalidHeaderValue` の value で区別する)
   - デコーダーは chunked が最終で他のコーディングを含む場合 (`gzip, chunked`) に `Error::UnsupportedTransferCoding` (RFC 9112 Section 6.1 の 501 相当)、chunked がないか最終でない場合 (`gzip` / `chunked, gzip`) に `Error::InvalidData("invalid Transfer-Encoding: chunked must be the final coding")` (RFC 9112 Section 6.3 item 4 の 400 相当) を返す
   - CONNECT リクエストと HTTP/1.1 以外のリクエストでは `UnsupportedTransferCoding` を返さず、chunked 以外のコーディングを既存の `Error::InvalidData("invalid Transfer-Encoding: unsupported coding")` にする
-  - 構文エラー (不正 token、chunked のパラメータ、重複 chunked) は分類より先に `Error::InvalidData` で返る。混在入力では CONNECT / HTTP/1.1 以外でも構文エラーが優先される
+  - 構文エラー (不正 token、パラメータ ABNF 違反、chunked のパラメータ、圧縮コーディングのパラメータ、重複 chunked) は分類より先に返る。デコーダーでは `Error::InvalidData`、エンコーダーでは `InvalidHeaderValue` の value になる。送信者向けの BWS も分類より先に返る。混在入力では CONNECT リクエストと HTTP/1.1 以外のリクエストでも構文エラーが優先される
+  - パラメータは RFC 9110 Section 10.1.4 の ABNF で検証し、quoted-string 内のカンマとセミコロンを考慮してリストとパラメータを分割する
+    - 未知の transfer-coding の正当な token / quoted-string パラメータは受信者とレスポンスエンコーダーで受理する (リクエストエンコーダーは分類結果に応じて unsupported coding または framing fault として拒否する)
+    - chunked は RFC 9112 Section 7.1、圧縮コーディング (compress / x-compress / deflate / gzip / x-gzip) は RFC 9112 Section 7.2 に従ってパラメータを拒否する
+  - 受信者 (デコーダーと `HttpHead::is_chunked`) は RFC 9110 Section 5.6.3 の BWS (`=` 前後の OWS) を受理する。送信者 (エンコーダー) は BWS を生成してはならない (MUST NOT) ため、パラメータの `=` 前後の OWS を拒否する
+    - 送信者向け検証では、同一の transfer-coding 要素内でパラメータ ABNF 違反と chunked のパラメータエラーが BWS より先、BWS が圧縮コーディングのパラメータ拒否より先に返る。要素をまたぐ場合はトークン順のエラー優先に従う
+  - `HttpHead::is_chunked()` はヘッダー値だけを判定し、パラメータ ABNF 違反や圧縮コーディングのパラメータでは false、受信者の BWS は受理する。version 検査、HEAD / 304 の bodyless 判定、Transfer-Encoding と Content-Length の共存チェックは行わず、`BodyKind` と一般に一致しない
   - 空または空要素だけの Transfer-Encoding は、CONNECT と HTTP/1.1 以外も含めて、Content-Length と共存すれば共存エラー、なければ既存の `Error::InvalidData("invalid Transfer-Encoding: empty or no final chunked coding")` になる
   - 未対応コーディングや framing fault はヘッダー段階で返り、リクエストボディを読み切らないため、呼び出し側は応答後に接続を閉じる (RFC 9112 Section 9.3)
   - リクエストのエンコーダーは chunked 以外の Transfer-Encoding と chunked が最終でない値を `InvalidHeaderValue` で拒否し、`gzip, chunked` を生成しない
@@ -76,7 +82,9 @@ let bytes = response.encode()?;
   - chunked 指定時は body の有無に関係なく chunked フレーミングと終端チャンクを生成する
 - Transfer-Encoding は HTTP/1.1 完全一致以外の version では送信側 (`encode_request` / `encode_request_headers` / `encode_response` / `encode_response_headers`) も受信側 (レスポンスの HEAD / 1xx / 204 / 304 と CONNECT 2xx を含む) も拒否する
   - version 検査で拒否する場合のエンコーダーのエラーは `InvalidHeaderValue`、デコーダーは `InvalidData` を返し、空の Transfer-Encoding も拒否する。デコーダーで version 検査より先に chunked 以外のコーディングを検出した場合は、既存の unsupported coding の `InvalidData` になる
-  - エンコーダーでは既存の検証が先行する場合はそのエラーを返す (CONNECT は `ConnectRequestWithContent`、1xx / 204 / 空ボディの 205 は `ForbiddenTransferEncoding`、TE と CL の共存は `ConflictingTransferEncodingAndContentLength`、205 の非空ボディは `encode_response` で `ForbiddenBodyFor205`、リクエストの空 TE は `InvalidHeaderValue` の既存 value)
+  - エンコーダーでは version 検査より先に Transfer-Encoding の構文検証 (パラメータ ABNF 違反、BWS など) を行い、エラー時は `InvalidHeaderValue` を返す
+  - エンコーダーでは、TE 構文検証が通った入力に対して version 検査より先に既存の検証が該当する場合はそのエラーを返す
+    - CONNECT は `ConnectRequestWithContent`、1xx / 204 / 空ボディの 205 は `ForbiddenTransferEncoding`、TE と CL の共存は `ConflictingTransferEncodingAndContentLength`、205 の非空ボディは `encode_response` で `ForbiddenBodyFor205`、リクエストの空 TE は `InvalidHeaderValue` の既存 value
   - 受信側で version 検査のエラーになった場合は framing fault であり、呼び出し側が接続を閉じる責務を持つ (RFC 9112 Section 6.1)
 - エンコーダーの HTTP/1.1 レスポンスでは、1xx / 204 / 205 を除く空の Transfer-Encoding を受理する (304 と HEAD はボディを抑止する)。1xx / 204 と空ボディの 205 の空の Transfer-Encoding は `ForbiddenTransferEncoding` になる (205 の非空ボディは `encode_response` が `ForbiddenBodyFor205`、`encode_response_headers` が `ForbiddenTransferEncoding` を返す)
 - デコーダーの HTTP/1.1 レスポンスでは、HEAD 応答と 304 は Content-Length と Transfer-Encoding の構文・重複・共存を検証したうえで `BodyKind::None` を返す。1xx / 204 は CONNECT 2xx を除き Content-Length と Transfer-Encoding を拒否する。CONNECT 2xx は `BodyKind::Tunnel` になる。205 を含むそれ以外の空の Transfer-Encoding は close-delimited として受理する
@@ -89,9 +97,9 @@ let bytes = response.encode()?;
   有効な `Transfer-Encoding: chunked` と Content-Length の共存は `ConflictingTransferEncodingAndContentLength` を優先して返す。
   未対応 coding や framing fault は共存エラーより先に `InvalidHeaderValue` になる
 - デコーダーは CONNECT リクエストでヘッダーのみと `Content-Length: 0` を受理する。RFC 9112 Section 6.3 item 5 の受信者向け例外として同一値の複数 Content-Length ヘッダー行とカンマ区切り `0, 0` も受理し、Transfer-Encoding と 0 以外の Content-Length を拒否する。
-  - Transfer-Encoding が chunked 以外のコーディングを含む場合は `invalid Transfer-Encoding: unsupported coding` の `InvalidData` になり、`UnsupportedTransferCoding` は返さない
+  - Transfer-Encoding の構文エラーがない場合、chunked 以外のコーディングを含む場合は `invalid Transfer-Encoding: unsupported coding` の `InvalidData` になり、`UnsupportedTransferCoding` は返さない
   - 重複 Content-Length の受理は送信側 (エンコーダー) が RFC 9110 Section 5.3 に従って拒否するのと非対称だが意図的である
-- HTTP/1.1 のレスポンスでは chunked 以外の Transfer-Encoding を close-delimited として扱い、body を生のまま送る。1xx / 204 は Transfer-Encoding と Content-Length を拒否し、205 は非空ボディと Transfer-Encoding を拒否する
+- HTTP/1.1 のレスポンスでは、構文エラーがない場合、chunked 以外の Transfer-Encoding を close-delimited として扱い、body を生のまま送る。1xx / 204 は Transfer-Encoding と Content-Length を拒否し、205 は非空ボディと Transfer-Encoding を拒否する (エンコーダーでは Transfer-Encoding の構文検証が通った後に拒否する)
 - 空の reason phrase は `Response::new` / `Response::with_version` で許容する
 - レスポンスの `body=None` は `encode_response` / `Response::encode` で、ボディを許すステータス (1xx / 204 / 304 以外。205 を含む) かつ Content-Length / Transfer-Encoding なし、
   `omit_body(true)` でない場合に `Content-Length: 0` を自動付与する。`body=None` は「ボディを送る意図がない」のまま維持され、`body_bytes()` では `Some(vec![])` と区別できるが、
@@ -108,7 +116,7 @@ let bytes = response.encode()?;
   Content-Length / Transfer-Encoding がなければボディを許すステータス (1xx / 204 / 304 以外。205 を含む) では `Content-Length: 0` を自動付与し、1xx / 204 / 304 では付与しない。
   既存の Content-Length N は 1xx / 204 なら `ForbiddenContentLength`、205 なら前後の OWS を除いた値が `0` なら受理・それ以外は `ForbiddenContentLength`、304 なら ABNF / 重複ヘッダー行の検証のみで受理する。
   それ以外のボディを許すステータスで N != 0 の場合は `ContentLengthMismatch` になる。
-  Transfer-Encoding は 1xx / 204 / 205 なら `ForbiddenTransferEncoding`、304 なら終端チャンクを出力せず、それ以外のボディを許すステータスでは chunked なら終端チャンクを出力する (chunked 以外は close-delimited のまま body を出力しない)。
+  Transfer-Encoding の構文検証が通った場合、1xx / 204 / 205 なら `ForbiddenTransferEncoding`、304 なら終端チャンクを出力せず、それ以外のボディを許すステータスでは chunked なら終端チャンクを出力する (chunked 以外は close-delimited のまま body を出力しない)。
   `omit_body(true)` なら chunked 終端チャンク出力を抑止し、body が空なら Content-Length の自動付与も抑止し、body が非空なら body 長から自動付与する。
   ボディを許すステータスと 304 では既存の Content-Length を保持でき、手動で表現長を設定できる (1xx / 204 / 205 / 304 の既存の禁止・制限は優先される)
 - CONNECT 2xx 応答は RFC 9110 Section 9.3.6 により Transfer-Encoding / Content-Length を送信できない。
@@ -306,7 +314,9 @@ CONNECT の content 禁止、1xx / 204 / 205 の制約を検証する。
   - HEAD 応答では `set_request_method("HEAD")` が body の解釈を決める。ただし HTTP/1.1 完全一致以外の version で Transfer-Encoding が付いている場合は version 検査が先にエラーになる
 - CONNECT リクエストは content を持たないため、デコーダーとエンコーダーは Transfer-Encoding と 0 以外の Content-Length を拒否する。デコーダーは受理した CONNECT (ヘッダーのみ / `Content-Length: 0`) をトンネルモードに遷移させ、エンコーダーはこれらの CONNECT (ヘッダーのみ / `Content-Length: 0` / 空ボディ) を受理する
 - デコーダーの `decode()` とストリーミング API は混在使用させない
-- エンコーダーとデコーダーで request-target 形式、Host、Transfer-Encoding、Content-Length の判定が食い違わないようにする。ただし Content-Length は、受信側が RFC 9112 Section 6.3 item 5 の例外として同一値の複数ヘッダー行と同一値のカンマ区切りリストを受理し、送信側が RFC 9110 Section 5.3 と 8.6 に従って重複ヘッダー行とカンマ区切りを拒否する意図的な非対称がある
+- エンコーダーとデコーダーで request-target 形式、Host、Transfer-Encoding、Content-Length の判定が食い違わないようにする
+  - Content-Length は、受信側が RFC 9112 Section 6.3 item 5 の例外として同一値の複数ヘッダー行と同一値のカンマ区切りリストを受理し、送信側が RFC 9110 Section 5.3 と 8.6 に従って重複ヘッダー行とカンマ区切りを拒否する意図的な非対称がある
+  - Transfer-Encoding は、受信者が RFC 9110 Section 5.6.3 の BWS (`=` 前後の OWS) を受理し、送信者が BWS を拒否する意図的な非対称がある
 
 ## ソースコードの対応関係
 

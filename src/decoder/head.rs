@@ -6,10 +6,12 @@ use crate::method::Method;
 use crate::status_code::StatusClass;
 use crate::validate::{
     is_valid_field_value, is_valid_protocol_version, is_valid_reason_phrase,
-    is_valid_request_target, is_valid_status_code, is_valid_token, trim_ows,
+    is_valid_request_target, is_valid_status_code, trim_ows,
 };
 use alloc::string::String;
 use alloc::vec::Vec;
+
+use super::body::{TransferEncodingResult, parse_transfer_encoding_for_response};
 
 /// HTTP ヘッダー操作のための共通トレイト
 pub trait HttpHead {
@@ -136,48 +138,29 @@ pub trait HttpHead {
     /// `Transfer-Encoding: chunked` → true
     ///
     /// RFC 9110 Section 5.3: 複数の同名ヘッダーは結合して単一のリストとして扱う。
+    ///
+    /// ヘッダー値の検証は decoder の Transfer-Encoding 解析と同じ規則で行う。
+    /// quoted-string 内のカンマとセミコロンはリスト / パラメータの区切りとして扱わない。
+    /// 不正な token、パラメータ ABNF 違反、重複 chunked、chunked のパラメータ、
+    /// 圧縮コーディング (compress / x-compress / deflate / gzip / x-gzip、ASCII 大文字小文字を
+    /// 区別しない) のパラメータは
+    /// false を返す。受信者向けの検証なので、RFC 9110 Section 5.6.3 の BWS
+    /// (`=` 前後の OWS) は受理する。`Transfer-Encoding: gzip, chunked` のように
+    /// 未対応の transfer-coding を含むだけでは false にせず、chunked が最後なら true を返す。
+    ///
+    /// このメソッドはヘッダー値だけを判定し、version 検査、HEAD / 304 の bodyless 判定、
+    /// Transfer-Encoding と Content-Length の共存チェックは行わない。そのため
+    /// `BodyKind` とは一般に一致しない (例: HEAD / 304 は `BodyKind::None` でも
+    /// chunked ヘッダーなら true になる)。
+    ///
+    /// 本実装は本リリース時点の RFC 9110 Section 5.6.3 / Section 10.1.4 と
+    /// RFC 9112 Section 6.1 / Section 6.3 / Section 7.1 / Section 7.2 に基づく。
+    /// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
     fn is_chunked(&self) -> bool {
-        // decoder の `parse_transfer_encoding_for_response` と同じ規則で検証する。
-        // 不正な token、重複 chunked、chunked のパラメータは false を返す。
-        let mut chunked_count = 0usize;
-        let mut last_is_chunked = false;
-
-        // get_headers() を使わず headers().iter() で直接走査し allocation を回避する
-        for (name, value) in self.headers() {
-            if name != "Transfer-Encoding" {
-                continue;
-            }
-            // OWS は SP / HTAB のみ (RFC 9110 Section 5.6.3) なので trim_ows を使う。
-            // str::trim() は NBSP (U+00A0) 等の Unicode 空白も除去するため、
-            // 前段プロキシ (ASCII OWS のみ) との解釈不一致で
-            // HTTP Request Smuggling (CWE-444) の足場となる。
-            for token in value.split(',') {
-                let token = trim_ows(token);
-                if token.is_empty() {
-                    continue;
-                }
-                let (base_coding, has_parameters) = match token.split_once(';') {
-                    Some((base, _)) => (trim_ows(base), true),
-                    None => (token, false),
-                };
-                if !is_valid_token(base_coding) {
-                    return false;
-                }
-                if base_coding.eq_ignore_ascii_case("chunked") {
-                    if has_parameters {
-                        return false;
-                    }
-                    chunked_count += 1;
-                    if chunked_count > 1 {
-                        return false;
-                    }
-                    last_is_chunked = true;
-                } else {
-                    last_is_chunked = false;
-                }
-            }
-        }
-        chunked_count == 1 && last_is_chunked
+        matches!(
+            parse_transfer_encoding_for_response(self.headers()),
+            Ok(TransferEncodingResult::Chunked)
+        )
     }
 }
 

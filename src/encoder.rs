@@ -3,7 +3,7 @@
 use crate::compression::{CompressionError, CompressionStatus, Compressor, NoCompression};
 use crate::decoder::{
     HttpHead, RequestTransferEncoding, TransferEncodingResult, has_transfer_encoding_header,
-    parse_transfer_encoding_for_request, parse_transfer_encoding_for_response,
+    parse_transfer_encoding_for_request_sender, parse_transfer_encoding_for_response_sender,
 };
 use crate::error::{EncodeError, Error};
 use crate::header_name::HeaderName;
@@ -139,7 +139,7 @@ fn estimate_request_capacity(request: &Request) -> Option<usize> {
     // chunked の場合、各チャンクの overhead (size 行 + CRLF) と終端チャンクを
     // 見積もりに含める。body が None / 空でも終端チャンク 5 バイトが必要。
     if matches!(
-        parse_transfer_encoding_for_request(HttpHead::headers(request)),
+        parse_transfer_encoding_for_request_sender(HttpHead::headers(request)),
         Ok(RequestTransferEncoding::Chunked)
     ) {
         total = total.checked_add(5)?;
@@ -179,7 +179,7 @@ fn estimate_response_capacity(response: &Response) -> Option<usize> {
     }
     // chunked の場合、各チャンクの overhead と終端チャンクを見積もりに含める。
     if body_will_be_encoded
-        && parse_transfer_encoding_for_response(HttpHead::headers(response))
+        && parse_transfer_encoding_for_response_sender(HttpHead::headers(response))
             == Ok(TransferEncodingResult::Chunked)
     {
         total = total.checked_add(5)?;
@@ -404,17 +404,21 @@ fn validate_headers(headers: &[(HeaderName, String)]) -> Result<(), EncodeError>
 
 /// Transfer-Encoding をリクエスト用に検証し、chunked フレーミングかどうかを返す。
 ///
-/// decoder と同じ解析を共有する。token 不正、重複 chunked、chunked のパラメータの
-/// 構文エラーは `InvalidHeaderValue` にする。HTTP/1.1 の非 CONNECT リクエストでは、
+/// decoder と要素解析を共有し、BWS だけ送信者向けに拒否する (decoder は受信者として BWS を受理する)。
+/// quoted-string 内のカンマとセミコロンはリスト / パラメータの区切りとして扱わない。
+/// token 不正、パラメータ ABNF 違反、重複 chunked、
+/// chunked のパラメータ、圧縮コーディングのパラメータ、送信者として禁止された BWS は
+/// `InvalidHeaderValue` にする。HTTP/1.1 の非 CONNECT リクエストでは、
 /// chunked 以外の coding を含む場合に `Error::UnsupportedTransferCoding` の Display を、
 /// chunked が最終でない場合に framing fault のメッセージを `InvalidHeaderValue` の
 /// value に使う。CONNECT と HTTP/1.1 以外のリクエストでは、既存どおり unsupported
 /// coding のメッセージに揃える。空の Transfer-Encoding は既存の空 TE エラーにする。
 ///
-/// 本実装は本リリース時点の RFC 9112 Section 6.1 と Section 6.3 item 4 に基づく。
+/// 本実装は本リリース時点の RFC 9110 Section 5.6.3 / Section 10.1.4 と
+/// RFC 9112 Section 6.1 / Section 6.3 item 4 / Section 7.1 / Section 7.2 に基づく。
 /// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
 fn transfer_encoding_for_request(request: &Request) -> Result<bool, EncodeError> {
-    let classification = parse_transfer_encoding_for_request(HttpHead::headers(request))
+    let classification = parse_transfer_encoding_for_request_sender(HttpHead::headers(request))
         .map_err(transfer_encoding_error)?;
     match classification {
         RequestTransferEncoding::Chunked => Ok(true),
@@ -449,10 +453,20 @@ fn transfer_encoding_for_request(request: &Request) -> Result<bool, EncodeError>
 }
 
 /// Transfer-Encoding をレスポンス用に検証する。
+///
+/// token 不正、パラメータ ABNF 違反、重複 chunked、chunked のパラメータ、
+/// 圧縮コーディングのパラメータ、送信者として禁止された BWS は `InvalidHeaderValue` に
+/// する。quoted-string 内のカンマとセミコロンはリスト / パラメータの区切りとして扱わない。
+/// 未知の transfer-coding の正当なパラメータは受理する。デコーダー (受信者) は BWS を受理するが、
+/// この送信者向け検証は拒否する。
+///
+/// 本実装は本リリース時点の RFC 9110 Section 5.6.3 / Section 10.1.4 と
+/// RFC 9112 Section 6.1 / Section 6.3 item 4 / Section 7.1 / Section 7.2 に基づく。
+/// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
 fn transfer_encoding_for_response(
     headers: &[(HeaderName, String)],
 ) -> Result<TransferEncodingResult, EncodeError> {
-    parse_transfer_encoding_for_response(headers).map_err(transfer_encoding_error)
+    parse_transfer_encoding_for_response_sender(headers).map_err(transfer_encoding_error)
 }
 
 /// decoder の Transfer-Encoding エラーを encoder のエラーに変換する。
@@ -814,7 +828,9 @@ fn validate_connect_request_framing(
 /// `gzip, chunked` を `Error::UnsupportedTransferCoding` の Display、`gzip` や
 /// `chunked, gzip` を framing fault のメッセージにし、CONNECT と HTTP/1.1 以外では
 /// 既存の unsupported coding メッセージを維持する。空の Transfer-Encoding は
-/// `empty or unsupported Transfer-Encoding` になる。
+/// `empty or unsupported Transfer-Encoding` になる。パラメータ ABNF 違反、
+/// chunked と圧縮コーディングのパラメータ、送信者として禁止された BWS も
+/// `InvalidHeaderValue` になる。
 /// Transfer-Encoding ヘッダーは HTTP/1.1 完全一致以外の version では拒否する
 /// (RFC 9112 Section 6.1)。
 ///
@@ -828,7 +844,8 @@ fn validate_connect_request_framing(
 /// カンマ区切り `0, 0` は `InvalidContentLengthValue`、Transfer-Encoding の未対応
 /// coding や空値は `InvalidHeaderValue` になる。
 ///
-/// 本実装は本リリース時点の RFC 9110 Section 9.3.6 に基づく。将来の RFC 改訂や
+/// 本実装は本リリース時点の RFC 9110 Section 5.6.3 / Section 9.3.6 / Section 10.1.4 と
+/// RFC 9112 Section 6.1 / Section 7.1 / Section 7.2 に基づく。将来の RFC 改訂や
 /// erratum で規則が変更される可能性がある。
 pub fn encode_request(request: &Request) -> Result<Vec<u8>, EncodeError> {
     // フィールドバリデーション
@@ -938,8 +955,10 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>, EncodeError> {
 /// Transfer-Encoding では呼び出し側がレスポンス後に接続を close する責務を持つ。
 /// Transfer-Encoding ヘッダーは HTTP/1.1 完全一致以外の version では拒否する
 /// (RFC 9112 Section 6.1)。
-/// 1xx / 204 / 空ボディの 205 の禁止は version 検査より先に判定し、
-/// 205 の非空ボディは `ForbiddenBodyFor205` が先行する。
+/// パラメータ ABNF 違反、chunked と圧縮コーディングのパラメータ、送信者として禁止された
+/// BWS は `InvalidHeaderValue` で拒否する。
+/// Transfer-Encoding の構文検証が通った場合、1xx / 204 / 空ボディの 205 の禁止は
+/// version 検査より先に判定し、205 の非空ボディは `ForbiddenBodyFor205` が先行する。
 ///
 /// # Content-Length の自動付与
 ///
@@ -969,7 +988,7 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>, EncodeError> {
 ///   ABNF 検証と重複ヘッダー行の検証のみで受理する。それ以外のボディを許すステータスでは、
 ///   N = 0 なら一致検証を通過し、N != 0 なら `omit_body(false)` の一致検証で
 ///   `ContentLengthMismatch` になる。
-/// - Transfer-Encoding がある場合、1xx / 204 / 205 では `ForbiddenTransferEncoding`、
+/// - Transfer-Encoding の構文検証が通った場合、1xx / 204 / 205 では `ForbiddenTransferEncoding`、
 ///   304 ではボディを送信しないため終端チャンクを出力しない。
 ///   それ以外のボディを許すステータスでは chunked なら終端チャンクを出力し、
 ///   chunked 以外なら close-delimited のまま body を出力しない。
@@ -993,8 +1012,9 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>, EncodeError> {
 /// `encode_response_headers` で Content-Length の自動付与を避け、
 /// Transfer-Encoding / Content-Length ヘッダーを持たないことを保証する。
 ///
-/// 本実装は本リリース時点の RFC 9110 Section 8.6 / 9.3.6 / 15.3.6 と
-/// RFC 9112 Section 6.1 / 6.3 に基づく。将来の RFC 改訂や erratum で規則が
+/// 本実装は本リリース時点の RFC 9110 Section 5.6.3 / Section 8.6 / Section 9.3.6 /
+/// Section 10.1.4 / Section 15.3.6 と RFC 9112 Section 6.1 / Section 6.3 /
+/// Section 7.1 / Section 7.2 に基づく。将来の RFC 改訂や erratum で規則が
 /// 変更される可能性がある。
 pub fn encode_response(response: &Response) -> Result<Vec<u8>, EncodeError> {
     // フィールドバリデーション
@@ -1234,7 +1254,9 @@ fn encode_chunks_capacity(chunks: &[&[u8]]) -> Option<usize> {
 /// `gzip, chunked` を `Error::UnsupportedTransferCoding` の Display、`gzip` や
 /// `chunked, gzip` を framing fault のメッセージにし、CONNECT と HTTP/1.1 以外では
 /// 既存の unsupported coding メッセージを維持する。空の Transfer-Encoding は
-/// `empty or unsupported Transfer-Encoding` になる。
+/// `empty or unsupported Transfer-Encoding` になる。パラメータ ABNF 違反、
+/// chunked と圧縮コーディングのパラメータ、送信者として禁止された BWS も
+/// `InvalidHeaderValue` になる。
 /// Transfer-Encoding ヘッダーは HTTP/1.1 完全一致以外の version では拒否する
 /// (RFC 9112 Section 6.1)。
 ///
@@ -1248,7 +1270,8 @@ fn encode_chunks_capacity(chunks: &[&[u8]]) -> Option<usize> {
 /// カンマ区切り `0, 0` は `InvalidContentLengthValue`、Transfer-Encoding の未対応
 /// coding や空値は `InvalidHeaderValue` になる。
 ///
-/// 本実装は本リリース時点の RFC 9110 Section 9.3.6 に基づく。将来の RFC 改訂や
+/// 本実装は本リリース時点の RFC 9110 Section 5.6.3 / Section 9.3.6 / Section 10.1.4 と
+/// RFC 9112 Section 6.1 / Section 7.1 / Section 7.2 に基づく。将来の RFC 改訂や
 /// erratum で規則が変更される可能性がある。
 pub fn encode_request_headers(request: &Request) -> Result<Vec<u8>, EncodeError> {
     // フィールドバリデーション
@@ -1330,7 +1353,10 @@ pub fn encode_request_headers(request: &Request) -> Result<Vec<u8>, EncodeError>
 /// RFC 9112 Section 6.2: Transfer-Encoding と Content-Length は同時に送信してはならない
 /// Transfer-Encoding ヘッダーは HTTP/1.1 完全一致以外の version では拒否する
 /// (RFC 9112 Section 6.1)。
-/// 1xx / 204 / 205 の禁止は version 検査より先に判定する。1xx / 204 は RFC 9112 Section 6.1、
+/// パラメータ ABNF 違反、chunked と圧縮コーディングのパラメータ、送信者として禁止された
+/// BWS は `InvalidHeaderValue` で拒否する。
+/// Transfer-Encoding の構文検証が通った場合、1xx / 204 / 205 の禁止は version 検査より先に判定する。
+/// 1xx / 204 は RFC 9112 Section 6.1、
 /// 205 は RFC 9110 Section 15.3.6 の content 禁止に基づく本実装の制約として
 /// Transfer-Encoding を拒否する。205 はボディを見ないため `ForbiddenTransferEncoding` になる。
 ///
@@ -1349,8 +1375,9 @@ pub fn encode_request_headers(request: &Request) -> Result<Vec<u8>, EncodeError>
 /// Content-Length ヘッダーはそのまま出力するため、呼び出し側が両方を持たないことを
 /// 保証する。
 ///
-/// 本実装は本リリース時点の RFC 9110 Section 8.6 / 9.3.6 / 15.3.6 と
-/// RFC 9112 Section 6.1 / 6.3 に基づく。将来の RFC 改訂や erratum で規則が
+/// 本実装は本リリース時点の RFC 9110 Section 5.6.3 / Section 8.6 / Section 9.3.6 /
+/// Section 10.1.4 / Section 15.3.6 と RFC 9112 Section 6.1 / Section 6.3 /
+/// Section 7.1 / Section 7.2 に基づく。将来の RFC 改訂や erratum で規則が
 /// 変更される可能性がある。
 pub fn encode_response_headers(response: &Response) -> Result<Vec<u8>, EncodeError> {
     // フィールドバリデーション

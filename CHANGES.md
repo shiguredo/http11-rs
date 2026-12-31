@@ -239,6 +239,11 @@
 - [FIX] `shiguredo_tokio_http11` の `AnyDecompressor::for_encoding` のエラーメッセージに生の制御文字が含まれるのを修正する
   - 未対応の Content-Encoding をエラーメッセージに埋め込む前に、制御文字、引用符、バックスラッシュなどを可視表現にエスケープする
   - @voluntas
+- [FIX] `Transfer-Encoding` のパラメータ ABNF を検証する
+  - 非 chunked の transfer-coding のパラメータを RFC 9110 Section 10.1.4 の ABNF で検証し、quoted-string 内のカンマとセミコロンを考慮してリストとパラメータを分割する
+  - chunked と圧縮コーディング (compress / x-compress / deflate / gzip / x-gzip) のパラメータを RFC 9112 Section 7.1 / 7.2 に従って拒否する
+  - 受信者は BWS (`=` 前後の OWS) を受理し、送信者は BWS を拒否する。`HttpHead::is_chunked()` も同じ受信者向け検証に揃える
+  - @voluntas
 
 ### misc
 

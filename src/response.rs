@@ -584,6 +584,13 @@ impl Response {
     /// - `Transfer-Encoding: gzip, chunked` → `true`
     /// - `Transfer-Encoding: chunked, gzip` → `false`
     ///
+    /// 受信者向け検証でヘッダー値が不正な場合は false を返す。未対応コーディングを含むだけでは
+    /// false にせず、chunked が最後なら true を返す。RFC 9110 Section 5.6.3 の BWS
+    /// (`=` 前後の OWS) は受理する。
+    ///
+    /// `encode()` / `encode_headers()` は送信者向け検証を使うため、BWS を含む
+    /// Transfer-Encoding は `InvalidHeaderValue` で拒否される。
+    ///
     /// 詳細は委譲先 `HttpHead::is_chunked` を参照。
     pub fn is_chunked(&self) -> bool {
         HttpHead::is_chunked(self)

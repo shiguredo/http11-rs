@@ -590,8 +590,9 @@ impl<D: Decompressor> ResponseDecoder<D> {
     /// 1xx / 204 以外の HEAD 応答と 304 は Transfer-Encoding と Content-Length の
     /// 存在を許可する (RFC 9112 Section 6.1 / RFC 9110 Section 8.6)。Transfer-Encoding
     /// の構文は RFC 9112 Section 6.1 と RFC 9110 Section 10.1.4、chunked の制約は
-    /// RFC 9112 Section 7.1、Content-Length の ABNF と値の異なる重複は RFC 9110
-    /// Section 8.6 と RFC 9112 Section 6.3 item 5、Transfer-Encoding と Content-Length
+    /// RFC 9112 Section 7.1、圧縮コーディングのパラメータ拒否は RFC 9112 Section 7.2、
+    /// 受信者の BWS 受理は RFC 9110 Section 5.6.3、Content-Length の ABNF と値の異なる重複は
+    /// RFC 9110 Section 8.6 と RFC 9112 Section 6.3 item 5、Transfer-Encoding と Content-Length
     /// の共存は RFC 9112 Section 6.3 item 3 に従って検証する。検証結果のボディ種別は
     /// 使わない。空の Transfer-Encoding と同一値の Content-Length 重複ヘッダー行は
     /// 受理する。HEAD 応答の Content-Length が同じリクエストを GET にした場合の表現長と
@@ -604,8 +605,9 @@ impl<D: Decompressor> ResponseDecoder<D> {
     /// Content-Length の不正は RFC 9112 Section 6.3 item 5、Transfer-Encoding と
     /// Content-Length の共存は item 3 に基づく。
     ///
-    /// 本実装は本リリース時点の RFC 9110 Section 8.6 と RFC 9112 Section 6.1 / 6.3 に
-    /// 基づく。将来の RFC 改訂や erratum で規則が変更される可能性がある。
+    /// 本実装は本リリース時点の RFC 9110 Section 5.6.3 / Section 8.6 / Section 10.1.4 と
+    /// RFC 9112 Section 6.1 / Section 6.3 / Section 7.1 / Section 7.2 に基づく。
+    /// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
     fn validate_bodyless_framing_headers(&self, status_code: u16) -> Result<(), Error> {
         // 1xx と 204 は Content-Length / Transfer-Encoding の送信が禁止されている
         // (RFC 9110 Section 8.6 / RFC 9112 Section 6.1)。本ライブラリは受信側でも

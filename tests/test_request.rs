@@ -736,3 +736,43 @@ fn test_request_is_chunked_htab_sp_trimmed() {
         .expect("リクエストのパース / 構築は成功するはず (実装バグ)");
     assert!(req.is_chunked(), "前後の SP は OWS として除去される");
 }
+
+/// Transfer-Encoding のパラメータ検証と、受信者の BWS 受理を is_chunked が反映すること
+#[test]
+fn test_request_is_chunked_te_parameter_validation() {
+    // 未知コーディングの正当なパラメータと受信者の BWS は受理する
+    for te_value in [
+        "foo; bar=\"a,b\", chunked",
+        "foo; bar=\"\", chunked",
+        "foo; bar = baz, chunked",
+    ] {
+        let req = Request::new(Method::POST, "/")
+            .expect("リクエストのパース / 構築は成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Transfer-Encoding"), te_value)
+            .expect("Transfer-Encoding の設定は成功するはず (実装バグ)");
+        assert!(
+            req.is_chunked(),
+            "Transfer-Encoding: {te_value:?} は chunked と判定されるはず (実装バグ)"
+        );
+    }
+
+    // パラメータエラーや圧縮コーディングのパラメータがある場合は false
+    for te_value in [
+        "gzip; foo=bar, chunked",
+        "foo; q, chunked",
+        "bad/token",
+        "chunked, chunked",
+        "chunked; q=1",
+        "chunked;",
+        "gzip; q=\"unterminated, chunked",
+    ] {
+        let req = Request::new(Method::POST, "/")
+            .expect("リクエストのパース / 構築は成功するはず (実装バグ)")
+            .header(HeaderName::from_static(b"Transfer-Encoding"), te_value)
+            .expect("Transfer-Encoding の設定は成功するはず (実装バグ)");
+        assert!(
+            !req.is_chunked(),
+            "Transfer-Encoding: {te_value:?} は chunked と判定されてはならない (実装バグ)"
+        );
+    }
+}
