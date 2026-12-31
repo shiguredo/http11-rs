@@ -22,6 +22,7 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub mod client;
 pub mod proxy;
 pub mod server;
+mod timeout;
 pub mod url;
 
 pub use url::{ParsedUrl, parse_url};

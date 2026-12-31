@@ -12,7 +12,7 @@ use std::time::Duration;
 use shiguredo_http11::{
     BodyKind, BodyProgress, Method, Request, RequestDecoder, RequestHead, Response, StatusCode,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -21,6 +21,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info};
 
 use crate::Error;
+use crate::timeout::{deadline_after, flush_with_timeout, write_all_with_timeout};
 
 pub mod compression;
 pub mod date;
@@ -64,7 +65,8 @@ pub struct ServerConfig {
     pub request_body_timeout: Duration,
     /// 1 回の `write_all` / `flush` のタイムアウト
     ///
-    /// 既定値は 30 秒。
+    /// 大きな応答は分割して書き込むため、書き込みが進み続ける限り送信全体の
+    /// 総時間は制限されない。既定値は 30 秒。
     pub write_timeout: Duration,
     /// 1 接続で処理する最大リクエスト数
     pub max_requests: u32,
@@ -261,13 +263,6 @@ where
     Ok(())
 }
 
-/// 現在時刻に `timeout` を加算した期限を返す
-///
-/// `checked_add` が失敗する極端な値では期限を設けない (`None`)。
-fn deadline_after(timeout: Duration) -> Option<Instant> {
-    Instant::now().checked_add(timeout)
-}
-
 /// デッドライン付きで 1 回読み取る
 ///
 /// デッドラインが `None` の場合はタイムアウトなしで待つ。
@@ -292,38 +287,6 @@ where
     match tokio::time::timeout(remaining, reader.read(buf)).await {
         Ok(result) => result.map(Some),
         Err(_) => Ok(None),
-    }
-}
-
-/// `write_timeout` 付きで `write_all` する
-async fn write_all_with_timeout<W>(
-    writer: &mut W,
-    data: &[u8],
-    timeout: Duration,
-) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    match tokio::time::timeout(timeout, writer.write_all(data)).await {
-        Ok(result) => result,
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "write timed out",
-        )),
-    }
-}
-
-/// `write_timeout` 付きで `flush` する
-async fn flush_with_timeout<W>(writer: &mut W, timeout: Duration) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    match tokio::time::timeout(timeout, writer.flush()).await {
-        Ok(result) => result,
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "write timed out",
-        )),
     }
 }
 
@@ -459,6 +422,11 @@ where
             if state.head.is_none() {
                 match decoder.decode_headers()? {
                     Some((h, k)) => {
+                        // ヘッダーが完了したので、ボディのデッドラインに切り替える。
+                        // Expect への応答書き込みもこのデッドラインの対象に含める。
+                        header_started = false;
+                        header_deadline = None;
+                        body_deadline = deadline_after(config.request_body_timeout);
                         match expect_action(&h) {
                             ExpectAction::Unsupported => {
                                 let response =
@@ -492,10 +460,6 @@ where
                             }
                             ExpectAction::None => {}
                         }
-                        // ヘッダーが完了したので、ボディのデッドラインに切り替える。
-                        header_started = false;
-                        header_deadline = None;
-                        body_deadline = deadline_after(config.request_body_timeout);
                         state.head = Some(h);
                         state.body_kind = Some(k);
                     }

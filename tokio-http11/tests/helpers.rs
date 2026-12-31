@@ -738,24 +738,12 @@ pub(crate) async fn start_reverse_proxy_with_options(
     debug: bool,
 ) -> (ProxyProcess, u16, Option<LogCapture>) {
     let logs = if debug { Some(LogCapture::new()) } else { None };
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("テスト reverse proxy の bind は成功するはず (実装バグ)");
-    let port = listener
-        .local_addr()
-        .expect("テスト reverse proxy の local_addr は成功するはず (実装バグ)")
-        .port();
     let config = ProxyConfig {
         upstream_url: format!("http://127.0.0.1:{upstream_port}"),
         max_connections: max_connections.unwrap_or_else(|| ProxyConfig::default().max_connections),
         ..Default::default()
     };
-    let task = tokio::spawn(async move {
-        if let Err(e) = serve_proxy(listener, config, std::future::pending()).await {
-            panic!("テスト reverse proxy がエラーで終了した: {e}");
-        }
-    });
-    (ProxyProcess(Some(task)), port, logs)
+    spawn_reverse_proxy(config, logs).await
 }
 
 /// 設定を指定して reverse proxy を in-process で起動する
@@ -763,6 +751,16 @@ pub(crate) async fn start_reverse_proxy_with_config(
     upstream_port: u16,
     mut config: ProxyConfig,
 ) -> (ProxyProcess, u16) {
+    config.upstream_url = format!("http://127.0.0.1:{upstream_port}");
+    let (proxy, port, _) = spawn_reverse_proxy(config, None).await;
+    (proxy, port)
+}
+
+/// reverse proxy を in-process で起動する
+async fn spawn_reverse_proxy(
+    config: ProxyConfig,
+    logs: Option<LogCapture>,
+) -> (ProxyProcess, u16, Option<LogCapture>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("テスト reverse proxy の bind は成功するはず (実装バグ)");
@@ -770,13 +768,12 @@ pub(crate) async fn start_reverse_proxy_with_config(
         .local_addr()
         .expect("テスト reverse proxy の local_addr は成功するはず (実装バグ)")
         .port();
-    config.upstream_url = format!("http://127.0.0.1:{upstream_port}");
     let task = tokio::spawn(async move {
         if let Err(e) = serve_proxy(listener, config, std::future::pending()).await {
-            panic!("テスト reverse proxy がエラーで終了した: {e}");
+            panic!("テスト reverse proxy がエラーで終了した: {e} (実装バグ)");
         }
     });
-    (ProxyProcess(Some(task)), port)
+    (ProxyProcess(Some(task)), port, logs)
 }
 
 /// ヘッダー終端 (`\r\n\r\n`) の位置を返す
@@ -785,17 +782,40 @@ pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 /// 接続が閉じるまで読み取り、`read_timeout` 以内に EOF になることを確認する
+///
+/// `read_timeout` は読み取り全体に対する期限で、読み取りごとの期限ではない。
 pub(crate) async fn assert_connection_closed(stream: &mut TcpStream, read_timeout: Duration) {
+    let closed = tokio::time::timeout(read_timeout, async {
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return,
+                Err(e) => panic!("接続の読み取りが予期しないエラーになった: {e} (実装バグ)"),
+            }
+        }
+    })
+    .await;
+    if closed.is_err() {
+        panic!("接続がタイムアウト内に閉じなかった (実装バグ)");
+    }
+}
+
+/// 接続が閉じるまで読み取り、受信したバイト列を返す
+pub(crate) async fn read_until_close(stream: &mut TcpStream, read_timeout: Duration) -> Vec<u8> {
+    let mut data = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
         match tokio::time::timeout(read_timeout, stream.read(&mut buf)).await {
-            Ok(Ok(0)) => return,
-            Ok(Ok(_)) => continue,
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => return,
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => data.extend_from_slice(&buf[..n]),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
             Ok(Err(e)) => panic!("接続の読み取りが予期しないエラーになった: {e} (実装バグ)"),
-            Err(_) => panic!("接続がタイムアウト内に閉じなかった (実装バグ)"),
+            Err(_) => panic!("接続の読み取りがタイムアウトした (実装バグ)"),
         }
     }
+    data
 }
 
 /// ヘッダー行に指定した行が完全一致で含まれるか確認する (大文字小文字は区別しない)

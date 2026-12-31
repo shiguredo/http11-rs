@@ -23,7 +23,7 @@ use shiguredo_http11::{
     ResponseDecoder, ResponseHead, StatusCode, encode_chunk, encode_request_headers,
     encode_response_headers,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufWriter, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -33,6 +33,7 @@ use tokio_rustls::client::TlsStream;
 use tracing::{debug, error, info};
 
 use crate::Error;
+use crate::timeout::{deadline_after, flush_with_timeout, write_all_with_timeout};
 
 /// リバースプロキシの設定
 #[derive(Debug, Clone)]
@@ -64,7 +65,8 @@ pub struct ProxyConfig {
     pub read_timeout: Duration,
     /// 1 回の `write_all` / `flush` のタイムアウト
     ///
-    /// 既定値は 30 秒。
+    /// 大きなリクエストや応答は分割して書き込むため、書き込みが進み続ける限り
+    /// 送信全体の総時間は制限されない。既定値は 30 秒。
     pub write_timeout: Duration,
     /// graceful shutdown 時に実行中タスクを待つタイムアウト
     pub shutdown_timeout: Duration,
@@ -617,25 +619,17 @@ impl Timeouts {
     }
 }
 
-/// 現在時刻に `timeout` を加算した期限を返す
-///
-/// `checked_add` が失敗する極端な値では期限を設けない (`None`)。
-fn deadline_after(timeout: Duration) -> Option<TokioInstant> {
-    TokioInstant::now().checked_add(timeout)
-}
-
 /// デッドラインと `read_timeout` を適用して 1 回読み取る
 ///
 /// デッドラインまでの残り時間と `read_timeout` の短い方を適用する。
 /// 期限を過ぎている場合は待たずにタイムアウトのエラーを返す。
-/// デッドラインが制限要因になってタイムアウトした場合は `deadline_message`、
-/// `read_timeout` が制限要因になってタイムアウトした場合は `"read timed out"` を返す。
+/// タイムアウトのエラーメッセージには `timeout_message` を使う。
 async fn read_with_timeout<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut [u8],
     deadline: Option<TokioInstant>,
     read_timeout: Duration,
-    deadline_message: &'static str,
+    timeout_message: &'static str,
 ) -> std::io::Result<usize> {
     let timeout = match deadline {
         None => read_timeout,
@@ -644,54 +638,16 @@ async fn read_with_timeout<R: AsyncRead + Unpin>(
             _ => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    deadline_message,
+                    timeout_message,
                 ));
             }
         },
     };
     match tokio::time::timeout(timeout, reader.read(buf)).await {
         Ok(result) => result,
-        Err(_) => {
-            let message = match deadline {
-                Some(deadline) => match deadline.checked_duration_since(TokioInstant::now()) {
-                    Some(remaining) if !remaining.is_zero() => "read timed out",
-                    _ => deadline_message,
-                },
-                None => "read timed out",
-            };
-            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
-        }
-    }
-}
-
-/// `write_timeout` 付きで `write_all` する
-async fn write_all_with_timeout<W>(
-    writer: &mut W,
-    data: &[u8],
-    timeout: Duration,
-) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    match tokio::time::timeout(timeout, writer.write_all(data)).await {
-        Ok(result) => result,
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            "write timed out",
-        )),
-    }
-}
-
-/// `write_timeout` 付きで `flush` する
-async fn flush_with_timeout<W>(writer: &mut W, timeout: Duration) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    match tokio::time::timeout(timeout, writer.flush()).await {
-        Ok(result) => result,
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "write timed out",
+            timeout_message,
         )),
     }
 }
@@ -815,6 +771,10 @@ async fn handle_client(
     );
     debug!(count = req_head.headers().len(), "Received headers");
 
+    // リクエストヘッダーが完了した時点からボディのデッドラインを開始する。
+    // Expect への応答や 405 応答の書き込みもこのデッドラインの対象に含める。
+    let body_deadline = deadline_after(timeouts.request_body);
+
     // CONNECT (RFC 9110 Section 9.3.6) のうち受理されたもの (ヘッダーのみ /
     // Content-Length: 0) は、reverse proxy の責務外 (任意宛先へのトンネル化は
     // forward proxy 機能) という設計判断により 405 Method Not Allowed で拒否する。
@@ -859,7 +819,6 @@ async fn handle_client(
     // リクエストボディとトレーラーを収集
     let mut request_body = Vec::new();
     let mut request_trailers = Vec::new();
-    let body_deadline = deadline_after(timeouts.request_body);
     if !matches!(req_body_kind, BodyKind::None) {
         'outer: loop {
             loop {
@@ -1230,7 +1189,8 @@ async fn stream_response_on_connection(
                             .await?;
                         flush_with_timeout(upstream, timeouts.write).await?;
                     }
-                    // 101 のトンネル転送のタイムアウトは別 issue で扱う。
+                    // 101 後のトンネルは長期間の接続を前提とするため、ここでは
+                    // アイドルタイムアウトを設けず双方向転送を続ける。
                     tokio::io::copy_bidirectional(downstream.get_mut(), upstream).await?;
                     return Ok(false);
                 }

@@ -98,9 +98,9 @@ serve_http(listener, AppHandler, shutdown_signal(), config).await?;
 - `serve_http()` / `serve_https()` は `shutdown` の Future が完了するまで接続を受け付ける。完了後は実行中のタスクを `shutdown_timeout` まで待つ
 - Keep-Alive、`Connection: close`、リクエストボディの読み取り、`Expect: 100-continue` はサーバーが処理する
 - 受理された CONNECT (ヘッダーのみ / `Content-Length: 0`) はサーバーが 501 Not Implemented を返し、接続を閉じる。受理されない CONNECT (content を宣言する場合や Content-Length / Transfer-Encoding が不正な場合) はデコードエラーになり接続を閉じる (HTTP 400 応答は未実装)
-- リクエストのヘッダー受信開始から完了までは `request_header_timeout`、ボディ完了までは `request_body_timeout`、すべての書き込みは `write_timeout` で打ち切る。`keep_alive_timeout` は次のリクエストの先頭バイトを待つアイドル待機にだけ適用する
+- リクエストのヘッダー受信開始から完了までは `request_header_timeout`、ボディ完了までは `request_body_timeout`、すべての書き込みは `write_timeout` で打ち切る。`keep_alive_timeout` は接続直後とリクエスト完了後に次のリクエストの先頭バイトを待つアイドル待機にだけ適用する
 - `ServerConfig` のデフォルト値
-  - `keep_alive_timeout`: 60 秒 (次のリクエストの先頭バイトを待つアイドル待機)
+  - `keep_alive_timeout`: 60 秒 (接続直後と次のリクエストの先頭バイトを待つアイドル待機)
   - `request_header_timeout`: 30 秒
   - `request_body_timeout`: 300 秒
   - `write_timeout`: 30 秒
