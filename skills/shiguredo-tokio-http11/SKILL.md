@@ -60,14 +60,14 @@ assert_eq!(response.status_code(), 200);
 - HTTPS は `client::https_request()` を使う。証明書検証にはプラットフォーム標準の証明書ストアを使う
 - 第 3 引数のメソッドは `ResponseDecoder` に渡す。HEAD と CONNECT の応答を正しく判定するため、送信したリクエストのメソッドを必ず渡す
 - 応答の Content-Encoding は gzip / deflate / zstd を自動で展開する。`client::decompressor::supported_encodings()` が返す値を `Accept-Encoding` に使う
-- Content-Encoding は最初のヘッダーだけを参照し、カンマ区切りの chained encoding には対応しない
+- すべての Content-Encoding ヘッダーとカンマ区切りのチェーンを適用順として扱い、逆順に展開する。`identity` はスキップし、未知のコーディングはエラーになる。空白は ASCII OWS (SP / HTAB) のみを受理する
 - 100 Continue や 103 Early Hints は読み飛ばし、101 Switching Protocols は最終応答として扱う
 - 接続、TLS ハンドシェイク、1 回の write_all / flush / read の個別タイムアウトは 30 秒
 - リクエスト送信の開始からレスポンスのボディ完了までの総時間上限は既定 300 秒 (`ClientConfig::total_timeout`)。connect と TLS ハンドシェイクはこの上限に含まれない
 - 総時間上限を変える場合は `ClientConfig` を渡して `client::http_request_with_config()` / `client::https_request_with_config()` を使う。期限を超えると `total timeout exceeded` で失敗する
 - `ClientConfig::total_timeout` が 0 の場合は `total_timeout must be greater than zero`、期限を計算できない場合は `total_timeout is too large` で接続前に失敗する
-- 展開後のボディサイズは 64 MiB が上限
-- 展開器単体を使う場合は `client::decompressor::AnyDecompressor::for_encoding()` を使う。未知のエンコーディングはエラーになる
+- 展開後のボディサイズは 64 MiB が上限。Content-Encoding のチェーンでは中間段の累積入力と段間の未消費データも 64 MiB が上限
+- 展開器単体を使う場合は `client::decompressor::AnyDecompressor::for_encoding()` を使う。単一トークン専用で、未知のエンコーディングはエラーになる。チェーンを扱う場合は `shiguredo_http11::content_encoding::ContentEncoding::parse` でリストを解析し、各コーディングについて `for_encoding` を使う
 
 ## サーバー
 
@@ -181,7 +181,7 @@ assert_eq!(url.path(), "/path?q=1");
 ## ソースコードの対応関係
 
 - `tokio-http11/src/client.rs` / `tokio-http11/src/client/transport.rs`: 1 リクエストの送受信と応答デコード
-- `tokio-http11/src/client/decompressor.rs`: gzip / deflate / zstd の展開器と `AnyDecompressor`
+- `tokio-http11/src/client/decompressor.rs`: gzip / deflate / zstd の展開器、`AnyDecompressor`、Content-Encoding のチェーン展開器
 - `tokio-http11/src/server.rs`: accept ループ、Keep-Alive、同時接続数、graceful shutdown、`Handler`
 - `tokio-http11/src/server/compression.rs`: Accept-Encoding の選択と一括圧縮
 - `tokio-http11/src/server/date.rs`: HTTP-date の整形

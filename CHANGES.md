@@ -219,6 +219,10 @@
   - ヘッダー完了・ボディ完了までの総時間上限と、すべての `write_all` / `flush` のタイムアウトを追加する
   - `keep_alive_timeout` を接続直後とリクエスト完了後のアイドル待機に限定する
   - @voluntas
+- [FIX] `shiguredo_tokio_http11` の client が複数の Content-Encoding ヘッダーとカンマ区切りのチェーンを正しく展開するようにする
+  - すべての Content-Encoding ヘッダーを受信順に結合し、既存の `ContentEncoding::parse` で解析して適用順の逆に展開する
+  - `identity` はスキップし、未知のコーディングはエラーにする。チェーンの中間段の累積データも 64 MiB を上限とする
+  - @voluntas
 
 ### misc
 

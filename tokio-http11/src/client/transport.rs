@@ -2,12 +2,12 @@
 //!
 //! `ResponseDecoder` のストリーミング API
 //! (`decode_headers` + `peek_body` / `consume_body` / `progress`) と
-//! `Decompressor` トレイト実装 (`AnyDecompressor`) を組み合わせ、
+//! `Decompressor` トレイト実装 (`DecompressorChain`) を組み合わせ、
 //! `BodyKind::None` / `Length` / `Chunked` / `CloseDelimited` / `Tunnel` の
 //! 各経路を網羅しつつ、Content-Encoding に応じた展開もストリーミングで行う実装例。
 //!
 //! 本ファイルは `peek_body()` で raw な圧縮バイト列を取得し、
-//! `AnyDecompressor::decompress` で 8 KiB 単位の出力バッファに段階的に展開する
+//! `DecompressorChain::decompress` で 8 KiB 単位の出力バッファに段階的に展開する
 //! 経路を示す (peek_body と Decompressor を手動で連携させる典型パターン)。
 //! 一方 `ResponseDecoder::peek_body_decompressed` を使う経路は integration test
 //! 側 (`tests/nginx_streaming.rs::peek_body_decompressed_streams_gzip`) で示す。
@@ -18,7 +18,7 @@ use std::time::Duration;
 use rustls::ClientConfig as RustlsClientConfig;
 use rustls::pki_types::ServerName;
 use rustls_platform_verifier::ConfigVerifierExt;
-use shiguredo_http11::compression::{CompressionStatus, Decompressor, NoCompression};
+use shiguredo_http11::compression::{CompressionStatus, Decompressor};
 use shiguredo_http11::{BodyKind, BodyProgress, Response, ResponseDecoder, ResponseHead};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -26,7 +26,7 @@ use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tracing::info;
 
-use super::decompressor::AnyDecompressor;
+use super::decompressor::{DecompressorChain, MAX_DECOMPRESSED_BODY};
 use super::{ClientConfig, TOTAL_TIMEOUT_TOO_LARGE};
 
 /// クライアントのエラー型
@@ -53,12 +53,6 @@ const REQUEST_WRITE_TIMED_OUT: &str = "request write timed out";
 const REQUEST_FLUSH_TIMED_OUT: &str = "request flush timed out";
 /// 読み取りの個別タイムアウトメッセージ
 const READ_TIMED_OUT: &str = "read timed out";
-/// 展開後のボディサイズ上限
-///
-/// `ResponseDecoder` の `max_body_size` は圧縮後のバイト数に適用されるため、
-/// 展開後のサイズは別途制限する。圧縮爆弾によるメモリ枯渇を防ぐ。
-const MAX_DECOMPRESSED_BODY: usize = 64 * 1024 * 1024;
-
 /// 個別タイムアウトと総時間上限までの残り時間の短い方を返す
 ///
 /// 残り時間が 0 または期限を過ぎている場合は None を返す。
@@ -333,7 +327,7 @@ where
 /// 展開を担当する。`body` には展開済みのバイト列が蓄積される。
 struct ResponseSession {
     decoder: ResponseDecoder,
-    decompressor: AnyDecompressor,
+    decompressor: DecompressorChain,
     head: Option<ResponseHead>,
     body_kind: Option<BodyKind>,
     body: Vec<u8>,
@@ -348,7 +342,7 @@ impl ResponseSession {
         decoder.set_request_method(request_method);
         Self {
             decoder,
-            decompressor: AnyDecompressor::None(NoCompression::new()),
+            decompressor: DecompressorChain::identity(),
             head: None,
             body_kind: None,
             body: Vec::new(),
@@ -382,22 +376,18 @@ impl ResponseSession {
                 continue;
             }
 
-            // RFC 9110 Section 8.4 では Content-Encoding に複数値 (chained encoding,
-            // 例: `gzip, deflate`) や複数ヘッダーが許される。本サンプルでは
-            // 1) 最初の Content-Encoding ヘッダーのみを参照する
-            // 2) chained encoding の値 (カンマ区切り) は AnyDecompressor::for_encoding
-            //    で「未知のエンコーディング」として弾く
-            // という単純化を行っている。実用上ほぼ単一 encoding なので問題は少ないが、
-            // chained encoding に対応する場合は値をカンマで分割し各 encoding を順に
-            // 適用するパイプラインを組む必要がある (本サンプルのスコープ外)。
-            let encoding = head
+            // RFC 9110 Section 8.4 の Content-Encoding は適用順のコーディング
+            // リストで、Section 5.3 により複数の同名フィールド行も受信順に
+            // 結合される。すべてのヘッダー値を順に集め、展開器チェーンを構築する。
+            let encoding_values: Vec<&str> = head
                 .headers()
                 .iter()
-                .find(|(name, _)| name == "Content-Encoding")
-                .map(|(_, v)| v.as_str())
-                .unwrap_or("");
-            self.decompressor = AnyDecompressor::for_encoding(encoding)?;
-            self.encoding_label = encoding.to_string();
+                .filter(|(name, _)| name == "Content-Encoding")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            self.decompressor =
+                DecompressorChain::for_encoding_values(encoding_values.iter().copied())?;
+            self.encoding_label = encoding_values.join(", ");
 
             self.headers_at = Some(Instant::now());
             self.head = Some(head);
@@ -530,7 +520,7 @@ fn append_decompressed(
 /// 同じ結果を返すしかない (decompressor が input/output 不足を訴えている)
 /// ため無限ループ防止のために return する。
 fn decompress_chunk(
-    decompressor: &mut AnyDecompressor,
+    decompressor: &mut DecompressorChain,
     input: &[u8],
     output_buf: &mut [u8],
     body: &mut Vec<u8>,
@@ -572,7 +562,7 @@ fn decompress_chunk(
 /// `produced = 0` (input 空なので consumed も自明に 0) を観測したら drain 完了。
 /// `OutputFull { 0, 0 }` 等の degenerate ケースでも無限ループしない。
 fn drain_decompressor(
-    decompressor: &mut AnyDecompressor,
+    decompressor: &mut DecompressorChain,
     output_buf: &mut [u8],
     body: &mut Vec<u8>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
