@@ -4,7 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-tokio-http11-decoder-error-responses
 - Polished: {YYYY-MM-DD}
-- Deps-Open: 0144
+- Deps-Closed: 0144
 
 ## 目的
 
