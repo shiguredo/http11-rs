@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use shiguredo_http11::Request;
+use shiguredo_http11::{Request, Response};
 use shiguredo_tokio_http11::client::{
     ClientConfig, http_request, http_request_with_config, https_request_with_config,
 };
@@ -65,7 +65,8 @@ async fn abort_server(server: JoinHandle<()>) {
 }
 
 /// 1 接続だけ受け付けて固定の応答を返すローカルサーバーを起動する
-async fn spawn_single_response_server(response: &'static [u8]) -> (u16, JoinHandle<()>) {
+async fn spawn_single_response_server(response: impl AsRef<[u8]>) -> (u16, JoinHandle<()>) {
+    let response = response.as_ref().to_vec();
     let (listener, port) = bind_local_listener().await;
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener
@@ -74,7 +75,7 @@ async fn spawn_single_response_server(response: &'static [u8]) -> (u16, JoinHand
             .expect("テストサーバーの接続受付は成功するはず (実装バグ)");
         read_request_headers(&mut stream).await;
         stream
-            .write_all(response)
+            .write_all(&response)
             .await
             .expect("テストサーバーの応答送信は成功するはず (実装バグ)");
         stream
@@ -83,6 +84,33 @@ async fn spawn_single_response_server(response: &'static [u8]) -> (u16, JoinHand
             .expect("テストサーバーの応答 flush は成功するはず (実装バグ)");
     });
     (port, server)
+}
+
+/// Content-Encoding ヘッダーとボディから固定レスポンスを組み立てる
+fn response_with_encoding(encoding_values: &[&str], body: &[u8]) -> Vec<u8> {
+    let mut response = b"HTTP/1.1 200 OK\r\n".to_vec();
+    for value in encoding_values {
+        response.extend_from_slice(format!("Content-Encoding: {value}\r\n").as_bytes());
+    }
+    response.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    response.extend_from_slice(b"Connection: close\r\n\r\n");
+    response.extend_from_slice(body);
+    response
+}
+
+/// 1 接続 1 応答のローカルサーバーへリクエストを送り、結果を返す
+async fn request_single_response(response: Vec<u8>) -> Result<Response, String> {
+    let (port, server) = spawn_single_response_server(response).await;
+    let request_bytes = build_get_request();
+    let result = tokio::time::timeout(
+        READ_TIMEOUT,
+        http_request("127.0.0.1", port, "GET", &request_bytes),
+    )
+    .await
+    .expect("クライアントの受信がタイムアウトした (実装バグ)")
+    .map_err(|e| e.to_string());
+    abort_server(server).await;
+    result
 }
 
 /// 平文 HTTP の 1 リクエスト / 1 レスポンスが非同期に処理されること
@@ -112,6 +140,91 @@ async fn http_request_receives_response() {
         .await
         .expect("テストサーバーが時間内に終了しなかった")
         .expect("テストサーバーがパニックした");
+}
+
+/// 複数の Content-Encoding ヘッダーが受信順に処理される
+#[tokio::test]
+async fn multiple_content_encoding_headers_are_decoded_in_order() {
+    let original = b"multiple Content-Encoding header values ".repeat(20);
+    let gzip = noflate::gzip::compress(&original)
+        .expect("テストデータの gzip 圧縮は成功するはず (実装バグ)");
+    let response = request_single_response(response_with_encoding(&["identity", "gzip"], &gzip))
+        .await
+        .expect("複数の Content-Encoding ヘッダーの応答は成功するはず (実装バグ)");
+    assert_eq!(
+        response.body_bytes().unwrap_or(&[]),
+        original.as_slice(),
+        "identity と gzip の複数ヘッダーが 1 回だけ展開されるはず (実装バグ)"
+    );
+
+    let deflate = noflate::zlib::compress(&gzip)
+        .expect("テストデータの deflate 圧縮は成功するはず (実装バグ)");
+    let response = request_single_response(response_with_encoding(&["gzip", "deflate"], &deflate))
+        .await
+        .expect("2 つの非 identity ヘッダーの応答は成功するはず (実装バグ)");
+    assert_eq!(
+        response.body_bytes().unwrap_or(&[]),
+        original.as_slice(),
+        "2 つの非 identity ヘッダーが受信順に展開されるはず (実装バグ)"
+    );
+}
+
+/// Content-Encoding のチェーンが逆順に展開される
+#[tokio::test]
+async fn chained_content_encoding_is_decoded_in_reverse_order() {
+    let original = b"chained Content-Encoding value ".repeat(20);
+    let gzip = noflate::gzip::compress(&original)
+        .expect("テストデータの gzip 圧縮は成功するはず (実装バグ)");
+
+    let deflate = noflate::zlib::compress(&gzip)
+        .expect("テストデータの deflate 圧縮は成功するはず (実装バグ)");
+    let response = request_single_response(response_with_encoding(&["gzip, deflate"], &deflate))
+        .await
+        .expect("gzip, deflate のチェーン応答は成功するはず (実装バグ)");
+    assert_eq!(
+        response.body_bytes().unwrap_or(&[]),
+        original.as_slice(),
+        "gzip, deflate が逆順に展開されるはず (実装バグ)"
+    );
+
+    let zstd = shiguredo_zstd::encoder::encode(&gzip)
+        .expect("テストデータの zstd 圧縮は成功するはず (実装バグ)");
+    let response = request_single_response(response_with_encoding(&["gzip, zstd"], &zstd))
+        .await
+        .expect("gzip, zstd のチェーン応答は成功するはず (実装バグ)");
+    assert_eq!(
+        response.body_bytes().unwrap_or(&[]),
+        original.as_slice(),
+        "gzip, zstd が逆順に展開されるはず (実装バグ)"
+    );
+}
+
+/// 未知の Content-Encoding はエラーになる
+#[tokio::test]
+async fn unknown_content_encoding_is_rejected() {
+    let error = request_single_response(response_with_encoding(&["br"], b"ok"))
+        .await
+        .expect_err("未知の Content-Encoding は失敗するはず (実装バグ)");
+    assert!(
+        error.contains("unsupported Content-Encoding: br"),
+        "未知のコーディングのエラーメッセージが異なる: {error} (実装バグ)"
+    );
+}
+
+/// Content-Encoding の前に付いた Unicode 空白は OWS として受理されない
+#[tokio::test]
+async fn content_encoding_with_non_ascii_ows_is_rejected() {
+    let error = request_single_response(response_with_encoding(&["\u{00A0}gzip"], b"ok"))
+        .await
+        .expect_err("Unicode 空白を含む Content-Encoding は失敗するはず (実装バグ)");
+    assert!(
+        error.contains("invalid Content-Encoding"),
+        "不正な Content-Encoding のエラーメッセージが異なる: {error} (実装バグ)"
+    );
+    assert!(
+        !error.contains('\u{00A0}'),
+        "エラーメッセージに Unicode 空白が含まれてはならない: {error} (実装バグ)"
+    );
 }
 
 /// 設定を指定した平文 HTTP の 1 リクエスト / 1 レスポンスが期限内に成功する

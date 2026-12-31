@@ -219,6 +219,11 @@
   - ヘッダー完了・ボディ完了までの総時間上限と、すべての `write_all` / `flush` のタイムアウトを追加する
   - `keep_alive_timeout` を接続直後とリクエスト完了後のアイドル待機に限定する
   - @voluntas
+- [FIX] `shiguredo_tokio_http11` の client が複数の Content-Encoding ヘッダーとカンマ区切りのチェーンを正しく展開するようにする
+  - すべての Content-Encoding ヘッダーを受信順に結合し、既存の `ContentEncoding::parse` で解析して適用順の逆に展開する
+  - `identity` はスキップし、未知のコーディングはエラーにする。チェーンでは各段で保持する未消費データと各段の累積入力が 64 MiB、同時に保持するデータが 128 MiB、全体で受け入れる累積データが 128 MiB、非 identity のコーディング数が 16 を上限とする
+  - zstd 展開器はストリーム終端後の非空入力をエラーにする
+  - @voluntas
 
 ### misc
 
