@@ -1,7 +1,7 @@
 # `AnyDecompressor::for_encoding` の Content-Encoding エラーメッセージに生の制御文字が含まれるのを修正する
 
 - Created: 2026-12-30
-- Completed: {YYYY-MM-DD}
+- Completed: 2027-01-01
 - Branch: feature/fix-client-content-encoding-error-log
 - Polished: 2027-01-01
 - Deps-Closed: 0170
@@ -44,7 +44,7 @@
 - テスト:
   - `tokio-http11/src/client/decompressor.rs` の単体テストに、ESC、NUL、C1 制御文字 (`U+0080` / `U+009F`)、DEL、行区切り (`U+2028` / `U+2029`)、引用符、バックスラッシュ、結合文字、印字可能な ASCII、日本語 (NFC) を含む `for_encoding` のエラー `Display` を追加し、生の制御文字が含まれないこと、同じ方針の可視表現になること、引用符とバックスラッシュを除く印字可能文字が保持されることを確認する。
     - `U+2028` / `U+2029` は `trim()` で先頭・末尾から除去されるため、値の途中に含める。
-  - 同じ単体テストで、C1 制御文字を含む値を `DecompressorChain::for_encoding_values` に渡すと `ContentEncoding::parse` の固定エラーになり、その `Display` に生の制御文字が含まれないことを確認する。
+  - 単体テストで、C1 制御文字を含む値を `DecompressorChain::for_encoding_values` に渡すと `ContentEncoding::parse` の固定エラーになり、その `Display` に生の制御文字が含まれないことを確認する。
   - 既存の `tokio-http11/tests/client.rs` の未知コーディング (`br`) のエラーメッセージテストと、gzip / deflate / zstd のテストが成功することを確認する。
 
 ## 変更対象
@@ -69,3 +69,23 @@
 - issues/closed/0166-fix-decoder-error-display-control-chars.md
 - issues/closed/0170-fix-client-content-encoding-chain.md
 - issues/0175-fix-proxy-upstream-url-userinfo.md
+
+## 解決方法
+
+- `tokio-http11/src/client/decompressor.rs` に private の `escape_for_display` を追加し、`char::escape_debug` を文字単位で適用するようにした。
+  - C0 / C1 制御文字、DEL、行区切り (`U+2028` / `U+2029`)、引用符、バックスラッシュ、結合文字、variation selector などを可視表現に変換する。
+  - 引用符とバックスラッシュを除く印字可能な ASCII と日本語 (NFC) などの印字可能な Unicode はそのまま残し、前後に引用符を付けない。
+  - `str::escape_debug` は基底文字に続く結合文字を印字可能として保持するため、文字単位の `char::escape_debug` を使う。
+- `AnyDecompressor::for_encoding` の未対応コーディングのエラーメッセージに埋め込む値を、`escape_for_display` を通した値に変更した。
+  - 入力の `trim()` と ASCII 小文字化は従来どおり照合前に適用し、エラーメッセージには正規化後の値を埋め込む。
+  - `CompressionError` の variant と `AnyDecompressor` の公開 API のシグネチャは変更していない。`shiguredo_http11` に新しい公開 API は追加していない。
+  - 0170 以降、client のレスポンス受信経路は `ContentEncoding::parse` で検証済みのトークンだけを `for_encoding` に渡し、不正な token は生値を含まない固定メッセージで拒否する。この経路は変更していない。
+- `for_encoding` の doc に、エラーメッセージには正規化後の値を埋め込み、制御文字、引用符、バックスラッシュなどをエスケープして表示することを追記した。
+  `skills/shiguredo-tokio-http11/SKILL.md` と `CHANGES.md` の `## develop` の `[FIX]` も更新した。
+- テストを追加した。
+  - `tokio-http11/src/client/decompressor.rs` の単体テストで、ESC、NUL、CR/LF、タブ、C1 制御文字 (`U+0080` / `U+0085` / `U+009F`)、DEL、`U+2028` / `U+2029`、結合文字、variation selector、引用符、バックスラッシュ、印字可能な ASCII、日本語 (NFC)、`trim()` と ASCII 小文字化後の入力を検証した。
+  - 同じモジュールの単体テストで、C1 制御文字と `U+2028` を含む値のチェーン解析が `invalid Content-Encoding token` になること、未対応の `br` が `for_encoding` のエスケープ済みエラーになることを検証した。
+  - 既存の `tokio-http11/tests/client.rs` の `unknown_content_encoding_is_rejected` と gzip / deflate / zstd のテストは成功した。
+- 検証コマンド: `make fmt`、`make clippy`、`make check`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib`、`cargo test -p shiguredo_tokio_http11 --test client`、`cargo test -p shiguredo_tokio_http11 --no-run`、変更ファイルに対する `prek run --files` がすべて成功した。
+  - nginx を含む E2E テストはローカルで実行せず、CI の e2e-test で確認する。
+- review-diff-code を 3 周実施し、致命的・重要な指摘は 0 件だった。

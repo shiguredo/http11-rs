@@ -67,7 +67,8 @@ assert_eq!(response.status_code(), 200);
 - 総時間上限を変える場合は `ClientConfig` を渡して `client::http_request_with_config()` / `client::https_request_with_config()` を使う。期限を超えると `total timeout exceeded` で失敗する
 - `ClientConfig::total_timeout` が 0 の場合は `total_timeout must be greater than zero`、期限を計算できない場合は `total_timeout is too large` で接続前に失敗する
 - 展開後のボディサイズは 64 MiB が上限。Content-Encoding のチェーンでは各段で保持する未消費データと各段の累積入力が 64 MiB、チェーン全体で同時に保持するデータ (各段の未消費データと各展開器の内部バッファ) が 128 MiB、全体で受け入れる累積データが 128 MiB、非 identity のコーディング数は 16 が上限
-- 展開器単体を使う場合は `client::decompressor::AnyDecompressor::for_encoding()` を使う。単一トークン専用で、未知のエンコーディングはエラーになる。`for_encoding()` の `trim()` は従来どおり Unicode 空白も除去する。zstd 展開器はストリーム終端後の非空入力をエラーにする
+- 展開器単体を使う場合は `client::decompressor::AnyDecompressor::for_encoding()` を使う。単一トークン専用で、未知のエンコーディングはエラーになる。`for_encoding()` は入力を従来どおり `trim()` (Unicode 空白も除去) と ASCII 小文字化してから照合する。zstd 展開器はストリーム終端後の非空入力をエラーにする
+  - エラーメッセージには正規化後の値を埋め込み、制御文字、引用符、バックスラッシュなどをエスケープして表示する。引用符とバックスラッシュを除く印字可能な ASCII と日本語 (NFC) などの印字可能な Unicode は保持する
 - チェーンを扱う場合は `shiguredo_http11::content_encoding::ContentEncoding::parse` でリストを解析し、`identity` を除いた各コーディングについて `for_encoding` を使って適用順の逆に並べる (上限と終端検証は呼び出し側で必要)
 
 ## サーバー
