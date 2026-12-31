@@ -4,6 +4,7 @@
 //! - カスタム `nginx.conf` を `/etc/nginx/conf.d/default.conf` に bind mount した構成も組める
 //! - コンテナは `ContainerAsync` の Drop で自動停止する
 //! - Tokio ベースサーバーを in-process で起動し、curl で検証する
+//! - reverse proxy の 101 Upgrade トンネルとタイムアウトテスト用のヘルパーを提供する
 //! - tracing のログをテスト内で確認する
 //!
 //! # 接続方式について (published port を使わずコンテナ IP 直結にする理由)
@@ -63,7 +64,7 @@ use shiguredo_tokio_http11::server::date::format_http_date;
 use shiguredo_tokio_http11::server::tls::load_tls_acceptor;
 use shiguredo_tokio_http11::server::{Handler, ServerConfig, serve_http, serve_https};
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
@@ -827,4 +828,123 @@ pub(crate) fn has_header_line(header_block: &[u8], expected: &str) -> bool {
     String::from_utf8_lossy(header_block)
         .lines()
         .any(|line| line.trim().eq_ignore_ascii_case(expected))
+}
+
+/// Upgrade リクエスト
+pub(crate) const UPGRADE_REQUEST: &[u8] =
+    b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+
+/// 101 Switching Protocols 応答
+pub(crate) const UPGRADE_RESPONSE: &[u8] =
+    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+
+/// 接続からリクエストヘッダー終端まで読み取る
+pub(crate) async fn read_request_headers(conn: &mut TcpStream) -> Vec<u8> {
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while find_header_end(&received).is_none() {
+        let n = tokio::time::timeout(READ_TIMEOUT, conn.read(&mut chunk))
+            .await
+            .expect("上流のリクエスト受信がタイムアウトした (実装バグ)")
+            .expect("上流のリクエスト受信は成功するはず (実装バグ)");
+        assert!(n > 0, "上流へのリクエストが途中で切断された (実装バグ)");
+        received.extend_from_slice(&chunk[..n]);
+    }
+    received
+}
+
+/// 1 接続を受け付けてリクエストヘッダー終端まで読み取る
+pub(crate) async fn accept_and_read_headers(listener: &TcpListener) -> TcpStream {
+    let (mut conn, _) = tokio::time::timeout(READ_TIMEOUT, listener.accept())
+        .await
+        .expect("上流の接続受付がタイムアウトした (実装バグ)")
+        .expect("上流への接続受付は成功するはず (実装バグ)");
+    let _ = read_request_headers(&mut conn).await;
+    conn
+}
+
+/// upstream へ 101 Switching Protocols 応答を返す
+pub(crate) async fn write_101_response(conn: &mut TcpStream) {
+    conn.write_all(UPGRADE_RESPONSE)
+        .await
+        .expect("101 応答の送信は成功するはず (実装バグ)");
+    conn.flush()
+        .await
+        .expect("101 応答の flush は成功するはず (実装バグ)");
+}
+
+/// クライアントから Upgrade リクエストを送り、101 応答のヘッダーを読み取る
+///
+/// 101 のヘッダー終端以降に同時に受信したバイト列を返す。
+pub(crate) async fn open_upgrade_tunnel(proxy_port: u16) -> (TcpStream, Vec<u8>) {
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("reverse proxy への接続は成功するはず (実装バグ)");
+    client
+        .write_all(UPGRADE_REQUEST)
+        .await
+        .expect("Upgrade リクエストの送信は成功するはず (実装バグ)");
+    client
+        .flush()
+        .await
+        .expect("Upgrade リクエストの flush は成功するはず (実装バグ)");
+
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while find_header_end(&received).is_none() {
+        let n = tokio::time::timeout(READ_TIMEOUT, client.read(&mut chunk))
+            .await
+            .expect("101 応答の受信がタイムアウトした (実装バグ)")
+            .expect("101 応答の受信は成功するはず (実装バグ)");
+        assert!(n > 0, "101 応答が届く前に接続が閉じた (実装バグ)");
+        received.extend_from_slice(&chunk[..n]);
+    }
+    let header_end =
+        find_header_end(&received).expect("101 応答のヘッダー終端が見つからない (実装バグ)");
+    assert!(
+        received.starts_with(b"HTTP/1.1 101 "),
+        "101 応答が先頭にない: {:?}",
+        String::from_utf8_lossy(&received)
+    );
+    assert!(
+        has_header_line(&received[..header_end], "Connection: upgrade"),
+        "101 応答に Connection: upgrade が含まれない (実装バグ)"
+    );
+    assert!(
+        has_header_line(&received[..header_end], "Upgrade: websocket"),
+        "101 応答に Upgrade: websocket が含まれない (実装バグ)"
+    );
+    (client, received[header_end + 4..].to_vec())
+}
+
+/// 2 接続目のリクエストが 200 と `ok` で応答されるまで試行する
+///
+/// permit が解放されるまで accept ループが超過接続を破棄するため、固定時間待たずに
+/// 期限付きで試行を繰り返す。呼び出し側の upstream タスクが新しい接続で応答する前提。
+pub(crate) async fn wait_for_second_connection(proxy_port: u16) {
+    let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
+    loop {
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .expect("reverse proxy への接続は成功するはず (実装バグ)");
+        if client
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .is_ok()
+        {
+            let response = read_until_close(&mut client, Duration::from_secs(1)).await;
+            if response.starts_with(b"HTTP/1.1 200 ") {
+                assert!(
+                    response.ends_with(b"ok"),
+                    "2 接続目の応答ボディが一致しない (実装バグ)"
+                );
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "タイムアウト後に次の接続が受理されるはず (実装バグ)"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

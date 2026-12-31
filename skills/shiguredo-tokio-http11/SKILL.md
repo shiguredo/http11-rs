@@ -138,7 +138,9 @@ serve_proxy(listener, config, shutdown_signal()).await?;
 - `ProxyConfig` のデフォルト値は upstream URL が `https://example.com`、`max_connections` が 1024、`request_header_timeout` が 30 秒、`request_body_timeout` が 300 秒、`response_header_timeout` が 30 秒、`response_body_timeout` が 300 秒、`read_timeout` が 30 秒、`write_timeout` が 30 秒、`shutdown_timeout` が 30 秒
 - `max_connections` は 1 から `Semaphore::MAX_PERMITS` の範囲。範囲外は起動時にエラーになる
 - downstream の接続数は `max_connections` で制限する。upstream 接続プールはホストあたり最大 10 接続、アイドル 60 秒、最大生存 300 秒
-- リクエストヘッダー、リクエストボディ、upstream のレスポンスヘッダー、upstream のレスポンスボディはそれぞれの `*_timeout` の総時間上限で打ち切る。各 read には `read_timeout` と期限までの残り時間の短い方を、`write_all` / `flush` による書き込みには `write_timeout` を適用する (101 後のトンネル転送は対象外)
+- リクエストヘッダー、リクエストボディ、upstream のレスポンスヘッダー、upstream のレスポンスボディはそれぞれの `*_timeout` の総時間上限で打ち切る。各 read には `read_timeout` と期限までの残り時間の短い方を、`write_all` / `flush` による書き込みには `write_timeout` を適用する
+  - 101 後のトンネル転送では、`read_timeout` を接続全体のアイドルタイムアウトとして適用する。downstream / upstream のいずれかでデータを受信したとき、または書き込みが完了したときに期限を更新し、データの受信も書き込み処理の実行もない状態が `read_timeout` の間続くと閉じる。書き込み処理の実行中は `write_timeout` で有界なため、反対方向の read のアイドルタイムアウトでは打ち切らない。片方向だけが活性のトンネルも維持する
+  - 101 後のトンネル転送の `write_all` / `flush` と、EOF 時およびタイムアウト・エラー時の shutdown には `write_timeout` を適用する。片方向が EOF になった場合は書き込み先を shutdown し、逆方向の転送を継続する。タイムアウト時は HTTP エラー応答を送らず、書き込み先を shutdown してから両接続を閉じる。upstream 接続は正常終了・タイムアウトを問わずプールへ返さない
 - 以下はプロキシが処理する
   - hop-by-hop ヘッダーの除去と Via ヘッダーの付与
   - absolute-form から origin-form への request-target 変換

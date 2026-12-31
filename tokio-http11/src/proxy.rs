@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,7 @@ use shiguredo_http11::{
     ResponseDecoder, ResponseHead, StatusCode, encode_chunk, encode_request_headers,
     encode_response_headers,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufWriter, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -58,17 +59,22 @@ pub struct ProxyConfig {
     ///
     /// 既定値は 300 秒。
     pub response_body_timeout: Duration,
-    /// 1 回の read のタイムアウト
+    /// read の待機タイムアウトと 101 後のトンネルのアイドルタイムアウト
     ///
-    /// 各フェーズのデッドラインまでの残り時間とこの値の短い方を適用する。
-    /// 101 Switching Protocols 後のトンネル転送には適用しない。
-    /// 既定値は 30 秒。
+    /// 通常の HTTP 処理では、各フェーズのデッドラインまでの残り時間とこの値の
+    /// 短い方を 1 回の read に適用する。101 Switching Protocols 後のトンネル転送
+    /// では、接続全体のアイドルタイムアウトとして適用する。downstream / upstream の
+    /// いずれかでデータを受信したとき、または書き込みが完了したときに期限を更新し、
+    /// データの受信も書き込み処理の実行もない状態がこの値の間続くと閉じる。書き込み
+    /// 処理の実行中は `write_timeout` で有界なため、反対方向の read のアイドル
+    /// タイムアウトでは打ち切らない。既定値は 30 秒。
     pub read_timeout: Duration,
-    /// 1 回の `write_all` / `flush` のタイムアウト
+    /// 1 回の `write_all` / `flush` と 101 後のトンネルの `shutdown` のタイムアウト
     ///
     /// 大きなリクエストや応答は分割して書き込むため、書き込みが進み続ける限り
-    /// 送信全体の総時間は制限されない。101 Switching Protocols 後のトンネル
-    /// 転送には適用しない。既定値は 30 秒。
+    /// 送信全体の総時間は制限されない。101 Switching Protocols 後のトンネル転送の
+    /// write / flush と、EOF 時およびタイムアウト・エラー時の shutdown にも適用する。
+    /// 既定値は 30 秒。
     pub write_timeout: Duration,
     /// graceful shutdown 時に実行中タスクを待つタイムアウト
     pub shutdown_timeout: Duration,
@@ -592,9 +598,9 @@ const DEFAULT_REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// upstream のレスポンスボディの既定の総時間上限
 const DEFAULT_RESPONSE_BODY_TIMEOUT: Duration = Duration::from_secs(300);
-/// 1 回の read の既定のタイムアウト
+/// 通常の read の待機タイムアウトと 101 後のトンネルの接続全体のアイドルタイムアウトの既定値
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// 1 回の write_all / flush の既定のタイムアウト
+/// 1 回の write_all / flush と 101 後のトンネルの shutdown の既定のタイムアウト
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// proxy のハンドラーが使うタイムアウト設定
@@ -1127,6 +1133,216 @@ async fn forward_informational_response(
     Ok(())
 }
 
+/// 101 Switching Protocols 後のトンネルを双方向にコピーする
+///
+/// `read_timeout` は接続全体のアイドルタイムアウトとして使う。downstream / upstream の
+/// いずれかの方向でデータを受信したとき、または書き込みを完了したときにアイドル期限を
+/// 更新し、データの受信も書き込み処理の実行もない状態が `read_timeout` の間続く場合に
+/// 終了する。書き込み処理の実行中は `write_timeout` で有界なため、反対方向の read の
+/// アイドルタイムアウトでは打ち切らない。`write_timeout` は各方向の write / flush と
+/// EOF 時の shutdown に適用する。
+///
+/// 片方向が EOF になった場合は、その方向の書き込み先を shutdown し、もう片方向の
+/// 転送を継続する。タイムアウトまたは I/O エラーが発生した場合は、もう片方向の
+/// 転送も中断し、downstream / upstream の書き込み先を `write_timeout` 以下で shutdown
+/// してからエラーを返す。
+///
+/// 101 後のプロトコル移行は RFC 9110 Section 7.8 に基づく。接続全体のアイドル
+/// タイムアウトと書き込みタイムアウトは、101 後のトンネルが接続枠を無期限に占有
+/// するのを防ぐための本プロキシの設計判断である。RFC 9112 Section 9.5 は接続を
+/// タイムアウトさせる場合の graceful close を SHOULD とするが、タイムアウトの存在や
+/// 長さを要求していない。将来の RFC 改訂や erratum で 101 後のプロトコル移行の扱いが
+/// 変更される可能性がある。
+async fn copy_upgrade_tunnel(
+    downstream: &mut TcpStream,
+    upstream: &mut UpstreamStream,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) -> std::io::Result<()> {
+    let activity = TunnelActivity::new();
+    let result: std::io::Result<()> = {
+        let (downstream_reader, downstream_writer) = tokio::io::split(&mut *downstream);
+        let (upstream_reader, upstream_writer) = tokio::io::split(&mut *upstream);
+        tokio::try_join!(
+            copy_tunnel_direction(
+                downstream_reader,
+                upstream_writer,
+                &activity,
+                read_timeout,
+                write_timeout,
+            ),
+            copy_tunnel_direction(
+                upstream_reader,
+                downstream_writer,
+                &activity,
+                read_timeout,
+                write_timeout,
+            ),
+        )
+        .map(|_| ())
+    };
+    if result.is_err() {
+        // タイムアウトや I/O エラーでも graceful close を試みる。両方向の shutdown を
+        // write_timeout 以下に制限し、接続タスクの終了を遅延させ続けない。
+        let _ = tokio::join!(
+            tokio::time::timeout(write_timeout, downstream.shutdown()),
+            tokio::time::timeout(write_timeout, upstream.shutdown()),
+        );
+    }
+    result
+}
+
+/// トンネル転送の 1 回の read で使うバッファサイズ
+const TUNNEL_BUF_SIZE: usize = 8 * 1024;
+
+/// トンネル転送の接続全体のアイドル期限を管理する
+///
+/// 2 つのコピー future は `try_join!` で同じタスク上でポーリングされる。共有状態は
+/// `&TunnelActivity` を future に持たせるための interior mutability として
+/// `AtomicU64` / `AtomicUsize` で持つ。同一タスク上でのみ更新するため `Relaxed` で
+/// 十分であり、`TunnelActivity` 自体は `Sync` を保つ。
+struct TunnelActivity {
+    /// トンネル転送を開始した時刻
+    start: TokioInstant,
+    /// 最後にデータを受信した、または書き込みを完了した時刻 (開始からのナノ秒)
+    ///
+    /// 未記録の間は 0 として開始時刻から `read_timeout` を計測する。
+    last_activity_nanos: AtomicU64,
+    /// 進行中の書き込み数
+    ///
+    /// 書き込み中は `write_timeout` で有界なため、反対方向の read の
+    /// アイドルタイムアウトでは接続を閉じない。
+    active_writes: AtomicUsize,
+}
+
+impl TunnelActivity {
+    /// トンネル転送の活動記録を作成する
+    fn new() -> Self {
+        Self {
+            start: TokioInstant::now(),
+            last_activity_nanos: AtomicU64::new(0),
+            active_writes: AtomicUsize::new(0),
+        }
+    }
+
+    /// データを受信した、または書き込みを完了した時刻を記録する
+    fn record_activity(&self) {
+        let nanos = self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.last_activity_nanos.store(nanos, Ordering::Relaxed);
+    }
+
+    /// 書き込みの開始を記録する
+    fn begin_write(&self) {
+        self.active_writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 書き込みの終了を記録する
+    fn end_write(&self) {
+        self.active_writes.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// 進行中の書き込みがあるかどうかを返す
+    fn has_active_write(&self) -> bool {
+        self.active_writes.load(Ordering::Relaxed) > 0
+    }
+
+    /// 次にアイドルタイムアウトするまでの残り時間を返す
+    ///
+    /// いずれかの方向でデータを受信するか書き込みを完了していれば期限が延びる。
+    fn idle_remaining(&self, read_timeout: Duration) -> Duration {
+        let last_activity = Duration::from_nanos(self.last_activity_nanos.load(Ordering::Relaxed));
+        last_activity
+            .saturating_add(read_timeout)
+            .saturating_sub(self.start.elapsed())
+    }
+
+    /// read の待機に使うタイムアウトを返す
+    ///
+    /// 書き込み処理が実行中の場合は `write_timeout` で有界なため、反対方向の read の
+    /// アイドルタイムアウトを保留する。
+    fn read_wait_timeout(&self, read_timeout: Duration) -> Duration {
+        if self.has_active_write() {
+            read_timeout
+        } else {
+            self.idle_remaining(read_timeout)
+        }
+    }
+}
+
+/// トンネルの一方向をコピーする
+///
+/// read と write の進捗で接続全体のアイドル期限を更新し、write / flush と EOF 時の
+/// shutdown は `write_timeout` で打ち切る。`ErrorKind::Interrupted` の read は再試行する。
+async fn copy_tunnel_direction<R, W>(
+    mut reader: R,
+    mut writer: W,
+    activity: &TunnelActivity,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; TUNNEL_BUF_SIZE];
+    loop {
+        let remaining = activity.read_wait_timeout(read_timeout);
+        if remaining.is_zero() {
+            return Err(tunnel_timeout_error("upgrade tunnel idle timeout"));
+        }
+        let n = match tokio::time::timeout(remaining, reader.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                // もう片方向の受信でアイドル期限が延びている場合があるため、
+                // 期限を再計算してタイムアウトかどうかを判定する。
+                if activity.read_wait_timeout(read_timeout).is_zero() {
+                    return Err(tunnel_timeout_error("upgrade tunnel idle timeout"));
+                }
+                continue;
+            }
+        };
+        if n == 0 {
+            match tokio::time::timeout(write_timeout, writer.shutdown()).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(tunnel_timeout_error("upgrade tunnel shutdown timeout"));
+                }
+            }
+            return Ok(());
+        }
+        activity.record_activity();
+        write_tunnel_chunk(&mut writer, &buf[..n], activity, write_timeout).await?;
+        activity.record_activity();
+    }
+}
+
+/// トンネルの書き込みと flush を行い、進行中の書き込みを記録する
+async fn write_tunnel_chunk<W>(
+    writer: &mut W,
+    data: &[u8],
+    activity: &TunnelActivity,
+    write_timeout: Duration,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    activity.begin_write();
+    let result = async {
+        write_all_with_timeout(writer, data, write_timeout).await?;
+        flush_with_timeout(writer, write_timeout).await
+    }
+    .await;
+    activity.end_write();
+    result
+}
+
+/// トンネルのタイムアウトエラーを作る
+fn tunnel_timeout_error(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, message)
+}
+
 /// 接続上でリクエストを送信しレスポンスを転送
 /// 戻り値: 接続を再利用可能かどうか
 async fn stream_response_on_connection(
@@ -1192,9 +1408,17 @@ async fn stream_response_on_connection(
                             .await?;
                         flush_with_timeout(upstream, timeouts.write).await?;
                     }
-                    // 101 後のトンネルは長期間の接続を前提とするため、ここでは
-                    // アイドルタイムアウトを設けず双方向転送を続ける。
-                    tokio::io::copy_bidirectional(downstream.get_mut(), upstream).await?;
+                    // RFC 9110 Section 7.8: 101 Switching Protocols の後はプロトコルが
+                    // 切り替わる。接続全体のアイドルタイムアウト (read_timeout) と
+                    // 書き込みタイムアウト (write_timeout) は、トンネルが接続枠を
+                    // 無期限に占有するのを防ぐための本プロキシの設計判断である。
+                    copy_upgrade_tunnel(
+                        downstream.get_mut(),
+                        upstream,
+                        timeouts.read,
+                        timeouts.write,
+                    )
+                    .await?;
                     return Ok(false);
                 }
                 continue;
