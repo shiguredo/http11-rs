@@ -4,6 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-tokio-http11-decoder-error-responses
 - Polished: {YYYY-MM-DD}
+- Deps-Open: 0144
 
 ## 目的
 
@@ -36,18 +37,22 @@
 
 ## 設計方針
 
-- server 実装は、リクエストのデコードエラーを 400 Bad Request + `Connection: close` として返し、接続を閉じる。ヘッダーが長すぎる場合など、400 以外が適切なエラーがあるかを確認する。
+- server 実装は、リクエストのデコードエラーを 400 Bad Request + `Connection: close` として返し、接続を閉じる。0144 で追加される `Error::UnsupportedTransferCoding` は 501 にするか 400 に含めるかを 0144 完了後に決める。ヘッダーが長すぎる場合など、400 以外が適切なエラーがあるかを確認する。
 - reverse proxy は、下流リクエストのデコードエラーに 400、upstream response のデコードエラーに 502 を返し、いずれも `Connection: close` を付けて接続を閉じる。
-- 不正なリクエストの本文を読み切らずに 400 を返す場合、RFC 9112 Section 9.6 に従い接続を閉じる。レスポンス送信後に接続を再利用しない。
+- 不正なリクエストの本文を読み切らずに 400 を返す場合、RFC 9112 Section 9.3 に従い接続を閉じる (`Connection: close` の付与は Section 9.6)。レスポンス送信後に接続を再利用しない。
 - エラー応答を送るために、`tokio-http11` 側で `Error` の種別を判定するか、`Response` を構築して送信する。
 - `tokio-http11/tests/` に、colon 前空白、obs-fold、TE と CL の競合、Content-Length 不一致などの不正リクエストと、upstream の不正 response の結合テストを追加する。
 
 ## 完了条件
 
-- server 実装が不正なリクエストに 400 を返し、接続を閉じる
-- reverse proxy が不正な下流リクエストに 400 を返し、接続を閉じる
+- server 実装が不正なリクエストに 400 を返し、接続を閉じる (Transfer-Encoding の未対応コーディングの 400 / 501 は 0144 完了後に決める)
+- reverse proxy が不正な下流リクエストに 400 を返し、接続を閉じる (Transfer-Encoding の未対応コーディングの 400 / 501 は 0144 完了後に決める)
 - reverse proxy が不正な upstream response に 502 を返し、upstream 接続を閉じる
 - 正常な Keep-Alive と Upgrade 101 の既存テストが成功する
 - 400 / 502 の応答ヘッダーと接続終了を検証する結合テストがある
 - `make fmt && make clippy && make check && make test` が成功する
 - `CHANGES.md` の `## develop` に `[FIX]` を追記する
+
+## 関連 issue
+
+- issues/0144-fix-unsupported-transfer-coding.md (open。`UnsupportedTransferCoding` の追加元)
