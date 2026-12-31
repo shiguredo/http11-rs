@@ -518,11 +518,10 @@ pub(crate) fn trim_ows_start(s: &str) -> &str {
     &s[start..]
 }
 
-/// クォートを考慮したカンマ区切り分割
+/// 引用符を考慮したデリミタ分割
 ///
-/// delimiter (通常は `,`) で文字列を分割するが、引用符 (`"`) 内の
-/// delimiter は区切り文字として扱わない。escaped quote (`\"`) も
-/// 正しく処理する。
+/// `,` や `;` などの delimiter で文字列を分割するが、引用符 (`"`) 内の
+/// delimiter は区切り文字として扱わない。escaped quote (`\"`) も正しく処理する。
 pub(crate) fn split_with_quotes(input: &str, delimiter: char) -> Vec<String> {
     let mut parts = Vec::new();
     let mut start = 0;

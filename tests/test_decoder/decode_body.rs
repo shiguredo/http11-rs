@@ -1173,7 +1173,14 @@ fn assert_request_te_invalid_data(request: &str, expected: &str) {
 #[test]
 fn non_http11_request_non_chunked_transfer_encoding_keeps_unsupported_coding() {
     for version in ["HTTP/1.0", "RTSP/1.0"] {
-        for te_value in ["gzip, chunked", "chunked, gzip", "gzip"] {
+        for te_value in [
+            "gzip, chunked",
+            "chunked, gzip",
+            "gzip",
+            "foo; bar=baz, chunked",
+            "foo; bar=\"a,b\", chunked",
+            "foo; bar = baz, chunked",
+        ] {
             let request = format!(
                 "POST / {version}\r\nHost: example.com\r\nTransfer-Encoding: {te_value}\r\n\r\n"
             );
@@ -1213,6 +1220,14 @@ fn non_http11_request_transfer_encoding_syntax_errors_precede_classification() {
             (
                 "gzip, chunked; q=1",
                 "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)",
+            ),
+            (
+                "gzip; q",
+                "invalid Transfer-Encoding: invalid transfer-coding parameter",
+            ),
+            (
+                "gzip; foo=bar",
+                "invalid Transfer-Encoding: compression coding does not accept parameters (RFC 9112 Section 7.2)",
             ),
         ] {
             let request = format!(

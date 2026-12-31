@@ -6,6 +6,8 @@
 //! - Content-Length のカンマ区切り表記の整合性
 //! - HTTP/1.1 以外と HTTP/1.1 の Transfer-Encoding 受理可否
 //! - chunked パラメータ (`chunked; q=...`) 拒否 (RFC 9112 Section 7.1)
+//! - Transfer-Encoding のパラメータ ABNF、quoted-string 内のカンマ / セミコロン、圧縮コーディングのパラメータ拒否、受信者の BWS 受理
+//! - `HttpHead::is_chunked()` と `BodyKind` の一致 (200 応答) と不一致 (HEAD / 304)
 //! - chunked トレーラー (禁止フィールド、ホワイトリスト、サイズ / 行長制限)
 //! - chunked データ後の CRLF 分割到着
 //! - `peek_body_decompressed` の挙動
@@ -45,6 +47,46 @@ fn assert_unsupported_transfer_coding<T>(result: Result<T, Error>, label: &str) 
         }
         Ok(_) => panic!("{label}: エラーを期待したが Ok だった (実装バグ)"),
     }
+}
+
+/// パラメータ ABNF 違反のエラーメッセージ
+const INVALID_TRANSFER_PARAMETER: &str =
+    "invalid Transfer-Encoding: invalid transfer-coding parameter";
+
+/// 圧縮コーディングのパラメータ拒否のエラーメッセージ
+const COMPRESSION_PARAMETER: &str = "invalid Transfer-Encoding: compression coding does not accept parameters (RFC 9112 Section 7.2)";
+
+/// chunked のパラメータ拒否のエラーメッセージ
+const CHUNKED_PARAMETER: &str =
+    "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)";
+
+/// リクエストの Transfer-Encoding 値が InvalidData になることを確認する
+fn assert_request_te_invalid(te_value: &str, expected: &str) {
+    let mut decoder = RequestDecoder::new();
+    let request =
+        format!("POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: {te_value}\r\n\r\n");
+    decoder
+        .feed(request.as_bytes())
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_invalid_data_message(
+        decoder.decode_headers(),
+        expected,
+        &format!("リクエスト Transfer-Encoding: {te_value:?}"),
+    );
+}
+
+/// レスポンスの Transfer-Encoding 値が InvalidData になることを確認する
+fn assert_response_te_invalid(te_value: &str, expected: &str) {
+    let mut decoder = ResponseDecoder::new();
+    let response = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {te_value}\r\n\r\n");
+    decoder
+        .feed(response.as_bytes())
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_invalid_data_message(
+        decoder.decode_headers(),
+        expected,
+        &format!("レスポンス Transfer-Encoding: {te_value:?}"),
+    );
 }
 
 /// UnsupportedTransferCoding の Display は RFC 9112 Section 6.1 を示す
@@ -93,6 +135,34 @@ fn test_head_accepts_valid_transfer_encoding() {
         .expect("結果は存在するはず (実装バグ)")
         .expect("ボディのデコードは成功するはず (実装バグ)");
     assert_eq!(result.1, BodyKind::None);
+}
+
+/// HEAD / 304 は BodyKind::None でも chunked ヘッダーなら is_chunked が true になる
+#[test]
+fn test_head_and_304_chunked_header_is_chunked_with_body_kind_none() {
+    for (method, status, reason) in [(Some("HEAD"), 200, "OK"), (None, 304, "Not Modified")] {
+        let mut decoder = ResponseDecoder::new();
+        if let Some(method) = method {
+            decoder.set_request_method(method);
+        }
+        let response = format!("HTTP/1.1 {status} {reason}\r\nTransfer-Encoding: chunked\r\n\r\n");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (head, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            body_kind,
+            BodyKind::None,
+            "HEAD / 304 は Transfer-Encoding: chunked でも BodyKind::None になるはず (実装バグ)"
+        );
+        assert!(
+            head.is_chunked(),
+            "HEAD / 304 の chunked ヘッダーは is_chunked が true になるはず (実装バグ)"
+        );
+    }
 }
 
 /// 1xx / 204 で Transfer-Encoding と Content-Length の両方があればエラー
@@ -303,6 +373,9 @@ fn test_304_head_reject_invalid_transfer_encoding() {
                 "chunked; q=1",
                 "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)",
             ),
+            ("gzip; q", INVALID_TRANSFER_PARAMETER),
+            ("gzip; foo=bar", COMPRESSION_PARAMETER),
+            ("gzip; foo = bar", COMPRESSION_PARAMETER),
         ] {
             let mut decoder = ResponseDecoder::new();
             if let Some(method) = method {
@@ -758,6 +831,30 @@ fn test_request_te_syntax_errors_precede_classification() {
             "gzip, chunked; q=1",
             "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)",
         ),
+        ("gzip;", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q", INVALID_TRANSFER_PARAMETER),
+        ("gzip; =x", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=\"unterminated", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=\"ok\"x", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=bad/value", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=bar=baz", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=bar;", INVALID_TRANSFER_PARAMETER),
+        ("gzip;;q=bar", INVALID_TRANSFER_PARAMETER),
+        ("gzip; ;q=bar", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q = bad/value", INVALID_TRANSFER_PARAMETER),
+        ("gzip; foo = bar; baz", INVALID_TRANSFER_PARAMETER),
+        ("foo; bar\u{00A0}=baz", INVALID_TRANSFER_PARAMETER),
+        ("foo; \u{00A0}bar=baz", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=\u{00A0}1", INVALID_TRANSFER_PARAMETER),
+        ("gzip; foo=bar", COMPRESSION_PARAMETER),
+        ("gzip; foo=bar, chunked", COMPRESSION_PARAMETER),
+        ("gzip; foo = bar", COMPRESSION_PARAMETER),
+        ("GZIP; foo=\"bar\"", COMPRESSION_PARAMETER),
+        ("x-gzip; q=1", COMPRESSION_PARAMETER),
+        ("deflate; q=1", COMPRESSION_PARAMETER),
+        ("compress; q=1", COMPRESSION_PARAMETER),
+        ("x-compress; q=1", COMPRESSION_PARAMETER),
     ] {
         let mut decoder = RequestDecoder::new();
         let request =
@@ -789,6 +886,8 @@ fn test_request_te_syntax_errors_precede_content_length_conflict() {
             "gzip, chunked; q=1",
             "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)",
         ),
+        ("gzip; q", INVALID_TRANSFER_PARAMETER),
+        ("gzip; foo=bar", COMPRESSION_PARAMETER),
     ] {
         let mut decoder = RequestDecoder::new();
         let request = format!(
@@ -1167,15 +1266,20 @@ fn test_cl_comma_empty_only_error() {
 
 #[test]
 fn test_response_http10_transfer_encoding_error() {
-    // HTTP/1.0 + Transfer-Encoding は framing fault
-    let mut decoder = ResponseDecoder::new();
-    let response = "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-    decoder
-        .feed(response.as_bytes())
-        .expect("ボディのデコードは成功するはず (実装バグ)");
-
-    let result = decoder.decode_headers();
-    assert!(result.is_err());
+    // HTTP/1.0 + Transfer-Encoding は version エラーになる。パラメータエラーや
+    // BWS より version 検査が先に行われることを確認する。
+    for te_value in ["chunked", "gzip; q", "gzip; foo=bar", "foo; bar = baz"] {
+        let mut decoder = ResponseDecoder::new();
+        let response = format!("HTTP/1.0 200 OK\r\nTransfer-Encoding: {te_value}\r\n\r\n");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_invalid_data_message(
+            decoder.decode_headers(),
+            "Transfer-Encoding is only defined for HTTP/1.1",
+            &format!("HTTP/1.0 レスポンス Transfer-Encoding: {te_value:?}"),
+        );
+    }
 }
 
 #[test]
@@ -1287,29 +1391,173 @@ fn test_response_non_http11_transfer_encoding_bodyless_and_connect_error() {
 
 #[test]
 fn test_request_chunked_with_params_error() {
-    // chunked; param=value はエラー
-    let mut decoder = RequestDecoder::new();
-    let request =
-        "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked; q=1.0\r\n\r\n";
-    decoder
-        .feed(request.as_bytes())
-        .expect("ボディのデコードは成功するはず (実装バグ)");
-
-    let result = decoder.decode_headers();
-    assert!(result.is_err());
+    // chunked はパラメータを定義していない (RFC 9112 Section 7.1)
+    for te_value in ["chunked; q=1.0", "chunked;", "chunked; =x", "chunked; q"] {
+        assert_request_te_invalid(te_value, CHUNKED_PARAMETER);
+    }
 }
 
 #[test]
 fn test_response_chunked_with_params_error() {
-    // chunked; param=value はエラー
-    let mut decoder = ResponseDecoder::new();
-    let response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked; q=1.0\r\n\r\n";
-    decoder
-        .feed(response.as_bytes())
-        .expect("ボディのデコードは成功するはず (実装バグ)");
+    // chunked はパラメータを定義していない (RFC 9112 Section 7.1)
+    for te_value in ["chunked; q=1.0", "chunked;", "chunked; =x", "chunked; q"] {
+        assert_response_te_invalid(te_value, CHUNKED_PARAMETER);
+    }
+}
 
-    let result = decoder.decode_headers();
-    assert!(result.is_err());
+/// レスポンスの Transfer-Encoding パラメータ ABNF と圧縮コーディングのパラメータを検証する
+#[test]
+fn test_response_te_parameter_abnf_validation() {
+    for (te_value, expected) in [
+        ("gzip;", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q", INVALID_TRANSFER_PARAMETER),
+        ("gzip; =x", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=\"unterminated", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=\"ok\"x", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=bad/value", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=bar=baz", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=bar;", INVALID_TRANSFER_PARAMETER),
+        ("gzip;;q=bar", INVALID_TRANSFER_PARAMETER),
+        ("gzip; ;q=bar", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q = bad/value", INVALID_TRANSFER_PARAMETER),
+        ("gzip; foo = bar; baz", INVALID_TRANSFER_PARAMETER),
+        ("foo; bar\u{00A0}=baz", INVALID_TRANSFER_PARAMETER),
+        ("foo; \u{00A0}bar=baz", INVALID_TRANSFER_PARAMETER),
+        ("gzip; q=\u{00A0}1", INVALID_TRANSFER_PARAMETER),
+        ("gzip; foo=bar", COMPRESSION_PARAMETER),
+        ("gzip; foo=bar, chunked", COMPRESSION_PARAMETER),
+        ("GZIP; foo=\"bar\"", COMPRESSION_PARAMETER),
+        ("x-gzip; q=1", COMPRESSION_PARAMETER),
+        ("deflate; q=1", COMPRESSION_PARAMETER),
+        ("compress; q=1", COMPRESSION_PARAMETER),
+        ("x-compress; q=1", COMPRESSION_PARAMETER),
+        ("gzip; foo = bar", COMPRESSION_PARAMETER),
+    ] {
+        assert_response_te_invalid(te_value, expected);
+    }
+}
+
+/// 未知コーディングの正当なパラメータ、quoted-string 内の区切り、受信者の BWS を受理する
+#[test]
+fn test_transfer_encoding_valid_parameters_and_bws() {
+    for te_value in [
+        "foo; bar=baz, chunked",
+        "foo; bar=\"baz\", chunked",
+        "foo; bar=\"a,b\", chunked",
+        "foo; bar=\"a;b\", chunked",
+        "foo; bar=\"a,\\\"b\\\"\", chunked",
+        "foo ; bar = \"baz\" , chunked",
+        "foo; bar = baz, chunked",
+        "foo; bar= baz, chunked",
+        "foo; bar =baz, chunked",
+        "foo; bar\t=\tbaz, chunked",
+        "foo; bar=\"a = b\", chunked",
+        "foo; bar=\"baz\" ; q=1, chunked",
+        "foo; bar=1; baz=\"two\", chunked",
+        "foo; bar=baz; qux = 1, chunked",
+        "foo; bar=baz, qux; c = d, chunked",
+    ] {
+        let mut decoder = ResponseDecoder::new();
+        let response = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {te_value}\r\n\r\n");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (head, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            body_kind,
+            BodyKind::Chunked,
+            "Transfer-Encoding: {te_value:?} は chunked になるはず (実装バグ)"
+        );
+        assert!(
+            head.is_chunked(),
+            "Transfer-Encoding: {te_value:?} は is_chunked が true になるはず (実装バグ)"
+        );
+    }
+
+    // chunked を含まない未知コーディングは Other (close-delimited)
+    for te_value in ["foo; bar=\"a,b\"", "foo; bar=baz"] {
+        let mut decoder = ResponseDecoder::new();
+        let response = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {te_value}\r\n\r\n");
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (head, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            body_kind,
+            BodyKind::CloseDelimited,
+            "Transfer-Encoding: {te_value:?} は close-delimited になるはず (実装バグ)"
+        );
+        assert!(
+            !head.is_chunked(),
+            "Transfer-Encoding: {te_value:?} は chunked と判定されてはならない (実装バグ)"
+        );
+    }
+
+    // リクエストでは quoted-string 内のカンマと BWS を受理したうえで分類する
+    for te_value in [
+        "foo; bar=baz, chunked",
+        "foo; bar=\"a,b\", chunked",
+        "foo; bar = baz, chunked",
+        "foo; bar= baz, chunked",
+        "foo; bar =baz, chunked",
+        "foo; bar\t=\tbaz, chunked",
+        "foo ; bar=baz, chunked",
+        "foo; bar=\"a = b\", chunked",
+        "foo; bar=1; baz=\"two\", chunked",
+        "foo; bar=baz; qux = 1, chunked",
+        "foo; bar=baz, qux; c = d, chunked",
+    ] {
+        let mut decoder = RequestDecoder::new();
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: {te_value}\r\n\r\n"
+        );
+        decoder
+            .feed(request.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_unsupported_transfer_coding(
+            decoder.decode_headers(),
+            &format!("リクエスト Transfer-Encoding: {te_value:?}"),
+        );
+    }
+
+    // BWS を受理したうえで chunked が最終でなければ framing fault
+    assert_request_te_invalid(
+        "foo; bar=baz",
+        "invalid Transfer-Encoding: chunked must be the final coding",
+    );
+    assert_request_te_invalid(
+        "foo; bar = baz",
+        "invalid Transfer-Encoding: chunked must be the final coding",
+    );
+}
+
+/// レスポンスの TE パラメータエラーは TE と Content-Length の共存エラーより先に返る
+#[test]
+fn test_response_te_parameter_error_precedes_content_length_conflict() {
+    for (te_value, expected) in [
+        ("gzip; q", INVALID_TRANSFER_PARAMETER),
+        ("gzip; foo=bar", COMPRESSION_PARAMETER),
+    ] {
+        let mut decoder = ResponseDecoder::new();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: {te_value}\r\nContent-Length: 5\r\n\r\nhello"
+        );
+        decoder
+            .feed(response.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_invalid_data_message(
+            decoder.decode_headers(),
+            expected,
+            &format!("レスポンス Transfer-Encoding: {te_value:?} + Content-Length"),
+        );
+    }
 }
 
 // ========================================

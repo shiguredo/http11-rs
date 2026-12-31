@@ -222,6 +222,26 @@ fn test_connect_request_rejected_error_messages() {
         "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: chunked; q=1.0\r\n\r\n",
         "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)",
     );
+    assert_connect_request_rejected_with_message(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: gzip; q\r\n\r\n",
+        "invalid Transfer-Encoding: invalid transfer-coding parameter",
+    );
+    assert_connect_request_rejected_with_message(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: gzip; foo=bar\r\n\r\n",
+        "invalid Transfer-Encoding: compression coding does not accept parameters (RFC 9112 Section 7.2)",
+    );
+    assert_connect_request_rejected_with_message(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: gzip; foo = bar\r\n\r\n",
+        "invalid Transfer-Encoding: compression coding does not accept parameters (RFC 9112 Section 7.2)",
+    );
+    assert_connect_request_rejected_with_message(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: foo; bar = baz, chunked\r\n\r\n",
+        "invalid Transfer-Encoding: unsupported coding",
+    );
+    assert_connect_request_rejected_with_message(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: foo; bar=\"a,b\", chunked\r\n\r\n",
+        "invalid Transfer-Encoding: unsupported coding",
+    );
 
     // 既存フレーミングエラーが CONNECT の content 禁止より優先される
     assert_connect_request_rejected_with_message(

@@ -15,7 +15,7 @@ pub use body::{BodyKind, BodyProgress};
 // クレート内部 API (encoder が TE 解析と存在判定を共有する)
 pub(crate) use body::{
     RequestTransferEncoding, TransferEncodingResult, has_transfer_encoding_header,
-    parse_transfer_encoding_for_request, parse_transfer_encoding_for_response,
+    parse_transfer_encoding_for_request_sender, parse_transfer_encoding_for_response_sender,
 };
 pub use head::{HttpHead, RequestHead, ResponseHead};
 pub use request::RequestDecoder;

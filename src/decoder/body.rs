@@ -14,7 +14,8 @@ use crate::request_target::{RequestTargetForm, detect_scheme, validate_connect_a
 use crate::trailer::is_prohibited_trailer_field;
 use crate::validate::{
     escape_for_display, is_pchar_or_slash, is_query_char, is_sub_delim_byte, is_token_char,
-    is_unreserved_byte, is_valid_field_value, is_valid_header_name, is_valid_token, trim_ows,
+    is_unreserved_byte, is_valid_field_value, is_valid_header_name, is_valid_token,
+    parse_quoted_string as parse_quoted_string_str, split_with_quotes, trim_ows, trim_ows_start,
 };
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -1455,18 +1456,176 @@ pub(crate) fn has_transfer_encoding_header(headers: &[(HeaderName, String)]) -> 
     headers.iter().any(|(name, _)| name == "Transfer-Encoding")
 }
 
-/// Transfer-Encoding ヘッダーを解析 (リクエスト用)
+/// Transfer-Encoding のパラメータ検証モード
+///
+/// RFC 9110 Section 5.6.3 の BWS は、受信者が解析して除去し (MUST)、送信者は
+/// 生成してはならない (MUST NOT)。デコーダーと `HttpHead::is_chunked` は
+/// 受信者向け、エンコーダーは送信者向けの検証を使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferEncodingMode {
+    /// 受信者向け (`=` 前後の BWS を受理)
+    Recipient,
+    /// 送信者向け (`=` 前後の BWS を拒否)
+    Sender,
+}
+
+/// パラメータ ABNF 違反のエラーを作る
+fn invalid_transfer_parameter_error() -> Error {
+    Error::InvalidData("invalid Transfer-Encoding: invalid transfer-coding parameter".to_string())
+}
+
+/// RFC 9112 Section 7.2 の圧縮用 transfer-coding かどうか
+///
+/// 引数は ASCII 小文字化済みのベースコーディング名を渡す。
+fn is_compression_coding(coding: &str) -> bool {
+    matches!(
+        coding,
+        "compress" | "x-compress" | "deflate" | "gzip" | "x-gzip"
+    )
+}
+
+/// 1 つの transfer-parameter を検証する
+///
+/// RFC 9110 Section 10.1.4: transfer-parameter = token BWS "=" BWS ( token / quoted-string )
+///
+/// パラメータ名と値を検証し、送信者向けの場合は `=` 前後の OWS を BWS として記録する。
+/// パラメータ ABNF の違反は BWS より先に返す。
+fn validate_transfer_parameter(
+    parameter: &str,
+    mode: TransferEncodingMode,
+    bws_seen: &mut bool,
+) -> Result<(), Error> {
+    // `;` の後ろの OWS はパラメータの区切りに属する。RFC 9110 Section 5.6.3 の
+    // OWS は SP / HTAB のみなので、Unicode 空白は除去しない。
+    let parameter = trim_ows_start(parameter);
+    let Some((name_part, value_part)) = parameter.split_once('=') else {
+        return Err(invalid_transfer_parameter_error());
+    };
+    let name = trim_ows(name_part);
+    if !is_valid_token(name) {
+        return Err(invalid_transfer_parameter_error());
+    }
+
+    // BWS = OWS。送信者は BWS を生成してはならない (RFC 9110 Section 5.6.3 MUST NOT)。
+    // 受信者は BWS を解析して除去する (同 MUST) ので、受信者向けでは記録しない。
+    if mode == TransferEncodingMode::Sender
+        && (name_part != name || value_part != trim_ows_start(value_part))
+    {
+        *bws_seen = true;
+    }
+
+    // BWS は `token BWS "=" BWS value` の `=` 前後だけを対象にする。値の後ろの OWS は
+    // transfer-coding の OWS、リスト区切り、フィールド末尾の OWS として許可する。
+    let value_start = trim_ows_start(value_part);
+    if value_start.is_empty() {
+        return Err(invalid_transfer_parameter_error());
+    }
+    if let Some(after_quote) = value_start.strip_prefix('"') {
+        // RFC 9110 Section 5.6.4: quoted-string。閉じ DQUOTE の後ろは OWS だけを許す。
+        let (_, remaining) =
+            parse_quoted_string_str(after_quote).map_err(|_| invalid_transfer_parameter_error())?;
+        if !trim_ows(remaining).is_empty() {
+            return Err(invalid_transfer_parameter_error());
+        }
+    } else {
+        // RFC 9110 Section 5.6.2: token = 1*tchar
+        let value = trim_ows(value_start);
+        if !is_valid_token(value) {
+            return Err(invalid_transfer_parameter_error());
+        }
+    }
+    Ok(())
+}
+
+/// 1 つの transfer-coding 要素を解析する
+///
+/// RFC 9110 Section 10.1.4: transfer-coding = token *( OWS ";" OWS transfer-parameter )
+///
+/// 空のリスト要素は `Ok(None)` を返す。ベースコーディング名は ASCII 小文字化して返す。
+/// chunked と圧縮コーディングのパラメータ拒否、パラメータ ABNF 検証、
+/// 送信者向けの BWS 拒否をここで行う。
+fn parse_transfer_coding(
+    element: &str,
+    mode: TransferEncodingMode,
+) -> Result<Option<String>, Error> {
+    // RFC 9110 Section 5.6.3 の OWS は SP / HTAB のみ。str::trim() の Unicode 空白除去は
+    // 前段プロキシとの解釈不一致による HTTP Request Smuggling (CWE-444) の足場になるため、
+    // trim_ows を使う。
+    let element = trim_ows(element);
+    if element.is_empty() {
+        return Ok(None);
+    }
+
+    // `;` は quoted-string 内にも現れ得るため、引用符を考慮して分割する。
+    let parts = split_with_quotes(element, ';');
+    let base_coding = trim_ows(&parts[0]);
+    if !is_valid_token(base_coding) {
+        return Err(Error::InvalidData(
+            "invalid Transfer-Encoding: not a valid token".to_string(),
+        ));
+    }
+
+    let coding = base_coding.to_ascii_lowercase();
+    if coding == "chunked" && parts.len() > 1 {
+        // RFC 9112 Section 7.1: chunked はパラメータを定義しない。既存の拒否を維持する。
+        return Err(Error::InvalidData(
+            "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)"
+                .to_string(),
+        ));
+    }
+
+    if parts.len() > 1 {
+        let mut bws_seen = false;
+        for parameter in &parts[1..] {
+            validate_transfer_parameter(parameter, mode, &mut bws_seen)?;
+        }
+        // BWS は 1 つの transfer-coding 要素内の全パラメータの ABNF 検証を通過した後に
+        // 判定する。要素をまたぐ場合は、既存どおりトークン順のエラー優先に従う。
+        if mode == TransferEncodingMode::Sender && bws_seen {
+            // RFC 9110 Section 5.6.3: 送信者は BWS を生成してはならない (MUST NOT)。
+            return Err(Error::InvalidData(
+                "invalid Transfer-Encoding: BWS is not allowed in transfer-coding parameter (RFC 9110 Section 5.6.3)"
+                    .to_string(),
+            ));
+        }
+        if is_compression_coding(&coding) {
+            // RFC 9112 Section 7.2: 圧縮コーディングはパラメータを定義せず、
+            // パラメータの存在は error として扱う SHOULD。
+            return Err(Error::InvalidData(
+                "invalid Transfer-Encoding: compression coding does not accept parameters (RFC 9112 Section 7.2)"
+                    .to_string(),
+            ));
+        }
+    }
+
+    Ok(Some(coding))
+}
+
+/// Transfer-Encoding ヘッダーを解析 (リクエスト用、受信者向け)
 ///
 /// RFC 9112 Section 6.1: transfer-coding は適用順に列挙され、chunked 以外の
 /// コーディングをリクエストに適用する場合は chunked を最終コーディングにしなければ
 /// ならない。RFC 9112 Section 6.3 item 4: chunked が最終エンコーディングでない
 /// リクエストはボディ長を決められないため framing fault とする。
+/// RFC 9110 Section 10.1.4 の transfer-coding と transfer-parameter の ABNF に従って
+/// パラメータを検証し、quoted-string を考慮してリストを解析する。
+///
+/// 次の構文エラーは `Err(Error::InvalidData)` を返す。
+/// - token 不正
+/// - パラメータ ABNF 違反
+/// - chunked のパラメータ (RFC 9112 Section 7.1)
+/// - compress / x-compress / deflate / gzip / x-gzip (ASCII 大文字小文字を区別しない) の
+///   パラメータ (RFC 9112 Section 7.2)
+/// - 重複 chunked
+///
+/// 受信者向けの検証なので、RFC 9110 Section 5.6.3 に従い `=` 前後の BWS を受理して
+/// 無視する。エンコーダーは送信者向けの `parse_transfer_encoding_for_request_sender`
+/// を使う。
 ///
 /// - 有効なトークンなし (ヘッダーなし、または空・空要素だけ) → Ok(None)
 /// - chunked のみ → Ok(Chunked)
 /// - chunked が最終で、chunked 以外のコーディングを含む → Ok(UnsupportedCoding)
 /// - chunked がないか最終でない → Ok(FramingFault)
-/// - token 不正、chunked のパラメータ、重複 chunked の構文エラー → Err(InvalidData)
 ///
 /// 空または空要素だけの場合はトークン解析としては有効なトークンなしの Ok(None) を
 /// 返す。RFC 9110 Section 5.6.1.2 の空リスト要素の無視はフィールド値の解析規則で
@@ -1475,52 +1634,65 @@ pub(crate) fn has_transfer_encoding_header(headers: &[(HeaderName, String)]) -> 
 /// 分類をどの公開 Error に変換するかは呼び出し側が HTTP version とメソッドを見て
 /// 決める。
 ///
-/// 本実装は本リリース時点の RFC 9112 Section 6.1 / Section 6.3 item 4 と
-/// RFC 9110 Section 5.6.1.2 に基づく。将来の RFC 改訂や erratum で規則が変更される
+/// 本実装は本リリース時点の RFC 9110 Section 5.6.1.2 / Section 5.6.3 /
+/// Section 5.6.4 / Section 10.1.4 と RFC 9112 Section 6.1 / Section 6.3 item 4 /
+/// Section 7.1 / Section 7.2 に基づく。将来の RFC 改訂や erratum で規則が変更される
 /// 可能性がある。
 pub(crate) fn parse_transfer_encoding_for_request(
     headers: &[(HeaderName, String)],
+) -> Result<RequestTransferEncoding, Error> {
+    parse_transfer_encoding_for_request_with_mode(headers, TransferEncodingMode::Recipient)
+}
+
+/// Transfer-Encoding ヘッダーを解析 (リクエスト用、エンコーダーの送信者向け)
+///
+/// 分類と構文検証は `parse_transfer_encoding_for_request` と同じ。加えて
+/// RFC 9110 Section 5.6.3 に従い、パラメータの `=` 前後の BWS を拒否する。
+/// 1 つの transfer-coding 要素内では、chunked のパラメータエラーとパラメータ ABNF 違反を
+/// BWS より先に返し、BWS を圧縮コーディングのパラメータ拒否より先に返す。要素をまたぐ
+/// 場合は、先頭要素のエラーを優先するトークン順のエラー優先に従う。
+///
+/// 本実装は本リリース時点の RFC 9110 Section 5.6.3 / Section 10.1.4 と
+/// RFC 9112 Section 6.1 / Section 6.3 item 4 / Section 7.1 / Section 7.2 に基づく。
+/// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
+pub(crate) fn parse_transfer_encoding_for_request_sender(
+    headers: &[(HeaderName, String)],
+) -> Result<RequestTransferEncoding, Error> {
+    parse_transfer_encoding_for_request_with_mode(headers, TransferEncodingMode::Sender)
+}
+
+/// Transfer-Encoding ヘッダーを解析する (リクエスト用の共通実装)
+fn parse_transfer_encoding_for_request_with_mode(
+    headers: &[(HeaderName, String)],
+    mode: TransferEncodingMode,
 ) -> Result<RequestTransferEncoding, Error> {
     let mut chunked_count = 0;
     let mut coding_count = 0;
     let mut last_coding_is_chunked = false;
 
     for (name, value) in headers {
-        if name == "Transfer-Encoding" {
-            for token in value.split(',') {
-                // RFC 9110 Section 5.6.3 OWS = *( SP / HTAB ) に準拠して SP / HTAB のみ除去する。
-                // str::trim() は Unicode 空白 (NBSP / U+2028 等) を除去してしまい、前段プロキシ
-                // との解釈不一致による HTTP Request Smuggling (CWE-444) の足場となる。
-                let token = trim_ows(token);
-                // RFC 9110 Section 5.6.1.2: 受信者は空リスト要素を無視する (MUST)
-                if token.is_empty() {
-                    continue;
-                }
-
-                // RFC 9112 Section 7.1: chunked のパラメータは定義されていない
-                let base_coding = trim_ows(token.split(';').next().unwrap_or(token));
-                // RFC 9110 Section 10.1.4: transfer-coding = token
-                if !is_valid_token(base_coding) {
+        if name != "Transfer-Encoding" {
+            continue;
+        }
+        // RFC 9110 Section 5.6.1.2: 空のリスト要素は無視する (MUST)。
+        // RFC 9110 Section 10.1.4 の transfer-coding リストは quoted-string 内の
+        // カンマで分割しない。
+        for element in split_with_quotes(value, ',') {
+            let Some(coding) = parse_transfer_coding(&element, mode)? else {
+                continue;
+            };
+            if coding == "chunked" {
+                chunked_count += 1;
+                if chunked_count > 1 {
                     return Err(Error::InvalidData(
-                        "invalid Transfer-Encoding: not a valid token".to_string(),
+                        "invalid Transfer-Encoding: duplicate chunked".to_string(),
                     ));
                 }
-                if base_coding.eq_ignore_ascii_case("chunked") {
-                    if token.contains(';') {
-                        return Err(Error::InvalidData(
-                            "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)".to_string(),
-                        ));
-                    }
-                    chunked_count += 1;
-                    if chunked_count > 1 {
-                        return Err(Error::InvalidData(
-                            "invalid Transfer-Encoding: duplicate chunked".to_string(),
-                        ));
-                    }
-                }
-                coding_count += 1;
-                last_coding_is_chunked = base_coding.eq_ignore_ascii_case("chunked");
+                last_coding_is_chunked = true;
+            } else {
+                last_coding_is_chunked = false;
             }
+            coding_count += 1;
         }
     }
 
@@ -1536,7 +1708,7 @@ pub(crate) fn parse_transfer_encoding_for_request(
     Ok(RequestTransferEncoding::UnsupportedCoding)
 }
 
-/// Transfer-Encoding ヘッダーを解析 (レスポンス用)
+/// Transfer-Encoding ヘッダーを解析 (レスポンス用、受信者向け)
 ///
 /// RFC 9112 Section 6.3 item 4:
 /// - 有効なトークンがあり chunked が最終エンコーディング → Chunked
@@ -1544,64 +1716,87 @@ pub(crate) fn parse_transfer_encoding_for_request(
 /// - 有効なトークンがあり chunked がないか最終エンコーディングでない → Other (close-delimited)
 /// - Transfer-Encoding ヘッダーがない、または空または空要素だけの場合 → None
 ///
+/// RFC 9110 Section 10.1.4 の transfer-coding と transfer-parameter の ABNF に従って
+/// パラメータを検証し、quoted-string を考慮してリストを解析する。
+/// token 不正、パラメータ ABNF 違反、chunked のパラメータ、圧縮コーディングのパラメータ、
+/// 重複 chunked は `Err(Error::InvalidData)` を返す。受信者向けの検証なので、
+/// RFC 9110 Section 5.6.3 に従い `=` 前後の BWS を受理して無視する。
+/// エンコーダーは送信者向けの `parse_transfer_encoding_for_response_sender` を使う。
+///
 /// 空または空要素だけの場合はトークン解析としては Transfer-Encoding なしの
 /// None を返す。RFC 9110 Section 5.6.1.2 の空リスト要素の無視はフィールド値の解析
 /// 規則であり、ヘッダー自体の存在を否定しない。ヘッダー自体の存在判定は decoder
 /// では `resolve_body_headers_for_response` が、encoder では `has_header` が行う。
 ///
-/// 本実装は本リリース時点の RFC 9110 Section 5.6.1.2 に基づく。将来の RFC 改訂や
-/// erratum で規則が変更される可能性がある。
+/// 本実装は本リリース時点の RFC 9110 Section 5.6.1.2 / Section 5.6.3 /
+/// Section 5.6.4 / Section 10.1.4 と RFC 9112 Section 6.1 / Section 6.3 item 4 /
+/// Section 7.1 / Section 7.2 に基づく。将来の RFC 改訂や erratum で規則が変更される
+/// 可能性がある。
 pub(crate) fn parse_transfer_encoding_for_response(
     headers: &[(HeaderName, String)],
 ) -> Result<TransferEncodingResult, Error> {
-    // すべての Transfer-Encoding ヘッダーを連結してトークンリストを作成
-    let mut all_tokens: Vec<String> = Vec::new();
+    parse_transfer_encoding_for_response_with_mode(headers, TransferEncodingMode::Recipient)
+}
+
+/// Transfer-Encoding ヘッダーを解析 (レスポンス用、エンコーダーの送信者向け)
+///
+/// 分類と構文検証は `parse_transfer_encoding_for_response` と同じ。加えて
+/// RFC 9110 Section 5.6.3 に従い、パラメータの `=` 前後の BWS を拒否する。
+/// 1 つの transfer-coding 要素内では、chunked のパラメータエラーとパラメータ ABNF 違反を
+/// BWS より先に返し、BWS を圧縮コーディングのパラメータ拒否より先に返す。要素をまたぐ
+/// 場合は、先頭要素のエラーを優先するトークン順のエラー優先に従う。
+///
+/// 本実装は本リリース時点の RFC 9110 Section 5.6.3 / Section 10.1.4 と
+/// RFC 9112 Section 6.1 / Section 6.3 item 4 / Section 7.1 / Section 7.2 に基づく。
+/// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
+pub(crate) fn parse_transfer_encoding_for_response_sender(
+    headers: &[(HeaderName, String)],
+) -> Result<TransferEncodingResult, Error> {
+    parse_transfer_encoding_for_response_with_mode(headers, TransferEncodingMode::Sender)
+}
+
+/// Transfer-Encoding ヘッダーを解析する (レスポンス用の共通実装)
+fn parse_transfer_encoding_for_response_with_mode(
+    headers: &[(HeaderName, String)],
+    mode: TransferEncodingMode,
+) -> Result<TransferEncodingResult, Error> {
+    // すべての Transfer-Encoding ヘッダーを順に処理し、最後のコーディングで分類する
     let mut chunked_count = 0;
+    let mut coding_count = 0;
+    let mut last_coding_is_chunked = false;
 
     for (name, value) in headers {
-        if name == "Transfer-Encoding" {
-            for token in value.split(',') {
-                // RFC 9110 Section 5.6.3 OWS = *( SP / HTAB ) に準拠して SP / HTAB のみ除去する。
-                // str::trim() は Unicode 空白 (NBSP / U+2028 等) を除去してしまい、前段プロキシ
-                // との解釈不一致による HTTP Request Smuggling (CWE-444) の足場となる。
-                let token = trim_ows(token);
-                // RFC 9110 Section 5.6.1.2: 受信者は空リスト要素を無視する (MUST)
-                if token.is_empty() {
-                    continue;
-                }
-
-                // RFC 9112 Section 7.1: chunked のパラメータは定義されていない
-                let base_coding = trim_ows(token.split(';').next().unwrap_or(token));
-                // RFC 9110 Section 10.1.4: transfer-coding = token
-                if !is_valid_token(base_coding) {
+        if name != "Transfer-Encoding" {
+            continue;
+        }
+        // RFC 9110 Section 5.6.1.2: 空のリスト要素は無視する (MUST)。
+        // RFC 9110 Section 10.1.4 の transfer-coding リストは quoted-string 内の
+        // カンマで分割しない。
+        for element in split_with_quotes(value, ',') {
+            let Some(coding) = parse_transfer_coding(&element, mode)? else {
+                continue;
+            };
+            if coding == "chunked" {
+                chunked_count += 1;
+                if chunked_count > 1 {
                     return Err(Error::InvalidData(
-                        "invalid Transfer-Encoding: not a valid token".to_string(),
+                        "invalid Transfer-Encoding: duplicate chunked".to_string(),
                     ));
                 }
-                if base_coding.eq_ignore_ascii_case("chunked") {
-                    if token.contains(';') {
-                        return Err(Error::InvalidData(
-                            "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)".to_string(),
-                        ));
-                    }
-                    chunked_count += 1;
-                    if chunked_count > 1 {
-                        return Err(Error::InvalidData(
-                            "invalid Transfer-Encoding: duplicate chunked".to_string(),
-                        ));
-                    }
-                }
-                all_tokens.push(base_coding.to_ascii_lowercase());
+                last_coding_is_chunked = true;
+            } else {
+                last_coding_is_chunked = false;
             }
+            coding_count += 1;
         }
     }
 
-    if all_tokens.is_empty() {
+    if coding_count == 0 {
         return Ok(TransferEncodingResult::None);
     }
 
     // RFC 9112 Section 6.3: chunked が最後の場合のみ chunked フレーミング
-    if all_tokens.last().map(|s| s.as_str()) == Some("chunked") {
+    if last_coding_is_chunked {
         Ok(TransferEncodingResult::Chunked)
     } else {
         // chunked がないか最後でない場合は close-delimited
@@ -1681,13 +1876,15 @@ fn parse_content_length_value(input: &str) -> Result<u64, Error> {
 /// Transfer-Encoding は Content-Length を解析したうえで共存エラー、なければ既存の
 /// 空 TE framing エラーにする。chunked と Transfer-Encoding なしは Content-Length を
 /// 解析したうえで共存エラーを判定する。`max_body_size` はこの関数では扱わない。
+/// Transfer-Encoding のパラメータ ABNF 違反などの構文エラーはパーサーからそのまま返る。
 ///
 /// RFC 9112 Section 6.1 は TE + CL のリクエストを拒否した場合も、応答後に接続を
 /// 閉じることを MUST とする。Section 6.3 item 4 も chunked が最終でないリクエストに
 /// 接続クローズを MUST とする。接続クローズは呼び出し側の責務とする。
 ///
-/// 本実装は本リリース時点の RFC 9112 Section 6.1 と Section 6.3 に基づく。将来の
-/// RFC 改訂や erratum でフレーミング規則が変更される可能性がある。
+/// 本実装は本リリース時点の RFC 9110 Section 5.6.3 / Section 10.1.4 と
+/// RFC 9112 Section 6.1 / Section 6.3 / Section 7.1 / Section 7.2 に基づく。
+/// 将来の RFC 改訂や erratum でフレーミング規則が変更される可能性がある。
 pub(crate) fn resolve_body_headers_for_request(
     headers: &[(HeaderName, String)],
 ) -> Result<(RequestTransferEncoding, Option<u64>), Error> {
@@ -1744,9 +1941,11 @@ pub(crate) fn resolve_body_headers_for_request(
 ///
 /// chunked が最終エンコーディングでない場合 (Transfer-Encoding ヘッダーの値が空
 /// または空要素だけの場合を含む) は close-delimited として扱う (TE のみ存在時)。
+/// Transfer-Encoding のパラメータ ABNF 違反などの構文エラーはパーサーからそのまま返る。
 ///
-/// 本実装は本リリース時点の RFC 9112 Section 6.3 に基づく。将来の RFC 改訂や
-/// erratum でフレーミング規則が変更される可能性がある。
+/// 本実装は本リリース時点の RFC 9110 Section 5.6.3 / Section 10.1.4 と
+/// RFC 9112 Section 6.1 / Section 6.3 / Section 7.1 / Section 7.2 に基づく。
+/// 将来の RFC 改訂や erratum でフレーミング規則が変更される可能性がある。
 pub(crate) fn resolve_body_headers_for_response(
     headers: &[(HeaderName, String)],
 ) -> Result<(TransferEncodingResult, Option<u64>), Error> {
