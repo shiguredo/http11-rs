@@ -65,6 +65,18 @@ mod tests {
 
     use tokio::io::AsyncReadExt;
 
+    /// 単体テストの外側のタイムアウト (ハングを失敗にする)
+    const OUTER_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// 期限を計算できない極端な値では期限を設けない
+    #[test]
+    fn test_deadline_after_returns_none_for_duration_max() {
+        assert!(
+            deadline_after(Duration::MAX).is_none(),
+            "checked_add が失敗する値では期限を設けないはず (実装バグ)"
+        );
+    }
+
     /// 書き込みが進み続ける場合は 1 回のタイムアウトより長い時間でも完了する
     #[tokio::test(flavor = "current_thread")]
     async fn test_write_all_with_timeout_allows_progress_beyond_timeout() {
@@ -115,9 +127,13 @@ mod tests {
         let (mut writer, _reader) = tokio::io::duplex(1024);
         let data = vec![b'x'; WRITE_CHUNK_SIZE];
 
-        let error = write_all_with_timeout(&mut writer, &data, Duration::from_millis(50))
-            .await
-            .expect_err("書き込みが詰まる場合はタイムアウトするはず (実装バグ)");
+        let error = tokio::time::timeout(
+            OUTER_TIMEOUT,
+            write_all_with_timeout(&mut writer, &data, Duration::from_millis(50)),
+        )
+        .await
+        .expect("タイムアウトの検証がハングした (実装バグ)")
+        .expect_err("書き込みが詰まる場合はタイムアウトするはず (実装バグ)");
         assert_eq!(
             error.kind(),
             std::io::ErrorKind::TimedOut,
@@ -136,9 +152,13 @@ mod tests {
             .await
             .expect("BufWriter への書き込みは成功するはず (実装バグ)");
 
-        let error = flush_with_timeout(&mut writer, Duration::from_millis(50))
-            .await
-            .expect_err("flush が詰まる場合はタイムアウトするはず (実装バグ)");
+        let error = tokio::time::timeout(
+            OUTER_TIMEOUT,
+            flush_with_timeout(&mut writer, Duration::from_millis(50)),
+        )
+        .await
+        .expect("タイムアウトの検証がハングした (実装バグ)")
+        .expect_err("flush が詰まる場合はタイムアウトするはず (実装バグ)");
         assert_eq!(
             error.kind(),
             std::io::ErrorKind::TimedOut,

@@ -61,12 +61,14 @@ pub struct ProxyConfig {
     /// 1 回の read のタイムアウト
     ///
     /// 各フェーズのデッドラインまでの残り時間とこの値の短い方を適用する。
+    /// 101 Switching Protocols 後のトンネル転送には適用しない。
     /// 既定値は 30 秒。
     pub read_timeout: Duration,
     /// 1 回の `write_all` / `flush` のタイムアウト
     ///
     /// 大きなリクエストや応答は分割して書き込むため、書き込みが進み続ける限り
-    /// 送信全体の総時間は制限されない。既定値は 30 秒。
+    /// 送信全体の総時間は制限されない。101 Switching Protocols 後のトンネル
+    /// 転送には適用しない。既定値は 30 秒。
     pub write_timeout: Duration,
     /// graceful shutdown 時に実行中タスクを待つタイムアウト
     pub shutdown_timeout: Duration,

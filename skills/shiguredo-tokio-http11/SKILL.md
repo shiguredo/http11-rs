@@ -98,7 +98,7 @@ serve_http(listener, AppHandler, shutdown_signal(), config).await?;
 - `serve_http()` / `serve_https()` は `shutdown` の Future が完了するまで接続を受け付ける。完了後は実行中のタスクを `shutdown_timeout` まで待つ
 - Keep-Alive、`Connection: close`、リクエストボディの読み取り、`Expect: 100-continue` はサーバーが処理する
 - 受理された CONNECT (ヘッダーのみ / `Content-Length: 0`) はサーバーが 501 Not Implemented を返し、接続を閉じる。受理されない CONNECT (content を宣言する場合や Content-Length / Transfer-Encoding が不正な場合) はデコードエラーになり接続を閉じる (HTTP 400 応答は未実装)
-- リクエストのヘッダー受信開始から完了までは `request_header_timeout`、ボディ完了までは `request_body_timeout`、すべての書き込みは `write_timeout` で打ち切る。`keep_alive_timeout` は接続直後とリクエスト完了後に次のリクエストの先頭バイトを待つアイドル待機にだけ適用する
+- リクエストのヘッダー受信開始から完了までは `request_header_timeout`、ヘッダー完了からボディ完了までは `request_body_timeout`、すべての書き込みは `write_timeout` で打ち切る。パイプラインされた次リクエストは処理開始時点からヘッダーの上限を計測する。`keep_alive_timeout` は接続直後とリクエスト完了後に次のリクエストの先頭バイトを待つアイドル待機にだけ適用する
 - `ServerConfig` のデフォルト値
   - `keep_alive_timeout`: 60 秒 (接続直後と次のリクエストの先頭バイトを待つアイドル待機)
   - `request_header_timeout`: 30 秒
@@ -187,7 +187,7 @@ assert_eq!(url.path(), "/path?q=1");
 - `tokio-http11/src/server/date.rs`: HTTP-date の整形
 - `tokio-http11/src/server/tls.rs`: PEM からの TLS アクセプター構築
 - `tokio-http11/src/proxy.rs`: 接続プール、転送、Upgrade、同時接続数、graceful shutdown
-- `tokio-http11/src/timeout.rs`: server と proxy で共有するタイムアウト付き書き込みヘルパー
+- `tokio-http11/src/timeout.rs`: server と proxy で共有する期限計算とタイムアウト付き書き込みヘルパー
 - `tokio-http11/src/url.rs`: URL 解析、`ParsedUrl`
 - `examples/`: `client` / `server` / `proxy` の CLI サンプル
 - `tokio-http11/tests/`: コア API を使う結合テストと nginx を使う E2E テスト

@@ -57,7 +57,9 @@ pub struct ServerConfig {
     pub keep_alive_timeout: Duration,
     /// リクエストのヘッダー受信開始から完了までの総時間上限
     ///
-    /// 最初の 1 バイトを受信した時点から計測する。既定値は 30 秒。
+    /// 最初の 1 バイトを受信した時点から計測する。すでにバッファに次の
+    /// リクエストのデータがある場合は、そのリクエストの処理を開始した時点から
+    /// 計測する。既定値は 30 秒。
     pub request_header_timeout: Duration,
     /// リクエストのヘッダー完了からボディ完了までの総時間上限
     ///
@@ -321,7 +323,7 @@ where
     }
 }
 
-/// 読み取り待機の種類 (タイムアウトのログに使う)
+/// 読み取り待機の種類 (適用するデッドラインとタイムアウトのログに使う)
 #[derive(Debug, Clone, Copy)]
 enum ReadWait {
     /// 次リクエストの先頭バイト待ち (Keep-Alive)
@@ -377,12 +379,19 @@ where
         } else {
             ReadWait::KeepAlive
         };
-        let deadline = match wait {
-            ReadWait::RequestBody => body_deadline,
-            ReadWait::RequestHeader => header_deadline,
-            ReadWait::KeepAlive => deadline_after(conn_state.keep_alive_timeout),
+        let read_result = match wait {
+            // アイドル待機は期限の事前判定をせず、read を先に poll する。
+            // データがすでに届いていれば keep_alive_timeout が 0 でも読める。
+            ReadWait::KeepAlive => {
+                match tokio::time::timeout(conn_state.keep_alive_timeout, reader.read(buf)).await {
+                    Ok(result) => result.map(Some),
+                    Err(_) => Ok(None),
+                }
+            }
+            ReadWait::RequestHeader => read_until(&mut reader, buf, header_deadline).await,
+            ReadWait::RequestBody => read_until(&mut reader, buf, body_deadline).await,
         };
-        let n = match read_until(&mut reader, buf, deadline).await {
+        let n = match read_result {
             Ok(Some(0)) => {
                 decoder.advance_buf(0);
                 info!(peer_addr = %peer_addr, tls = tls, "Connection closed by client");

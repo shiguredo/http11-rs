@@ -217,7 +217,7 @@
   - @voluntas
 - [FIX] `shiguredo_tokio_http11` の server / proxy が遅いクライアントや応答しない upstream で接続枠を長時間占有できるのを修正する
   - ヘッダー完了・ボディ完了までの総時間上限と、すべての `write_all` / `flush` のタイムアウトを追加する
-  - `keep_alive_timeout` をリクエスト間のアイドル待機に限定する
+  - `keep_alive_timeout` を接続直後とリクエスト完了後のアイドル待機に限定する
   - @voluntas
 
 ### misc

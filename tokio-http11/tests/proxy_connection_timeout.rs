@@ -398,26 +398,35 @@ async fn write_timeout_closes_connection_when_downstream_does_not_read() {
         .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
         .await
         .expect("リクエストの送信は成功するはず (実装バグ)");
-    tokio::time::sleep(Duration::from_millis(500)).await;
 
     // 2 接続目が応答を受け取れれば write_timeout で 1 接続目が終了し、permit が
-    // 解放されている。
-    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
-        .await
-        .expect("reverse proxy への接続は成功するはず (実装バグ)");
-    client
-        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
-        .await
-        .expect("リクエストの送信は成功するはず (実装バグ)");
-    let response = read_until_close(&mut client, READ_TIMEOUT).await;
-    assert!(
-        response.starts_with(b"HTTP/1.1 200 "),
-        "write_timeout で切断された後に次の接続が受理されるはず (実装バグ)"
-    );
-    assert!(
-        response.ends_with(b"ok"),
-        "2 接続目の応答ボディが一致しない (実装バグ)"
-    );
+    // 解放されている。accept ループは permit を取得できない接続をその場で
+    // 破棄するため、固定時間待つのではなく期限付きで試行を繰り返す。
+    let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
+    loop {
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .expect("reverse proxy への接続は成功するはず (実装バグ)");
+        if client
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .is_ok()
+        {
+            let response = read_until_close(&mut client, Duration::from_secs(1)).await;
+            if response.starts_with(b"HTTP/1.1 200 ") {
+                assert!(
+                    response.ends_with(b"ok"),
+                    "2 接続目の応答ボディが一致しない (実装バグ)"
+                );
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "write_timeout で切断された後に次の接続が受理されるはず (実装バグ)"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     abort_task(upstream_task).await;
 }

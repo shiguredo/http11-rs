@@ -807,7 +807,7 @@ pub(crate) async fn read_until_close(stream: &mut TcpStream, read_timeout: Durat
     }
 }
 
-/// 接続が閉じるまで読み取り、`read_timeout` 以内に EOF になることを確認する
+/// 接続が閉じるまで読み取り、`read_timeout` 以内に閉じることを確認する
 pub(crate) async fn assert_connection_closed(stream: &mut TcpStream, read_timeout: Duration) {
     let _ = read_until_close(stream, read_timeout).await;
 }
