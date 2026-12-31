@@ -1,7 +1,7 @@
 # chunked 以外の Transfer-Encoding の 400 / 501 を区別できるようにする
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2027-01-01
 - Branch: feature/fix-unsupported-transfer-coding
 - Polished: 2027-01-01
 
@@ -133,3 +133,44 @@
 - issues/closed/0133-fix-http10-transfer-encoding.md (Transfer-Encoding の version 検証)
 - issues/closed/0135-fix-duplicate-content-length.md (エンコーダの Content-Length 重複拒否)
 - issues/closed/0112-fix-encode-transfer-encoding-raw-body.md (エンコーダの Transfer-Encoding 検証)
+
+## 解決方法
+
+- `src/error.rs` に `Error::UnsupportedTransferCoding` を追加し、`Display` を `"unsupported Transfer-Encoding coding (RFC 9112 Section 6.1)"` にした。
+  doc に RFC 9112 Section 6.1 の 501 相当、HTTP/1.1 の非 CONNECT リクエスト限定、ボディを読み切らないため応答後に接続を閉じる責務 (Section 9.3)、
+  将来の RFC 改訂や erratum の可能性を記載した。
+- `src/decoder/body.rs` の `parse_transfer_encoding_for_request` を、構文エラー以外は `RequestTransferEncoding`
+  (`None` / `Chunked` / `UnsupportedCoding` / `FramingFault`) で返す分類に変更した。
+  - すべてのヘッダー値とトークンを構文検証してから、最後の有効トークンが chunked かどうかとコーディング数で分類する。空または空要素だけの場合は `None` とする。
+  - `resolve_body_headers_for_request` は分類と Content-Length を返す。非空 TE の未対応コーディングと framing fault は Content-Length の解析と
+    TE+CL 共存チェックより前に分類を返し、空 TE は共存チェックの後に既存の空 TE framing エラー、chunked と TE なしは共存チェックを行う。
+- `src/decoder/request.rs` の `determine_body_kind` と `validate_connect_request_framing` で分類を文脈別の `Error` に変換する。
+  - HTTP/1.1 の非 CONNECT リクエストでは、`gzip, chunked` を `Error::UnsupportedTransferCoding`、`gzip` と `chunked, gzip` を
+    `Error::InvalidData("invalid Transfer-Encoding: chunked must be the final coding")` にする。
+  - CONNECT と HTTP/1.1 以外のリクエストでは新しい variant を返さず、chunked 以外のコーディングを既存の
+    `Error::InvalidData("invalid Transfer-Encoding: unsupported coding")` にする。構文エラーは分類より先に返る。
+- `src/encoder.rs` のリクエストエンコーダーも分類結果を文脈別の `EncodeError::InvalidHeaderValue` に変換する。
+  - HTTP/1.1 の非 CONNECT リクエストでは、`gzip, chunked` に `Error::UnsupportedTransferCoding` の Display、`gzip` と `chunked, gzip` に
+    framing fault のメッセージを `value` として使う。
+  - CONNECT と HTTP/1.1 以外は既存の unsupported coding、空 TE は既存の `empty or unsupported Transfer-Encoding` を維持する。`gzip, chunked` は生成しない。
+  - `estimate_request_capacity` は分類が chunked のときだけ chunked の容量を加算する。レスポンスの受信とエンコードの挙動は変更していない。
+- テストとドキュメントを更新した。
+  - `tests/test_decoder/body.rs`: HTTP/1.1 の非 CONNECT リクエストの分類ごとのエラー、複数 TE ヘッダー、空要素・大文字小文字・3 コーディング、
+    構文エラーと Content-Length の優先順位、framing fault / 未対応コーディングと Content-Length の優先順位、
+    レスポンス `gzip, chunked` の chunked ボディデコード、`Display` を検証する。
+  - `tests/test_decoder/decode_body.rs`: HTTP/1.0 / RTSP の `gzip, chunked` / `chunked, gzip` / `gzip` が新しい variant を返さず
+    unsupported coding になること、chunked / 空 TE と Content-Length の共存、混在入力の構文エラー優先を検証する。
+  - `tests/test_decoder/connect.rs`: CONNECT の非 chunked コーディングが unsupported coding になること、gzip + Content-Length の優先順位、
+    混在入力、空 TE + Content-Length を検証する。
+  - `tests/test_encoder/transfer_encoding.rs` と `tests/test_encoder/connect.rs`: 4 エンコード経路の `InvalidHeaderValue.value`、
+    HTTP/1.0 / RTSP / CONNECT の既存メッセージ維持、混在入力の優先順位、分類エラーと Content-Length の優先順位、
+    レスポンス `gzip, chunked` の chunked フレーミングを検証する。
+- `skills/shiguredo-http11/SKILL.md` の Transfer-Encoding の説明と `Error` の一覧を更新し、`CHANGES.md` の `## develop` に
+  `[CHANGE]` (公開 `Error` variant の追加) と `[FIX]` (400 / 501 の区別) を追記した。
+- 0149 と 0193 の `Deps-Open: 0144` を `Deps-Closed: 0144` に更新した。
+- 検証:
+  - `make fmt`、`make clippy`、`make check`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_http11`、
+    `cargo test -p shiguredo_tokio_http11 --lib --test client`、`cargo test -p shiguredo_tokio_http11 --no-run`、
+    変更ファイルを引数に渡した `prek run --files` が成功した。
+  - nginx を含む E2E テストはローカルで実行せず CI の e2e-test で確認する。
+- review-diff-code を 3 周実施し、致命的・重要な指摘は 0 件だった。1 周目に指摘されたソースコメントへの issue 番号記載を修正した。

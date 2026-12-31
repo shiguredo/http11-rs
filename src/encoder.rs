@@ -2,7 +2,7 @@
 
 use crate::compression::{CompressionError, CompressionStatus, Compressor, NoCompression};
 use crate::decoder::{
-    HttpHead, TransferEncodingResult, has_transfer_encoding_header,
+    HttpHead, RequestTransferEncoding, TransferEncodingResult, has_transfer_encoding_header,
     parse_transfer_encoding_for_request, parse_transfer_encoding_for_response,
 };
 use crate::error::{EncodeError, Error};
@@ -138,7 +138,10 @@ fn estimate_request_capacity(request: &Request) -> Option<usize> {
     }
     // chunked の場合、各チャンクの overhead (size 行 + CRLF) と終端チャンクを
     // 見積もりに含める。body が None / 空でも終端チャンク 5 バイトが必要。
-    if parse_transfer_encoding_for_request(HttpHead::headers(request)).unwrap_or(false) {
+    if matches!(
+        parse_transfer_encoding_for_request(HttpHead::headers(request)),
+        Ok(RequestTransferEncoding::Chunked)
+    ) {
         total = total.checked_add(5)?;
         if request.body_bytes().is_some() {
             // 1 チャンク分の size 行 + CRLF の上限 (16 進 16 桁 + CRLF = 18)
@@ -399,12 +402,50 @@ fn validate_headers(headers: &[(HeaderName, String)]) -> Result<(), EncodeError>
     Ok(())
 }
 
-/// Transfer-Encoding をリクエスト用に検証する。
+/// Transfer-Encoding をリクエスト用に検証し、chunked フレーミングかどうかを返す。
 ///
-/// decoder と同じ解析を共有し、chunked 以外の coding や重複 chunked、
-/// chunked のパラメータを拒否する。
-fn transfer_encoding_for_request(headers: &[(HeaderName, String)]) -> Result<bool, EncodeError> {
-    parse_transfer_encoding_for_request(headers).map_err(transfer_encoding_error)
+/// decoder と同じ解析を共有する。token 不正、重複 chunked、chunked のパラメータの
+/// 構文エラーは `InvalidHeaderValue` にする。HTTP/1.1 の非 CONNECT リクエストでは、
+/// chunked 以外の coding を含む場合に `Error::UnsupportedTransferCoding` の Display を、
+/// chunked が最終でない場合に framing fault のメッセージを `InvalidHeaderValue` の
+/// value に使う。CONNECT と HTTP/1.1 以外のリクエストでは、既存どおり unsupported
+/// coding のメッセージに揃える。空の Transfer-Encoding は既存の空 TE エラーにする。
+///
+/// 本実装は本リリース時点の RFC 9112 Section 6.1 と Section 6.3 item 4 に基づく。
+/// 将来の RFC 改訂や erratum で規則が変更される可能性がある。
+fn transfer_encoding_for_request(request: &Request) -> Result<bool, EncodeError> {
+    let classification = parse_transfer_encoding_for_request(HttpHead::headers(request))
+        .map_err(transfer_encoding_error)?;
+    match classification {
+        RequestTransferEncoding::Chunked => Ok(true),
+        RequestTransferEncoding::None => {
+            if request.has_header("Transfer-Encoding") {
+                return Err(EncodeError::InvalidHeaderValue {
+                    name: "Transfer-Encoding".to_string(),
+                    value: "empty or unsupported Transfer-Encoding".to_string(),
+                });
+            }
+            Ok(false)
+        }
+        RequestTransferEncoding::UnsupportedCoding => {
+            let error = if request.version() == "HTTP/1.1" && request.method() != "CONNECT" {
+                Error::UnsupportedTransferCoding
+            } else {
+                Error::InvalidData("invalid Transfer-Encoding: unsupported coding".to_string())
+            };
+            Err(transfer_encoding_error(error))
+        }
+        RequestTransferEncoding::FramingFault => {
+            let error = if request.version() == "HTTP/1.1" && request.method() != "CONNECT" {
+                Error::InvalidData(
+                    "invalid Transfer-Encoding: chunked must be the final coding".to_string(),
+                )
+            } else {
+                Error::InvalidData("invalid Transfer-Encoding: unsupported coding".to_string())
+            };
+            Err(transfer_encoding_error(error))
+        }
+    }
 }
 
 /// Transfer-Encoding をレスポンス用に検証する。
@@ -768,6 +809,12 @@ fn validate_connect_request_framing(
 /// `Transfer-Encoding: chunked` が指定されている場合、body の有無に関わらず
 /// chunked フレーミング (終端チャンクを含む) でエンコードする。リクエストでは
 /// chunked 以外の Transfer-Encoding は拒否する。
+/// Transfer-Encoding の未対応コーディングと chunked が最終でない値は
+/// `InvalidHeaderValue` で拒否する。HTTP/1.1 の非 CONNECT リクエストでは
+/// `gzip, chunked` を `Error::UnsupportedTransferCoding` の Display、`gzip` や
+/// `chunked, gzip` を framing fault のメッセージにし、CONNECT と HTTP/1.1 以外では
+/// 既存の unsupported coding メッセージを維持する。空の Transfer-Encoding は
+/// `empty or unsupported Transfer-Encoding` になる。
 /// Transfer-Encoding ヘッダーは HTTP/1.1 完全一致以外の version では拒否する
 /// (RFC 9112 Section 6.1)。
 ///
@@ -796,14 +843,8 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>, EncodeError> {
     // Host ヘッダーの詳細バリデーション
     validate_host_header(request)?;
 
-    // Transfer-Encoding の構文検証。リクエストでは chunked のみ許可する。
-    let transfer_encoding_chunked = transfer_encoding_for_request(HttpHead::headers(request))?;
-    if request.has_header("Transfer-Encoding") && !transfer_encoding_chunked {
-        return Err(EncodeError::InvalidHeaderValue {
-            name: "Transfer-Encoding".to_string(),
-            value: "empty or unsupported Transfer-Encoding".to_string(),
-        });
-    }
+    // Transfer-Encoding の構文検証と分類。リクエストでは chunked のみ許可する。
+    let transfer_encoding_chunked = transfer_encoding_for_request(request)?;
 
     // RFC 9112 Section 6.2: Transfer-Encoding と Content-Length の同時送信は禁止
     if request.has_header("Transfer-Encoding") && request.has_header("Content-Length") {
@@ -1188,6 +1229,12 @@ fn encode_chunks_capacity(chunks: &[&[u8]]) -> Option<usize> {
 ///
 /// RFC 9112 Section 3.2: HTTP/1.1 リクエストには Host ヘッダーが必須
 /// RFC 9112 Section 6.2: Transfer-Encoding と Content-Length は同時に送信してはならない
+/// Transfer-Encoding の未対応コーディングと chunked が最終でない値は
+/// `InvalidHeaderValue` で拒否する。HTTP/1.1 の非 CONNECT リクエストでは
+/// `gzip, chunked` を `Error::UnsupportedTransferCoding` の Display、`gzip` や
+/// `chunked, gzip` を framing fault のメッセージにし、CONNECT と HTTP/1.1 以外では
+/// 既存の unsupported coding メッセージを維持する。空の Transfer-Encoding は
+/// `empty or unsupported Transfer-Encoding` になる。
 /// Transfer-Encoding ヘッダーは HTTP/1.1 完全一致以外の version では拒否する
 /// (RFC 9112 Section 6.1)。
 ///
@@ -1216,14 +1263,9 @@ pub fn encode_request_headers(request: &Request) -> Result<Vec<u8>, EncodeError>
     // Host ヘッダーの詳細バリデーション
     validate_host_header(request)?;
 
-    // Transfer-Encoding の構文検証。リクエストでは chunked のみ許可する。
-    let transfer_encoding_chunked = transfer_encoding_for_request(HttpHead::headers(request))?;
-    if request.has_header("Transfer-Encoding") && !transfer_encoding_chunked {
-        return Err(EncodeError::InvalidHeaderValue {
-            name: "Transfer-Encoding".to_string(),
-            value: "empty or unsupported Transfer-Encoding".to_string(),
-        });
-    }
+    // Transfer-Encoding の構文検証と分類。リクエストでは chunked のみ許可する。
+    // ヘッダーのみのエンコードでは chunked フレーミングの有無を使わない。
+    transfer_encoding_for_request(request)?;
 
     // RFC 9112 Section 6.2: Transfer-Encoding と Content-Length の同時送信は禁止
     if request.has_header("Transfer-Encoding") && request.has_header("Content-Length") {

@@ -1146,6 +1146,83 @@ fn foo10_request_with_transfer_encoding_should_fail() {
     assert_request_te_rejected("FOO/1.0");
 }
 
+/// リクエストの Transfer-Encoding エラーが InvalidData の指定メッセージになることを確認する
+fn assert_request_te_invalid_data(request: &str, expected: &str) {
+    let mut decoder = RequestDecoder::new();
+    decoder
+        .feed(request.as_bytes())
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    match decoder.decode_headers() {
+        Err(Error::InvalidData(message)) => {
+            assert_eq!(
+                message, expected,
+                "リクエスト {request:?} のエラーメッセージが異なる (実装バグ)"
+            );
+        }
+        other => {
+            panic!("リクエスト {request:?}: InvalidData を期待したが {other:?} だった (実装バグ)");
+        }
+    }
+}
+
+/// HTTP/1.1 以外のリクエストでは chunked 以外の Transfer-Encoding も既存の
+/// unsupported coding エラーになる
+///
+/// 新しい `Error::UnsupportedTransferCoding` は HTTP/1.1 の非 CONNECT リクエスト
+/// に限定し、version 検査より先に返る既存の挙動を維持する。
+#[test]
+fn non_http11_request_non_chunked_transfer_encoding_keeps_unsupported_coding() {
+    for version in ["HTTP/1.0", "RTSP/1.0"] {
+        for te_value in ["gzip, chunked", "chunked, gzip", "gzip"] {
+            let request = format!(
+                "POST / {version}\r\nHost: example.com\r\nTransfer-Encoding: {te_value}\r\n\r\n"
+            );
+            assert_request_te_invalid_data(
+                &request,
+                "invalid Transfer-Encoding: unsupported coding",
+            );
+        }
+    }
+}
+
+/// HTTP/1.1 以外でも Transfer-Encoding と Content-Length の共存は version エラーより先に返る
+#[test]
+fn non_http11_request_te_with_content_length_reports_conflict_before_version() {
+    for version in ["HTTP/1.0", "RTSP/1.0"] {
+        for te_value in ["chunked", ""] {
+            let request = format!(
+                "POST / {version}\r\nHost: example.com\r\nTransfer-Encoding: {te_value}\r\nContent-Length: 5\r\n\r\n"
+            );
+            assert_request_te_invalid_data(
+                &request,
+                "invalid message: both Transfer-Encoding and Content-Length",
+            );
+        }
+    }
+}
+
+/// HTTP/1.1 以外でも Transfer-Encoding の構文エラーは分類より先に返る
+#[test]
+fn non_http11_request_transfer_encoding_syntax_errors_precede_classification() {
+    for version in ["HTTP/1.0", "RTSP/1.0"] {
+        for (te_value, expected) in [
+            (
+                "gzip, bad/token",
+                "invalid Transfer-Encoding: not a valid token",
+            ),
+            (
+                "gzip, chunked; q=1",
+                "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)",
+            ),
+        ] {
+            let request = format!(
+                "POST / {version}\r\nHost: example.com\r\nTransfer-Encoding: {te_value}\r\n\r\n"
+            );
+            assert_request_te_invalid_data(&request, expected);
+        }
+    }
+}
+
 /// HTTP の version 文字列は case-sensitive (`HTTP-name = %s"HTTP"` のみ受理)
 #[test]
 fn lower_case_http11_request_with_transfer_encoding_should_fail() {

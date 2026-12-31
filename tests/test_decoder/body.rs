@@ -36,6 +36,26 @@ fn assert_invalid_data_message<T>(result: Result<T, Error>, expected: &str, labe
     }
 }
 
+/// UnsupportedTransferCoding を確認する
+fn assert_unsupported_transfer_coding<T>(result: Result<T, Error>, label: &str) {
+    match result {
+        Err(Error::UnsupportedTransferCoding) => {}
+        Err(other) => {
+            panic!("{label}: UnsupportedTransferCoding を期待したが {other:?} だった (実装バグ)")
+        }
+        Ok(_) => panic!("{label}: エラーを期待したが Ok だった (実装バグ)"),
+    }
+}
+
+/// UnsupportedTransferCoding の Display は RFC 9112 Section 6.1 を示す
+#[test]
+fn test_unsupported_transfer_coding_display() {
+    assert_eq!(
+        Error::UnsupportedTransferCoding.to_string(),
+        "unsupported Transfer-Encoding coding (RFC 9112 Section 6.1)"
+    );
+}
+
 /// 304 Not Modified で構文上有効な Transfer-Encoding は受理される
 ///
 /// RFC 9112 Section 6.1: 304 では GET に適用されたであろう転送コーディングを
@@ -498,6 +518,28 @@ fn test_response_te_gzip_chunked_is_chunked() {
     assert_eq!(result.1, BodyKind::Chunked);
 }
 
+/// レスポンス Transfer-Encoding: gzip, chunked の chunked ボディをデコードできる
+#[test]
+fn test_response_te_gzip_chunked_decodes_body() {
+    let mut decoder = ResponseDecoder::new();
+    let response =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    decoder
+        .feed(response.as_bytes())
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+
+    // gzip は展開せず、chunked フレーミングをデコードした生の内容を返す
+    let response = decoder
+        .decode()
+        .expect("結果は存在するはず (実装バグ)")
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_eq!(
+        response.body_bytes(),
+        Some(&b"hello"[..]),
+        "gzip, chunked のレスポンスは chunked フレーミングをデコードして生の内容を返すはず"
+    );
+}
+
 /// レスポンス Transfer-Encoding: gzip → CloseDelimited
 #[test]
 fn test_response_te_gzip_is_close_delimited() {
@@ -572,7 +614,7 @@ fn test_response_te_and_cl_is_rejected() {
     );
 }
 
-/// リクエスト Transfer-Encoding: gzip → エラー
+/// リクエスト Transfer-Encoding: gzip → framing fault
 #[test]
 fn test_request_te_gzip_error() {
     let mut decoder = RequestDecoder::new();
@@ -581,11 +623,14 @@ fn test_request_te_gzip_error() {
         .feed(request.as_bytes())
         .expect("ボディのデコードは成功するはず (実装バグ)");
 
-    let result = decoder.decode_headers();
-    assert!(result.is_err());
+    assert_invalid_data_message(
+        decoder.decode_headers(),
+        "invalid Transfer-Encoding: chunked must be the final coding",
+        "リクエスト Transfer-Encoding: gzip",
+    );
 }
 
-/// リクエスト Transfer-Encoding: gzip, chunked → エラー
+/// リクエスト Transfer-Encoding: gzip, chunked → 未対応コーディング
 #[test]
 fn test_request_te_gzip_chunked_error() {
     let mut decoder = RequestDecoder::new();
@@ -594,8 +639,214 @@ fn test_request_te_gzip_chunked_error() {
         .feed(request.as_bytes())
         .expect("ボディのデコードは成功するはず (実装バグ)");
 
-    let result = decoder.decode_headers();
-    assert!(result.is_err());
+    assert_unsupported_transfer_coding(
+        decoder.decode_headers(),
+        "リクエスト Transfer-Encoding: gzip, chunked",
+    );
+}
+
+/// リクエスト Transfer-Encoding: chunked, gzip → framing fault
+#[test]
+fn test_request_te_chunked_gzip_error() {
+    let mut decoder = RequestDecoder::new();
+    let request = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, gzip\r\n\r\n";
+    decoder
+        .feed(request.as_bytes())
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+
+    assert_invalid_data_message(
+        decoder.decode_headers(),
+        "invalid Transfer-Encoding: chunked must be the final coding",
+        "リクエスト Transfer-Encoding: chunked, gzip",
+    );
+}
+
+/// 複数行の Transfer-Encoding は最後のコーディングで判定する
+#[test]
+fn test_request_te_multiple_headers_use_last_coding() {
+    // 2 行目の最後が chunked なので未対応コーディング
+    let mut decoder = RequestDecoder::new();
+    let request = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n";
+    decoder
+        .feed(request.as_bytes())
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_unsupported_transfer_coding(
+        decoder.decode_headers(),
+        "リクエスト Transfer-Encoding: gzip + chunked",
+    );
+
+    // 2 行目の最後が gzip なので framing fault
+    let mut decoder = RequestDecoder::new();
+    let request = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n";
+    decoder
+        .feed(request.as_bytes())
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_invalid_data_message(
+        decoder.decode_headers(),
+        "invalid Transfer-Encoding: chunked must be the final coding",
+        "リクエスト Transfer-Encoding: chunked + gzip",
+    );
+}
+
+/// 空要素の混在、大文字小文字、3 コーディングでも最後の有効トークンで判定する
+#[test]
+fn test_request_te_empty_elements_case_and_three_codings() {
+    // 空要素を無視して chunked のみになる
+    for te_value in [",chunked", "chunked,,"] {
+        let mut decoder = RequestDecoder::new();
+        let request =
+            format!("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: {te_value}\r\n\r\n");
+        decoder
+            .feed(request.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        let (_, body_kind) = decoder
+            .decode_headers()
+            .expect("結果は存在するはず (実装バグ)")
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_eq!(
+            body_kind,
+            BodyKind::Chunked,
+            "Transfer-Encoding: {te_value:?} は chunked になるはず"
+        );
+    }
+
+    // chunked が最終で他のコーディングを含む
+    for te_value in ["gzip,,chunked", "GZIP, CHUNKED", "gzip, deflate, chunked"] {
+        let mut decoder = RequestDecoder::new();
+        let request =
+            format!("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: {te_value}\r\n\r\n");
+        decoder
+            .feed(request.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_unsupported_transfer_coding(
+            decoder.decode_headers(),
+            &format!("リクエスト Transfer-Encoding: {te_value}"),
+        );
+    }
+
+    // chunked が最終でない
+    let mut decoder = RequestDecoder::new();
+    let request = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: CHUNKED, gzip\r\n\r\n";
+    decoder
+        .feed(request.as_bytes())
+        .expect("ボディのデコードは成功するはず (実装バグ)");
+    assert_invalid_data_message(
+        decoder.decode_headers(),
+        "invalid Transfer-Encoding: chunked must be the final coding",
+        "リクエスト Transfer-Encoding: CHUNKED, gzip",
+    );
+}
+
+/// リクエストの Transfer-Encoding 構文エラーは分類より先に返る
+#[test]
+fn test_request_te_syntax_errors_precede_classification() {
+    for (te_value, expected) in [
+        ("chu/nked", "invalid Transfer-Encoding: not a valid token"),
+        (
+            "chunked, chunked",
+            "invalid Transfer-Encoding: duplicate chunked",
+        ),
+        (
+            "chunked; q=1",
+            "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)",
+        ),
+        (
+            "gzip, bad/token",
+            "invalid Transfer-Encoding: not a valid token",
+        ),
+        (
+            "gzip, chunked; q=1",
+            "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)",
+        ),
+    ] {
+        let mut decoder = RequestDecoder::new();
+        let request =
+            format!("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: {te_value}\r\n\r\n");
+        decoder
+            .feed(request.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_invalid_data_message(
+            decoder.decode_headers(),
+            expected,
+            &format!("リクエスト Transfer-Encoding: {te_value}"),
+        );
+    }
+}
+
+/// リクエストの Transfer-Encoding 構文エラーは Content-Length の共存エラーより先に返る
+#[test]
+fn test_request_te_syntax_errors_precede_content_length_conflict() {
+    for (te_value, expected) in [
+        (
+            "chunked, chunked",
+            "invalid Transfer-Encoding: duplicate chunked",
+        ),
+        (
+            "gzip, bad/token",
+            "invalid Transfer-Encoding: not a valid token",
+        ),
+        (
+            "gzip, chunked; q=1",
+            "invalid Transfer-Encoding: chunked does not accept parameters (RFC 9112 Section 7.1)",
+        ),
+    ] {
+        let mut decoder = RequestDecoder::new();
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: {te_value}\r\nContent-Length: 5\r\n\r\n"
+        );
+        decoder
+            .feed(request.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_invalid_data_message(
+            decoder.decode_headers(),
+            expected,
+            &format!("リクエスト Transfer-Encoding: {te_value}, Content-Length: 5"),
+        );
+    }
+}
+
+/// リクエストの framing fault は Content-Length のエラーより先に返る
+#[test]
+fn test_request_te_framing_fault_precedes_content_length_errors() {
+    for (te_value, content_length) in [
+        ("gzip", "5"),
+        ("gzip", "abc"),
+        ("chunked, gzip", "5"),
+        ("chunked, gzip", "abc"),
+    ] {
+        let mut decoder = RequestDecoder::new();
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: {te_value}\r\nContent-Length: {content_length}\r\n\r\n"
+        );
+        decoder
+            .feed(request.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_invalid_data_message(
+            decoder.decode_headers(),
+            "invalid Transfer-Encoding: chunked must be the final coding",
+            &format!("リクエスト Transfer-Encoding: {te_value}, Content-Length: {content_length}"),
+        );
+    }
+}
+
+/// リクエストの未対応コーディングは Content-Length のエラーより先に返る
+#[test]
+fn test_request_te_unsupported_coding_precedes_content_length_errors() {
+    for content_length in ["5", "abc"] {
+        let mut decoder = RequestDecoder::new();
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\nContent-Length: {content_length}\r\n\r\n"
+        );
+        decoder
+            .feed(request.as_bytes())
+            .expect("ボディのデコードは成功するはず (実装バグ)");
+        assert_unsupported_transfer_coding(
+            decoder.decode_headers(),
+            &format!(
+                "リクエスト Transfer-Encoding: gzip, chunked, Content-Length: {content_length}"
+            ),
+        );
+    }
 }
 
 /// リクエスト Transfer-Encoding: chunked → OK
