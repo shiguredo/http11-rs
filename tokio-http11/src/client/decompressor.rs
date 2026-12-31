@@ -401,6 +401,10 @@ impl AnyDecompressor {
     /// `""` / `"identity"` は `None` (= `NoCompression`) を返す。
     /// 未知のエンコーディング (chained encoding `"gzip, deflate"` 等を含む) は
     /// `CompressionError::InvalidData` を返す。
+    /// エラーメッセージには `encoding.trim().to_ascii_lowercase()` 後の値を埋め込み、
+    /// 制御文字、引用符、バックスラッシュなどを可視表現にエスケープして表示する。
+    /// 引用符とバックスラッシュを除く印字可能な ASCII と日本語 (NFC) などの印字可能な
+    /// Unicode はそのまま残す。
     /// chained encoding を扱う場合は、ヘッダー値を
     /// `shiguredo_http11::content_encoding::ContentEncoding::parse` で解析し、
     /// `identity` を除いた各コーディングについて本関数で展開器を作り、
@@ -413,10 +417,25 @@ impl AnyDecompressor {
             "zstd" => Ok(AnyDecompressor::Zstd(Box::new(ZstdDecompressor::new()?))),
             other => Err(CompressionError::InvalidData(format!(
                 "unsupported Content-Encoding: {}",
-                other
+                escape_for_display(other)
             ))),
         }
     }
+}
+
+/// 未信頼の入力をログ向けにエスケープする
+///
+/// `shiguredo_http11` の `src/validate.rs` に実装されている `escape_for_display` と
+/// 同じ方針で、`char::escape_debug` を文字単位で適用する (`str::escape_debug` は
+/// 基底文字に続く結合文字を印字可能として保持するため)。C0 / C1 制御文字、DEL、
+/// 行区切り (`U+2028` / `U+2029`)、引用符、バックスラッシュ、結合文字などを可視表現に
+/// 変換し、引用符とバックスラッシュを除く印字可能な ASCII と日本語 (NFC) などの
+/// 印字可能な Unicode はそのまま残す。前後に引用符は付けない。
+///
+/// 本クレートからは `shiguredo_http11` の非公開ヘルパーを利用できないため同等の実装を持つ。
+/// 片方を変更する場合はもう片方も揃えること。
+fn escape_for_display(input: &str) -> String {
+    input.chars().flat_map(char::escape_debug).collect()
 }
 
 impl Decompressor for AnyDecompressor {
@@ -888,6 +907,70 @@ mod tests {
     fn test_unsupported_encoding_is_rejected() {
         assert!(AnyDecompressor::for_encoding("br").is_err());
         assert_eq!(supported_encodings(), "gzip, deflate, zstd");
+    }
+
+    /// エラーメッセージに埋め込む未信頼の入力は制御文字などをエスケープする
+    #[test]
+    fn test_unsupported_encoding_error_escapes_untrusted_input() {
+        // U+2028 / U+2029 のエスケープを確認するケースでは、trim() で先頭・末尾から
+        // 除去されないよう値の途中に置く。
+        // 結合文字と variation selector は基底文字の後ろだと str::escape_debug で保持されるため、
+        // 文字単位で char::escape_debug を適用する差を固定する。
+        let cases = [
+            ("\u{1b}[31mbr", "\\u{1b}[31mbr"),
+            ("b\0r", "b\\0r"),
+            ("b\r\nr", "b\\r\\nr"),
+            ("b\tr", "b\\tr"),
+            ("b\u{80}r", "b\\u{80}r"),
+            ("b\u{9f}r", "b\\u{9f}r"),
+            ("b\u{85}r", "b\\u{85}r"),
+            ("b\u{7f}r", "b\\u{7f}r"),
+            ("b\u{2028}r", "b\\u{2028}r"),
+            ("b\u{2029}r", "b\\u{2029}r"),
+            ("b\u{301}r", "b\\u{301}r"),
+            ("b\u{fe00}r", "b\\u{fe00}r"),
+            ("b\"r", "b\\\"r"),
+            ("b'r", "b\\'r"),
+            ("b\\r", "b\\\\r"),
+            ("br", "br"),
+            ("abc /def?x=1", "abc /def?x=1"),
+            ("gzip, deflate", "gzip, deflate"),
+            ("日本語", "日本語"),
+            // trim と ASCII 小文字化後の値が埋め込まれることを固定する。
+            ("\u{2028}BR\u{0085}", "br"),
+        ];
+        for (input, escaped) in cases {
+            let error = AnyDecompressor::for_encoding(input)
+                .expect_err("未対応の Content-Encoding はエラーになるはず (実装バグ)");
+            assert_eq!(
+                error.to_string(),
+                format!("invalid data: unsupported Content-Encoding: {escaped}"),
+                "エラーメッセージのエスケープが異なる (実装バグ): input={input:?}"
+            );
+        }
+    }
+
+    /// チェーン解析は生の制御文字を含む値を固定エラーで拒否し、未対応コーディングは
+    /// for_encoding のエラーになる
+    #[test]
+    fn test_decompress_chain_rejects_untrusted_values_without_raw_display() {
+        for value in ["b\u{80}r", "b\u{2028}r"] {
+            let error = DecompressorChain::for_encoding_values([value])
+                .expect_err("不正な Content-Encoding はエラーになるはず (実装バグ)");
+            assert_eq!(
+                error.to_string(),
+                "invalid Content-Encoding token",
+                "ContentEncoding::parse の固定エラーになるはず (実装バグ): value={value:?}"
+            );
+        }
+
+        let error = DecompressorChain::for_encoding_values(["br"])
+            .expect_err("未対応の Content-Encoding はエラーになるはず (実装バグ)");
+        assert_eq!(
+            error.to_string(),
+            "invalid data: unsupported Content-Encoding: br",
+            "チェーン経由の未対応コーディングも for_encoding のエラーになるはず (実装バグ)"
+        );
     }
 
     /// チェーンは付与順の逆に展開する

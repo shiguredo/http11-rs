@@ -236,6 +236,9 @@
   - 101 後のトンネルで、データの受信も書き込み処理の実行もない状態が `read_timeout` の間続くと閉じ、write / flush と EOF 時およびタイムアウト・エラー時の shutdown は `write_timeout` で打ち切る。書き込み処理の実行中は反対方向の `read_timeout` では打ち切らない
   - 片方向の EOF 後も逆方向の転送を継続し、タイムアウト時は HTTP エラー応答を送らずに書き込み先を shutdown してから両接続を閉じる。upstream 接続は正常終了・タイムアウトを問わずプールへ返さない
   - @voluntas
+- [FIX] `shiguredo_tokio_http11` の `AnyDecompressor::for_encoding` のエラーメッセージに生の制御文字が含まれるのを修正する
+  - 未対応の Content-Encoding をエラーメッセージに埋め込む前に、制御文字、引用符、バックスラッシュなどを可視表現にエスケープする
+  - @voluntas
 
 ### misc
 
