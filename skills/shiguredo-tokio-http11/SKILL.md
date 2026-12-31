@@ -60,14 +60,15 @@ assert_eq!(response.status_code(), 200);
 - HTTPS は `client::https_request()` を使う。証明書検証にはプラットフォーム標準の証明書ストアを使う
 - 第 3 引数のメソッドは `ResponseDecoder` に渡す。HEAD と CONNECT の応答を正しく判定するため、送信したリクエストのメソッドを必ず渡す
 - 応答の Content-Encoding は gzip / deflate / zstd を自動で展開する。`client::decompressor::supported_encodings()` が返す値を `Accept-Encoding` に使う
-- すべての Content-Encoding ヘッダーとカンマ区切りのチェーンを適用順として扱い、逆順に展開する。`identity` はスキップし、未知のコーディングはエラーになる。空白は ASCII OWS (SP / HTAB) のみを受理する
+- すべての Content-Encoding ヘッダーを受信順に結合し、カンマ区切りのチェーンを適用順の逆に展開する。`identity` はスキップし、未知のコーディングはエラーになる。クライアントのヘッダー解析は ASCII OWS (SP / HTAB) のみを受理する
 - 100 Continue や 103 Early Hints は読み飛ばし、101 Switching Protocols は最終応答として扱う
 - 接続、TLS ハンドシェイク、1 回の write_all / flush / read の個別タイムアウトは 30 秒
 - リクエスト送信の開始からレスポンスのボディ完了までの総時間上限は既定 300 秒 (`ClientConfig::total_timeout`)。connect と TLS ハンドシェイクはこの上限に含まれない
 - 総時間上限を変える場合は `ClientConfig` を渡して `client::http_request_with_config()` / `client::https_request_with_config()` を使う。期限を超えると `total timeout exceeded` で失敗する
 - `ClientConfig::total_timeout` が 0 の場合は `total_timeout must be greater than zero`、期限を計算できない場合は `total_timeout is too large` で接続前に失敗する
-- 展開後のボディサイズは 64 MiB が上限。Content-Encoding のチェーンでは各段の累積入力と段間の未消費データが 64 MiB、チェーン全体で受け入れる累積データが 128 MiB、非 identity のコーディング数が 16 が上限
-- 展開器単体を使う場合は `client::decompressor::AnyDecompressor::for_encoding()` を使う。単一トークン専用で、未知のエンコーディングはエラーになる。チェーンを扱う場合は `shiguredo_http11::content_encoding::ContentEncoding::parse` でリストを解析し、`identity` を除いた各コーディングについて `for_encoding` を使って適用順の逆に並べる
+- 展開後のボディサイズは 64 MiB が上限。Content-Encoding のチェーンでは各段で保持する未消費データと各段の累積入力が 64 MiB、チェーン全体で同時に保持するデータ (各段の未消費データと各展開器の内部バッファ) が 128 MiB、全体で受け入れる累積データが 128 MiB、非 identity のコーディング数は 16 が上限
+- 展開器単体を使う場合は `client::decompressor::AnyDecompressor::for_encoding()` を使う。単一トークン専用で、未知のエンコーディングはエラーになる。`for_encoding()` の `trim()` は従来どおり Unicode 空白も除去する。zstd 展開器はストリーム終端後の非空入力をエラーにする
+- チェーンを扱う場合は `shiguredo_http11::content_encoding::ContentEncoding::parse` でリストを解析し、`identity` を除いた各コーディングについて `for_encoding` を使って適用順の逆に並べる (上限と終端検証は呼び出し側で必要)
 
 ## サーバー
 
