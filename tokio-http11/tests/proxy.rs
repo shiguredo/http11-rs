@@ -1,4 +1,7 @@
 //! reverse proxy の Upgrade 101、通常 HTTP 転送、接続ライフサイクルの結合テスト
+//!
+//! - 101 のバッファ済みデータ転送、早期データ、half-close、upstream 接続の非再利用
+//! - 通常 HTTP 転送、接続数上限、接続ライフサイクル
 
 use std::time::Duration;
 
@@ -9,7 +12,9 @@ use tokio::net::{TcpListener, TcpStream};
 mod helpers;
 
 use helpers::{
-    find_header_end, has_header_line, start_reverse_proxy, start_reverse_proxy_with_max_connections,
+    UPGRADE_REQUEST, UPGRADE_RESPONSE, find_header_end, has_header_line, open_upgrade_tunnel,
+    read_request_headers, read_until_close, start_reverse_proxy,
+    start_reverse_proxy_with_max_connections, write_101_response,
 };
 
 /// テスト内の I/O 待ちタイムアウト
@@ -79,9 +84,7 @@ async fn upgrade_101_preserves_buffered_data_both_directions() {
         }
 
         // 101 のヘッダーとプロトコルデータを 1 回の write で返す
-        let mut response =
-            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
-                .to_vec();
+        let mut response = UPGRADE_RESPONSE.to_vec();
         response.extend_from_slice(UPSTREAM_EARLY_DATA);
         conn.write_all(&response)
             .await
@@ -111,7 +114,7 @@ async fn upgrade_101_preserves_buffered_data_both_directions() {
         .await
         .expect("reverse proxy への接続は成功するはず (実装バグ)");
     // リクエストヘッダーとクライアントのプロトコルデータを 1 回の write で送る
-    let mut request = b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
+    let mut request = UPGRADE_REQUEST.to_vec();
     request.extend_from_slice(CLIENT_EARLY_DATA);
     client
         .write_all(&request)
@@ -361,7 +364,7 @@ async fn upgrade_rejection_does_not_forward_early_data() {
     let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
         .await
         .expect("reverse proxy への接続は成功するはず (実装バグ)");
-    let mut request = b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
+    let mut request = UPGRADE_REQUEST.to_vec();
     request.extend_from_slice(REJECTED_EARLY_DATA);
     client
         .write_all(&request)
@@ -579,5 +582,170 @@ async fn normal_http_forwarding_still_works() {
         .await
         .expect("上流タスクが時間内に終了しなかった")
         .expect("上流タスクがパニックした");
+    drop(proxy);
+}
+
+/// 片方向が EOF になっても、逆方向のトンネル転送が継続する
+#[tokio::test]
+async fn upgrade_101_half_close_keeps_reverse_direction() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("上流リスナーの bind は成功するはず (実装バグ)");
+    let upstream_port = upstream_listener
+        .local_addr()
+        .expect("上流リスナーの local_addr は成功するはず (実装バグ)")
+        .port();
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut conn, _) = upstream_listener
+            .accept()
+            .await
+            .expect("上流への接続受付は成功するはず (実装バグ)");
+        let request = read_request_headers(&mut conn).await;
+        let header_end =
+            find_header_end(&request).expect("リクエストのヘッダー終端が見つからない (実装バグ)");
+        assert!(
+            has_header_line(&request[..header_end], "Connection: upgrade"),
+            "上流へ Connection: upgrade が転送されていない (実装バグ)"
+        );
+        write_101_response(&mut conn).await;
+
+        // クライアントの書き込み側 EOF が proxy から upstream へ伝わる。
+        let mut buf = [0u8; 1024];
+        let n = tokio::time::timeout(READ_TIMEOUT, conn.read(&mut buf))
+            .await
+            .expect("クライアントの EOF 待ちがタイムアウトした (実装バグ)")
+            .expect("上流の読み取りは成功するはず (実装バグ)");
+        assert_eq!(
+            n, 0,
+            "クライアントの half-close が upstream へ伝わっていない (実装バグ)"
+        );
+
+        // EOF 後も reverse proxy は逆方向 (upstream → client) の転送を継続する。
+        conn.write_all(b"after-eof")
+            .await
+            .expect("EOF 後の upstream 送信は成功するはず (実装バグ)");
+        conn.flush()
+            .await
+            .expect("EOF 後の upstream flush は成功するはず (実装バグ)");
+        conn.shutdown()
+            .await
+            .expect("upstream の書き込み側 shutdown は成功するはず (実装バグ)");
+    });
+
+    let (proxy, proxy_port) = start_reverse_proxy(upstream_port).await;
+    let (mut client, leftover) = open_upgrade_tunnel(proxy_port).await;
+    assert!(
+        leftover.is_empty(),
+        "101 直後にトンネルデータを受信していない: {leftover:?}"
+    );
+    client
+        .shutdown()
+        .await
+        .expect("クライアントの書き込み側 shutdown は成功するはず (実装バグ)");
+
+    let mut received = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = tokio::time::timeout(READ_TIMEOUT, client.read(&mut buf))
+            .await
+            .expect("EOF 後の逆方向データ受信がタイムアウトした (実装バグ)")
+            .expect("クライアントの読み取りは成功するはず (実装バグ)");
+        if n == 0 {
+            break;
+        }
+        received.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(
+        received, b"after-eof",
+        "half-close 後の逆方向データが欠落または破損している (実装バグ)"
+    );
+
+    tokio::time::timeout(READ_TIMEOUT, upstream_task)
+        .await
+        .expect("上流タスクが時間内に終了しなかった (実装バグ)")
+        .expect("上流タスクがパニックした (実装バグ)");
+    drop(proxy);
+}
+
+/// 101 トンネル終了後は upstream 接続を再利用しない
+#[tokio::test]
+async fn upgrade_101_connection_is_not_reused() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("上流リスナーの bind は成功するはず (実装バグ)");
+    let upstream_port = upstream_listener
+        .local_addr()
+        .expect("上流リスナーの local_addr は成功するはず (実装バグ)")
+        .port();
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut first, _) = upstream_listener
+            .accept()
+            .await
+            .expect("1 接続目の受付は成功するはず (実装バグ)");
+        let _ = read_request_headers(&mut first).await;
+        write_101_response(&mut first).await;
+
+        // クライアントの切断後、proxy から upstream へ EOF が伝わる。
+        let mut buf = [0u8; 1024];
+        let n = tokio::time::timeout(READ_TIMEOUT, first.read(&mut buf))
+            .await
+            .expect("1 接続目の EOF 待ちがタイムアウトした (実装バグ)")
+            .expect("1 接続目の読み取りは成功するはず (実装バグ)");
+        assert_eq!(
+            n, 0,
+            "クライアント切断が upstream へ伝わっていない (実装バグ)"
+        );
+        first
+            .shutdown()
+            .await
+            .expect("1 接続目の書き込み側 shutdown は成功するはず (実装バグ)");
+        drop(first);
+
+        // 2 接続目が新しい upstream 接続として処理される。
+        let (mut second, _) = upstream_listener
+            .accept()
+            .await
+            .expect("2 接続目の受付は成功するはず (実装バグ)");
+        let _ = read_request_headers(&mut second).await;
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .expect("2 接続目の応答送信は成功するはず (実装バグ)");
+        second
+            .flush()
+            .await
+            .expect("2 接続目の応答 flush は成功するはず (実装バグ)");
+    });
+
+    let (proxy, proxy_port) = start_reverse_proxy(upstream_port).await;
+    let (client, _) = open_upgrade_tunnel(proxy_port).await;
+    drop(client);
+
+    // 1 接続目のトンネル終了後、2 接続目の通常リクエストが新しい
+    // upstream 接続で処理される。
+    let mut second_client = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("reverse proxy への接続は成功するはず (実装バグ)");
+    second_client
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("2 接続目のリクエスト送信は成功するはず (実装バグ)");
+    let response = read_until_close(&mut second_client, READ_TIMEOUT).await;
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 "),
+        "2 接続目が正常な HTTP 応答を受け取れない: {:?}",
+        String::from_utf8_lossy(&response)
+    );
+    assert!(
+        response.ends_with(b"ok"),
+        "2 接続目の応答ボディが一致しない (実装バグ)"
+    );
+
+    tokio::time::timeout(READ_TIMEOUT, upstream_task)
+        .await
+        .expect("上流タスクが時間内に終了しなかった (実装バグ)")
+        .expect("上流タスクがパニックした (実装バグ)");
     drop(proxy);
 }

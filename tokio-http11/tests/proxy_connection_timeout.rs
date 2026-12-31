@@ -7,6 +7,7 @@
 //! - `read_timeout` が downstream と upstream の read に適用されること
 //! - downstream が読まない場合に `write_timeout` で切断され permit が解放されること
 //! - タイムアウト後に接続数セマフォの permit が解放されること
+//! - 101 Upgrade トンネルの接続全体のアイドルタイムアウトと `write_timeout` を検証すること
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -18,8 +19,9 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 mod helpers;
 
 use helpers::{
-    abort_task, assert_connection_closed, find_header_end, read_until_close,
-    start_reverse_proxy_with_config,
+    abort_task, accept_and_read_headers, assert_connection_closed, open_upgrade_tunnel,
+    read_until_close, start_reverse_proxy_with_config, wait_for_second_connection,
+    write_101_response,
 };
 
 /// テスト内の I/O 待ちタイムアウト
@@ -28,7 +30,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const SHORT_TIMEOUT: Duration = Duration::from_secs(2);
 /// 遅いクライアントの送信間隔
 const SLOW_INTERVAL: Duration = Duration::from_millis(30);
-/// 書き込み停止のテストで返す大きなレスポンスのサイズ
+/// 書き込み停止・書き込み進行のテストで使う大きなボディのサイズ
 const LARGE_BODY_SIZE: usize = 16 * 1024 * 1024;
 
 /// upstream 用のリスナーを起動する
@@ -43,23 +45,37 @@ async fn spawn_upstream_listener() -> (TcpListener, u16) {
     (listener, port)
 }
 
-/// 1 接続を受け付けてリクエストヘッダー終端まで読み取る
-async fn accept_and_read_headers(listener: &TcpListener) -> TcpStream {
-    let (mut conn, _) = tokio::time::timeout(READ_TIMEOUT, listener.accept())
+/// 受信バッファを小さくした upstream 用のリスナーを起動する
+async fn spawn_upstream_listener_with_recv_buffer(size: u32) -> (TcpListener, u16) {
+    let socket = TcpSocket::new_v4().expect("上流ソケットの作成は成功するはず (実装バグ)");
+    socket
+        .set_recv_buffer_size(size)
+        .expect("受信バッファサイズの設定は成功するはず (実装バグ)");
+    socket
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("上流ソケットの bind は成功するはず (実装バグ)");
+    let listener = socket
+        .listen(1024)
+        .expect("上流ソケットの listen は成功するはず (実装バグ)");
+    let port = listener
+        .local_addr()
+        .expect("上流リスナーの local_addr は成功するはず (実装バグ)")
+        .port();
+    (listener, port)
+}
+
+/// 接続が閉じるのを待ち、EOF または接続リセットであることを確認する
+async fn assert_tunnel_closed(stream: &mut TcpStream, read_timeout: Duration) {
+    let mut chunk = [0u8; 1024];
+    let result = tokio::time::timeout(read_timeout, stream.read(&mut chunk))
         .await
-        .expect("上流の接続受付がタイムアウトした (実装バグ)")
-        .expect("上流への接続受付は成功するはず (実装バグ)");
-    let mut received = Vec::new();
-    let mut buf = [0u8; 4096];
-    while find_header_end(&received).is_none() {
-        let n = tokio::time::timeout(READ_TIMEOUT, conn.read(&mut buf))
-            .await
-            .expect("上流のリクエスト受信がタイムアウトした (実装バグ)")
-            .expect("上流のリクエスト受信は成功するはず (実装バグ)");
-        assert!(n > 0, "上流へのリクエストが途中で切断された (実装バグ)");
-        received.extend_from_slice(&buf[..n]);
+        .expect("101 トンネルがタイムアウト内に閉じなかった (実装バグ)");
+    match result {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        Ok(n) => panic!("101 トンネルが閉じる前に {n} バイト受信した (実装バグ)"),
+        Err(e) => panic!("101 トンネルの読み取りが失敗した: {e} (実装バグ)"),
     }
-    conn
 }
 
 /// downstream の slowloris は request_header_timeout で切断される
@@ -400,33 +416,8 @@ async fn write_timeout_closes_connection_when_downstream_does_not_read() {
         .expect("リクエストの送信は成功するはず (実装バグ)");
 
     // 2 接続目が応答を受け取れれば write_timeout で 1 接続目が終了し、permit が
-    // 解放されている。accept ループは permit を取得できない接続をその場で
-    // 破棄するため、固定時間待つのではなく期限付きで試行を繰り返す。
-    let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
-    loop {
-        let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
-            .await
-            .expect("reverse proxy への接続は成功するはず (実装バグ)");
-        if client
-            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
-            .await
-            .is_ok()
-        {
-            let response = read_until_close(&mut client, Duration::from_secs(1)).await;
-            if response.starts_with(b"HTTP/1.1 200 ") {
-                assert!(
-                    response.ends_with(b"ok"),
-                    "2 接続目の応答ボディが一致しない (実装バグ)"
-                );
-                break;
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "write_timeout で切断された後に次の接続が受理されるはず (実装バグ)"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // 解放されている。
+    wait_for_second_connection(proxy_port).await;
 
     abort_task(upstream_task).await;
 }
@@ -480,5 +471,280 @@ async fn permit_is_released_after_request_header_timeout() {
         "2 接続目の応答ボディが一致しない (実装バグ)"
     );
 
+    abort_task(upstream_task).await;
+}
+
+/// 101 トンネルは両方向にデータが流れないと read_timeout で閉じ permit を解放する
+#[tokio::test(flavor = "current_thread")]
+async fn upgrade_tunnel_idle_timeout_closes_connection_and_releases_permit() {
+    let (listener, upstream_port) = spawn_upstream_listener().await;
+    let upstream_task = tokio::spawn(async move {
+        let mut first = accept_and_read_headers(&listener).await;
+        write_101_response(&mut first).await;
+        // クライアントも upstream も何も送らず、proxy が両接続を閉じるのを待つ。
+        assert_tunnel_closed(&mut first, READ_TIMEOUT).await;
+        drop(first);
+
+        // 2 接続目は新しい upstream 接続として処理される。
+        let mut second = accept_and_read_headers(&listener).await;
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .expect("上流の応答送信は成功するはず (実装バグ)");
+        second
+            .flush()
+            .await
+            .expect("上流の応答 flush は成功するはず (実装バグ)");
+    });
+    let config = ProxyConfig {
+        max_connections: 1,
+        read_timeout: Duration::from_millis(500),
+        write_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let (_proxy, proxy_port) = start_reverse_proxy_with_config(upstream_port, config).await;
+
+    let (mut client, leftover) = open_upgrade_tunnel(proxy_port).await;
+    assert!(
+        leftover.is_empty(),
+        "101 直後にトンネルデータを受信していない: {leftover:?}"
+    );
+    assert_tunnel_closed(&mut client, SHORT_TIMEOUT).await;
+
+    wait_for_second_connection(proxy_port).await;
+    abort_task(upstream_task).await;
+}
+
+/// 片方向だけが活性のトンネルは接続全体の read_timeout を超えて維持される
+#[tokio::test(flavor = "current_thread")]
+async fn upgrade_tunnel_one_way_activity_keeps_connection_open() {
+    let (listener, upstream_port) = spawn_upstream_listener().await;
+    let upstream_task = tokio::spawn(async move {
+        let mut conn = accept_and_read_headers(&listener).await;
+        write_101_response(&mut conn).await;
+        // クライアントは何も送らず、upstream からだけデータを流し続ける。
+        // 受信しない downstream→upstream 方向は、方向ごとの read_timeout なら
+        // 500 ms で切断されるが、upstream→downstream の受信で接続全体の idle
+        // 期限が延長されるため維持される。
+        for byte in b"abcdefgh" {
+            conn.write_all(&[*byte])
+                .await
+                .expect("上流のトンネルデータ送信は成功するはず (実装バグ)");
+            conn.flush()
+                .await
+                .expect("上流のトンネルデータ flush は成功するはず (実装バグ)");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // 送信を止めると、接続全体のアイドルタイムアウトで proxy が接続を閉じる。
+        assert_tunnel_closed(&mut conn, READ_TIMEOUT).await;
+    });
+    let config = ProxyConfig {
+        read_timeout: Duration::from_millis(500),
+        write_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let (_proxy, proxy_port) = start_reverse_proxy_with_config(upstream_port, config).await;
+
+    let (mut client, leftover) = open_upgrade_tunnel(proxy_port).await;
+    let mut received = leftover;
+    let mut buf = [0u8; 1024];
+    while received.len() < 8 {
+        let n = tokio::time::timeout(READ_TIMEOUT, client.read(&mut buf))
+            .await
+            .expect("上流のトンネルデータ受信がタイムアウトした (実装バグ)")
+            .expect("上流のトンネルデータ受信は成功するはず (実装バグ)");
+        assert!(n > 0, "片方向活性のトンネルが途中で切断された (実装バグ)");
+        received.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(
+        received, b"abcdefgh",
+        "片方向活性のトンネルデータが欠落または破損している (実装バグ)"
+    );
+    assert_tunnel_closed(&mut client, SHORT_TIMEOUT).await;
+    abort_task(upstream_task).await;
+}
+
+/// 書き込み処理が実行中の間は反対方向の read_timeout で打ち切られない
+#[tokio::test(flavor = "current_thread")]
+async fn upgrade_tunnel_active_write_keeps_connection_open() {
+    // upstream の受信バッファを小さくして、proxy の書き込みが詰まる状態を作る。
+    let (listener, upstream_port) = spawn_upstream_listener_with_recv_buffer(4096).await;
+    let upstream_task = tokio::spawn(async move {
+        let mut conn = accept_and_read_headers(&listener).await;
+        write_101_response(&mut conn).await;
+        // proxy の書き込みが開始されたことを確認してから読み取りを止める。
+        let mut buf = [0u8; 4096];
+        let first = tokio::time::timeout(READ_TIMEOUT, conn.read(&mut buf))
+            .await
+            .expect("最初のトンネルデータ受信がタイムアウトした (実装バグ)")
+            .expect("最初のトンネルデータ受信は成功するはず (実装バグ)");
+        assert!(first > 0, "トンネルが開始前に切断された (実装バグ)");
+        // read_timeout (200 ms) より長く読み取らず、proxy の upstream への
+        // 書き込み処理を実行中のままにする。
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut received = first;
+        while received < LARGE_BODY_SIZE {
+            let n = tokio::time::timeout(READ_TIMEOUT, conn.read(&mut buf))
+                .await
+                .expect("上流のトンネルデータ受信がタイムアウトした (実装バグ)")
+                .expect("上流のトンネルデータ受信は成功するはず (実装バグ)");
+            assert!(
+                n > 0,
+                "書き込み進行中のトンネルが途中で切断された (実装バグ)"
+            );
+            received += n;
+        }
+        assert_eq!(
+            received, LARGE_BODY_SIZE,
+            "書き込み進行中のトンネルデータが欠落または破損している (実装バグ)"
+        );
+        conn.write_all(b"done")
+            .await
+            .expect("上流の完了通知送信は成功するはず (実装バグ)");
+        conn.flush()
+            .await
+            .expect("上流の完了通知 flush は成功するはず (実装バグ)");
+    });
+    let config = ProxyConfig {
+        read_timeout: Duration::from_millis(200),
+        write_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let (_proxy, proxy_port) = start_reverse_proxy_with_config(upstream_port, config).await;
+
+    let (mut client, leftover) = open_upgrade_tunnel(proxy_port).await;
+    assert!(
+        leftover.is_empty(),
+        "101 直後にトンネルデータを受信していない: {leftover:?}"
+    );
+    let data = vec![b'x'; LARGE_BODY_SIZE];
+    tokio::time::timeout(READ_TIMEOUT * 2, client.write_all(&data))
+        .await
+        .expect("トンネルデータの送信がタイムアウトした (実装バグ)")
+        .expect("トンネルデータの送信は成功するはず (実装バグ)");
+    client
+        .flush()
+        .await
+        .expect("トンネルデータの flush は成功するはず (実装バグ)");
+
+    let mut received = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !received.ends_with(b"done") {
+        let n = tokio::time::timeout(READ_TIMEOUT, client.read(&mut buf))
+            .await
+            .expect("書き込み進行後の応答受信がタイムアウトした (実装バグ)")
+            .expect("書き込み進行後の応答受信は成功するはず (実装バグ)");
+        assert!(
+            n > 0,
+            "書き込み進行中のトンネルが途中で切断された (実装バグ)"
+        );
+        received.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(
+        received, b"done",
+        "書き込み進行後の応答が一致しない (実装バグ)"
+    );
+    abort_task(upstream_task).await;
+}
+
+/// 片方向が EOF になった後、残った方向が idle になると read_timeout で閉じる
+#[tokio::test(flavor = "current_thread")]
+async fn upgrade_tunnel_idle_timeout_after_half_close_closes_connection() {
+    let (listener, upstream_port) = spawn_upstream_listener().await;
+    let upstream_task = tokio::spawn(async move {
+        let mut first = accept_and_read_headers(&listener).await;
+        write_101_response(&mut first).await;
+        // クライアントの書き込み側 EOF が upstream へ伝わる。
+        let mut buf = [0u8; 1024];
+        let n = tokio::time::timeout(READ_TIMEOUT, first.read(&mut buf))
+            .await
+            .expect("クライアントの half-close 待ちがタイムアウトした (実装バグ)")
+            .expect("上流の読み取りは成功するはず (実装バグ)");
+        assert_eq!(
+            n, 0,
+            "クライアントの half-close が upstream へ伝わっていない (実装バグ)"
+        );
+        // upstream は何も送らず、書き込み側も閉じない。残った方向が idle に
+        // なると proxy が read_timeout で接続を閉じる。first は保持する。
+
+        let mut second = accept_and_read_headers(&listener).await;
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .expect("上流の応答送信は成功するはず (実装バグ)");
+        second
+            .flush()
+            .await
+            .expect("上流の応答 flush は成功するはず (実装バグ)");
+        drop(first);
+    });
+    let config = ProxyConfig {
+        max_connections: 1,
+        read_timeout: Duration::from_millis(500),
+        write_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let (_proxy, proxy_port) = start_reverse_proxy_with_config(upstream_port, config).await;
+
+    let (mut client, leftover) = open_upgrade_tunnel(proxy_port).await;
+    assert!(
+        leftover.is_empty(),
+        "101 直後にトンネルデータを受信していない: {leftover:?}"
+    );
+    client
+        .shutdown()
+        .await
+        .expect("クライアントの書き込み側 shutdown は成功するはず (実装バグ)");
+    assert_tunnel_closed(&mut client, SHORT_TIMEOUT).await;
+
+    wait_for_second_connection(proxy_port).await;
+    abort_task(upstream_task).await;
+}
+
+/// 101 トンネルは書き込みが詰まると write_timeout で閉じ permit を解放する
+#[tokio::test(flavor = "current_thread")]
+async fn upgrade_tunnel_write_timeout_closes_connection_and_releases_permit() {
+    // upstream の受信バッファを小さくして、書き込みの詰まりを確実に再現する。
+    let (listener, upstream_port) = spawn_upstream_listener_with_recv_buffer(4096).await;
+    let upstream_task = tokio::spawn(async move {
+        let mut first = accept_and_read_headers(&listener).await;
+        write_101_response(&mut first).await;
+        // 1 接続目はクライアントからのデータを読まない。proxy の upstream への
+        // 書き込みが詰まり、write_timeout でトンネルが終了する。first は
+        // 保持したまま読み取りを行わない。
+
+        // 2 接続目は新しい upstream 接続として処理される。
+        let mut second = accept_and_read_headers(&listener).await;
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .expect("上流の応答送信は成功するはず (実装バグ)");
+        second
+            .flush()
+            .await
+            .expect("上流の応答 flush は成功するはず (実装バグ)");
+        // first を保持したまま終了し、読み取り側を止める。
+        drop(first);
+    });
+    let config = ProxyConfig {
+        max_connections: 1,
+        read_timeout: Duration::from_secs(30),
+        write_timeout: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let (_proxy, proxy_port) = start_reverse_proxy_with_config(upstream_port, config).await;
+
+    let (mut client, leftover) = open_upgrade_tunnel(proxy_port).await;
+    assert!(
+        leftover.is_empty(),
+        "101 直後にトンネルデータを受信していない: {leftover:?}"
+    );
+    let data = vec![b'x'; LARGE_BODY_SIZE];
+    // proxy の upstream への書き込みを詰まらせる。write_timeout で proxy が
+    // 接続を閉じるため、write_all はエラーまたは完了で返る。
+    let _ = tokio::time::timeout(READ_TIMEOUT, client.write_all(&data)).await;
+    assert_tunnel_closed(&mut client, SHORT_TIMEOUT).await;
+
+    wait_for_second_connection(proxy_port).await;
     abort_task(upstream_task).await;
 }

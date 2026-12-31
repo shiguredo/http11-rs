@@ -232,6 +232,10 @@
   - リクエストのエンコーダーも HTTP/1.1 の非 CONNECT リクエストで `InvalidHeaderValue` の value を同じ区別に合わせる
   - CONNECT と HTTP/1.1 以外では新しい variant を返さず、有効な non-chunked コーディングは既存の unsupported coding エラーを維持する。混在入力では構文エラーが先に返る
   - @voluntas
+- [FIX] `shiguredo_tokio_http11` の reverse proxy が 101 Upgrade トンネルにアイドルタイムアウトを設定しない問題を修正する
+  - 101 後のトンネルで、データの受信も書き込み処理の実行もない状態が `read_timeout` の間続くと閉じ、write / flush と EOF 時およびタイムアウト・エラー時の shutdown は `write_timeout` で打ち切る。書き込み処理の実行中は反対方向の `read_timeout` では打ち切らない
+  - 片方向の EOF 後も逆方向の転送を継続し、タイムアウト時は HTTP エラー応答を送らずに書き込み先を shutdown してから両接続を閉じる。upstream 接続は正常終了・タイムアウトを問わずプールへ返さない
+  - @voluntas
 
 ### misc
 
