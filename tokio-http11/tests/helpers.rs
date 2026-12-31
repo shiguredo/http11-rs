@@ -63,7 +63,8 @@ use shiguredo_tokio_http11::server::date::format_http_date;
 use shiguredo_tokio_http11::server::tls::load_tls_acceptor;
 use shiguredo_tokio_http11::server::{Handler, ServerConfig, serve_http, serve_https};
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::subscriber::DefaultGuard;
@@ -501,13 +502,18 @@ impl Drop for ServerHandle {
 
 /// HTTP サーバーをランダムポートで起動する
 pub(crate) async fn spawn_http_server() -> ServerHandle {
-    spawn_server(None).await
+    spawn_server_with_config(None, ServerConfig::default()).await
+}
+
+/// 設定を指定して HTTP サーバーをランダムポートで起動する
+pub(crate) async fn spawn_http_server_with_config(config: ServerConfig) -> ServerHandle {
+    spawn_server_with_config(None, config).await
 }
 
 /// デバッグログを記録しながら HTTP サーバーを起動する
 pub(crate) async fn spawn_http_server_with_debug() -> (ServerHandle, LogCapture) {
     let logs = LogCapture::new();
-    let server = spawn_server(None).await;
+    let server = spawn_server_with_config(None, ServerConfig::default()).await;
     (server, logs)
 }
 
@@ -515,7 +521,7 @@ pub(crate) async fn spawn_http_server_with_debug() -> (ServerHandle, LogCapture)
 pub(crate) async fn spawn_https_server(cert_path: &Path, key_path: &Path) -> ServerHandle {
     let acceptor = load_tls_acceptor(cert_path, key_path)
         .expect("TLS アクセプターの構築は成功するはず (実装バグ)");
-    spawn_server(Some(acceptor)).await
+    spawn_server_with_config(Some(acceptor), ServerConfig::default()).await
 }
 
 /// デバッグログを記録しながら HTTPS サーバーを起動する
@@ -529,7 +535,10 @@ pub(crate) async fn spawn_https_server_with_debug(
 }
 
 /// サーバーを in-process で起動する
-async fn spawn_server(acceptor: Option<TlsAcceptor>) -> ServerHandle {
+async fn spawn_server_with_config(
+    acceptor: Option<TlsAcceptor>,
+    config: ServerConfig,
+) -> ServerHandle {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("テストサーバーの bind は成功するはず (実装バグ)");
@@ -540,24 +549,9 @@ async fn spawn_server(acceptor: Option<TlsAcceptor>) -> ServerHandle {
     let task = tokio::spawn(async move {
         let result = match acceptor {
             Some(acceptor) => {
-                serve_https(
-                    listener,
-                    acceptor,
-                    TestApp,
-                    std::future::pending(),
-                    ServerConfig::default(),
-                )
-                .await
+                serve_https(listener, acceptor, TestApp, std::future::pending(), config).await
             }
-            None => {
-                serve_http(
-                    listener,
-                    TestApp,
-                    std::future::pending(),
-                    ServerConfig::default(),
-                )
-                .await
-            }
+            None => serve_http(listener, TestApp, std::future::pending(), config).await,
         };
         if let Err(e) = result {
             panic!("テストサーバーがエラーで終了した: {e}");
@@ -764,9 +758,44 @@ pub(crate) async fn start_reverse_proxy_with_options(
     (ProxyProcess(Some(task)), port, logs)
 }
 
+/// 設定を指定して reverse proxy を in-process で起動する
+pub(crate) async fn start_reverse_proxy_with_config(
+    upstream_port: u16,
+    mut config: ProxyConfig,
+) -> (ProxyProcess, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("テスト reverse proxy の bind は成功するはず (実装バグ)");
+    let port = listener
+        .local_addr()
+        .expect("テスト reverse proxy の local_addr は成功するはず (実装バグ)")
+        .port();
+    config.upstream_url = format!("http://127.0.0.1:{upstream_port}");
+    let task = tokio::spawn(async move {
+        if let Err(e) = serve_proxy(listener, config, std::future::pending()).await {
+            panic!("テスト reverse proxy がエラーで終了した: {e}");
+        }
+    });
+    (ProxyProcess(Some(task)), port)
+}
+
 /// ヘッダー終端 (`\r\n\r\n`) の位置を返す
 pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// 接続が閉じるまで読み取り、`read_timeout` 以内に EOF になることを確認する
+pub(crate) async fn assert_connection_closed(stream: &mut TcpStream, read_timeout: Duration) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(read_timeout, stream.read(&mut buf)).await {
+            Ok(Ok(0)) => return,
+            Ok(Ok(_)) => continue,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => return,
+            Ok(Err(e)) => panic!("接続の読み取りが予期しないエラーになった: {e} (実装バグ)"),
+            Err(_) => panic!("接続がタイムアウト内に閉じなかった (実装バグ)"),
+        }
+    }
 }
 
 /// ヘッダー行に指定した行が完全一致で含まれるか確認する (大文字小文字は区別しない)

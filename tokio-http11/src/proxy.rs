@@ -27,6 +27,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter, R
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
+use tokio::time::Instant as TokioInstant;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tracing::{debug, error, info};
@@ -40,6 +41,31 @@ pub struct ProxyConfig {
     pub upstream_url: String,
     /// downstream の同時接続数上限
     pub max_connections: usize,
+    /// downstream のリクエストヘッダーを接続開始から受信完了するまでの総時間上限
+    ///
+    /// 既定値は 30 秒。
+    pub request_header_timeout: Duration,
+    /// downstream のリクエストヘッダー完了からボディ完了までの総時間上限
+    ///
+    /// 既定値は 300 秒。
+    pub request_body_timeout: Duration,
+    /// upstream へのリクエスト送信完了からレスポンスヘッダー完了までの総時間上限
+    ///
+    /// 既定値は 30 秒。
+    pub response_header_timeout: Duration,
+    /// upstream のレスポンスヘッダー完了からボディ完了までの総時間上限
+    ///
+    /// 既定値は 300 秒。
+    pub response_body_timeout: Duration,
+    /// 1 回の read のタイムアウト
+    ///
+    /// 各フェーズのデッドラインまでの残り時間とこの値の短い方を適用する。
+    /// 既定値は 30 秒。
+    pub read_timeout: Duration,
+    /// 1 回の `write_all` / `flush` のタイムアウト
+    ///
+    /// 既定値は 30 秒。
+    pub write_timeout: Duration,
     /// graceful shutdown 時に実行中タスクを待つタイムアウト
     pub shutdown_timeout: Duration,
 }
@@ -49,6 +75,12 @@ impl Default for ProxyConfig {
         Self {
             upstream_url: "https://example.com".to_string(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            request_header_timeout: DEFAULT_REQUEST_HEADER_TIMEOUT,
+            request_body_timeout: DEFAULT_REQUEST_BODY_TIMEOUT,
+            response_header_timeout: DEFAULT_RESPONSE_HEADER_TIMEOUT,
+            response_body_timeout: DEFAULT_RESPONSE_BODY_TIMEOUT,
+            read_timeout: DEFAULT_READ_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
             shutdown_timeout: Duration::from_secs(SHUTDOWN_TIMEOUT_SECS),
         }
     }
@@ -122,6 +154,7 @@ pub async fn serve_proxy(
 
     tokio::pin!(shutdown);
     let connection_limit = Arc::new(Semaphore::new(config.max_connections));
+    let timeouts = Timeouts::from_config(&config);
 
     loop {
         tokio::select! {
@@ -140,7 +173,7 @@ pub async fn serve_proxy(
                 let tls_connector = tls_connector.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = handle_client(socket, &upstream, &upstream_host_header, pool, tls_connector).await {
+                    if let Err(e) = handle_client(socket, &upstream, &upstream_host_header, pool, tls_connector, timeouts).await {
                         error!(peer_addr = %peer_addr, error = %e, "Client handler error");
                     }
                 });
@@ -547,19 +580,118 @@ const SHUTDOWN_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 /// upstream への接続タイムアウト
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// upstream / downstream の読み取りタイムアウト
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// downstream のリクエストヘッダーを接続開始から受信完了するまでの既定の総時間上限
+const DEFAULT_REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// downstream のリクエストボディの既定の総時間上限
+const DEFAULT_REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(300);
+/// upstream のレスポンスヘッダーの既定の総時間上限
+const DEFAULT_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// upstream のレスポンスボディの既定の総時間上限
+const DEFAULT_RESPONSE_BODY_TIMEOUT: Duration = Duration::from_secs(300);
+/// 1 回の read の既定のタイムアウト
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// 1 回の write_all / flush の既定のタイムアウト
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 読み取りにタイムアウトを付ける。
+/// proxy のハンドラーが使うタイムアウト設定
+#[derive(Debug, Clone, Copy)]
+struct Timeouts {
+    request_header: Duration,
+    request_body: Duration,
+    response_header: Duration,
+    response_body: Duration,
+    read: Duration,
+    write: Duration,
+}
+
+impl Timeouts {
+    fn from_config(config: &ProxyConfig) -> Self {
+        Self {
+            request_header: config.request_header_timeout,
+            request_body: config.request_body_timeout,
+            response_header: config.response_header_timeout,
+            response_body: config.response_body_timeout,
+            read: config.read_timeout,
+            write: config.write_timeout,
+        }
+    }
+}
+
+/// 現在時刻に `timeout` を加算した期限を返す
+///
+/// `checked_add` が失敗する極端な値では期限を設けない (`None`)。
+fn deadline_after(timeout: Duration) -> Option<TokioInstant> {
+    TokioInstant::now().checked_add(timeout)
+}
+
+/// デッドラインと `read_timeout` を適用して 1 回読み取る
+///
+/// デッドラインまでの残り時間と `read_timeout` の短い方を適用する。
+/// 期限を過ぎている場合は待たずにタイムアウトのエラーを返す。
+/// デッドラインが制限要因になってタイムアウトした場合は `deadline_message`、
+/// `read_timeout` が制限要因になってタイムアウトした場合は `"read timed out"` を返す。
 async fn read_with_timeout<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut [u8],
+    deadline: Option<TokioInstant>,
+    read_timeout: Duration,
+    deadline_message: &'static str,
 ) -> std::io::Result<usize> {
-    match tokio::time::timeout(IO_TIMEOUT, reader.read(buf)).await {
+    let timeout = match deadline {
+        None => read_timeout,
+        Some(deadline) => match deadline.checked_duration_since(TokioInstant::now()) {
+            Some(remaining) if !remaining.is_zero() => remaining.min(read_timeout),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    deadline_message,
+                ));
+            }
+        },
+    };
+    match tokio::time::timeout(timeout, reader.read(buf)).await {
+        Ok(result) => result,
+        Err(_) => {
+            let message = match deadline {
+                Some(deadline) => match deadline.checked_duration_since(TokioInstant::now()) {
+                    Some(remaining) if !remaining.is_zero() => "read timed out",
+                    _ => deadline_message,
+                },
+                None => "read timed out",
+            };
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
+        }
+    }
+}
+
+/// `write_timeout` 付きで `write_all` する
+async fn write_all_with_timeout<W>(
+    writer: &mut W,
+    data: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(timeout, writer.write_all(data)).await {
         Ok(result) => result,
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            "read timed out",
+            "write timed out",
+        )),
+    }
+}
+
+/// `write_timeout` 付きで `flush` する
+async fn flush_with_timeout<W>(writer: &mut W, timeout: Duration) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(timeout, writer.flush()).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "write timed out",
         )),
     }
 }
@@ -642,17 +774,26 @@ async fn handle_client(
     upstream_host_header: &str,
     pool: SharedPool,
     tls_connector: TlsConnector,
+    timeouts: Timeouts,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // クライアントからリクエストヘッダーを受信
     let mut decoder = RequestDecoder::new();
     const READ_CHUNK: usize = 4096;
+    let header_deadline = deadline_after(timeouts.request_header);
     let (req_head, req_body_kind) = loop {
         let want = decoder.available_buf().min(READ_CHUNK);
         if want == 0 {
             return Err("decoder buffer full".into());
         }
         let buf = decoder.mut_buf(want)?;
-        let n = read_with_timeout(&mut socket, buf).await?;
+        let n = read_with_timeout(
+            &mut socket,
+            buf,
+            header_deadline,
+            timeouts.read,
+            "request header timeout",
+        )
+        .await?;
         if n == 0 {
             decoder.advance_buf(0);
             debug!("client input is empty");
@@ -693,7 +834,7 @@ async fn handle_client(
             )?
             .header("Content-Length", "0")?
             .header("Connection", "close")?;
-        socket.write_all(&response.encode()?).await?;
+        write_all_with_timeout(&mut socket, &response.encode()?, timeouts.write).await?;
         return Ok(());
     }
 
@@ -706,15 +847,19 @@ async fn handle_client(
         BodyKind::ContentLength(_) | BodyKind::Chunked
     ) && expect_100_continue
     {
-        socket
-            .write_all(b"HTTP/1.1 100 Continue\r\nVia: 1.1 http11_reverse_proxy\r\n\r\n")
-            .await?;
-        socket.flush().await?;
+        write_all_with_timeout(
+            &mut socket,
+            b"HTTP/1.1 100 Continue\r\nVia: 1.1 http11_reverse_proxy\r\n\r\n",
+            timeouts.write,
+        )
+        .await?;
+        flush_with_timeout(&mut socket, timeouts.write).await?;
     }
 
     // リクエストボディとトレーラーを収集
     let mut request_body = Vec::new();
     let mut request_trailers = Vec::new();
+    let body_deadline = deadline_after(timeouts.request_body);
     if !matches!(req_body_kind, BodyKind::None) {
         'outer: loop {
             loop {
@@ -752,7 +897,14 @@ async fn handle_client(
                 return Err("decoder buffer full".into());
             }
             let buf = decoder.mut_buf(want)?;
-            let n = read_with_timeout(&mut socket, buf).await?;
+            let n = read_with_timeout(
+                &mut socket,
+                buf,
+                body_deadline,
+                timeouts.read,
+                "request body timeout",
+            )
+            .await?;
             if n == 0 {
                 decoder.advance_buf(0);
                 // クライアントが切断した - 不完全なボディを upstream に送信してはいけない
@@ -874,15 +1026,20 @@ async fn handle_client(
 
     let request_method = upstream_request.method().to_string();
 
+    let forward_request = ForwardRequest {
+        bytes: &request_bytes,
+        early_data: &client_early_data,
+        method: &request_method,
+    };
+
     // 接続プールから接続を取得してリクエストを送信
     let result = stream_upstream_response_pooled(
         &mut socket,
-        &request_bytes,
-        &client_early_data,
-        &request_method,
+        &forward_request,
         upstream,
         pool.clone(),
         &tls_connector,
+        timeouts,
     )
     .await;
 
@@ -894,14 +1051,23 @@ async fn handle_client(
     result
 }
 
+/// upstream へ転送するリクエストの情報
+struct ForwardRequest<'a> {
+    /// エンコード済みのリクエストバイト列
+    bytes: &'a [u8],
+    /// 101 を受信するまで保持したクライアントの早期データ
+    early_data: &'a [u8],
+    /// 元リクエストのメソッド (レスポンスのボディ判定に使う)
+    method: &'a str,
+}
+
 async fn stream_upstream_response_pooled(
     downstream: &mut TcpStream,
-    request_bytes: &[u8],
-    client_early_data: &[u8],
-    request_method: &str,
+    request: &ForwardRequest<'_>,
     upstream: &UpstreamUrl,
     pool: SharedPool,
     tls_connector: &TlsConnector,
+    timeouts: Timeouts,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let start = Instant::now();
     let key = upstream.key();
@@ -944,14 +1110,8 @@ async fn stream_upstream_response_pooled(
     );
 
     // リクエスト送信とレスポンス受信
-    let result = stream_response_on_connection(
-        downstream,
-        request_bytes,
-        client_early_data,
-        request_method,
-        &mut conn.stream,
-    )
-    .await;
+    let result =
+        stream_response_on_connection(downstream, request, &mut conn.stream, timeouts).await;
 
     // 接続を再利用するかどうかを判定
     let should_reuse = match &result {
@@ -983,6 +1143,7 @@ async fn forward_informational_response(
     downstream: &mut BufWriter<&mut TcpStream>,
     head: &ResponseHead,
     keep_upgrade: bool,
+    write_timeout: Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut response = Response::new(head.status_code(), head.reason_phrase())?;
     response.set_omit_body(true);
@@ -999,8 +1160,8 @@ async fn forward_informational_response(
     }
 
     let bytes = encode_response_headers(&response)?;
-    downstream.write_all(&bytes).await?;
-    downstream.flush().await?;
+    write_all_with_timeout(downstream, &bytes, write_timeout).await?;
+    flush_with_timeout(downstream, write_timeout).await?;
     Ok(())
 }
 
@@ -1008,19 +1169,20 @@ async fn forward_informational_response(
 /// 戻り値: 接続を再利用可能かどうか
 async fn stream_response_on_connection(
     downstream: &mut TcpStream,
-    request_bytes: &[u8],
-    client_early_data: &[u8],
-    method: &str,
+    request: &ForwardRequest<'_>,
     upstream: &mut UpstreamStream,
+    timeouts: Timeouts,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     // ダウンストリームをバッファリング（64KB バッファ）
     let mut downstream = BufWriter::with_capacity(65536, downstream);
 
     // リクエスト送信
-    debug!(bytes = request_bytes.len(), "Upstream request bytes");
-    upstream.write_all(request_bytes).await?;
+    debug!(bytes = request.bytes.len(), "Upstream request bytes");
+    write_all_with_timeout(upstream, request.bytes, timeouts.write).await?;
     // UpstreamStream は内部で BufWriter を保持しているため明示的に flush する必要がある。
-    upstream.flush().await?;
+    flush_with_timeout(upstream, timeouts.write).await?;
+    // リクエスト送信完了時点から upstream のレスポンスヘッダーのデッドラインを開始する。
+    let response_header_deadline = deadline_after(timeouts.response_header);
 
     // レスポンスヘッダーを受信
     let mut decoder = ResponseDecoder::with_limits(DecoderLimits {
@@ -1033,7 +1195,7 @@ async fn stream_response_on_connection(
     // (HEAD はボディなし、CONNECT 2xx はトンネルモード)。
     // RFC 9110 Section 9.1: メソッドトークンは case-sensitive のため、
     // 小文字化等の変換をせずそのまま渡す。
-    decoder.set_request_method(method);
+    decoder.set_request_method(request.method);
 
     const READ_CHUNK: usize = 8192;
 
@@ -1042,7 +1204,8 @@ async fn stream_response_on_connection(
         if let Some((head, body_kind)) = decoder.decode_headers()? {
             if (100..200).contains(&head.status_code()) {
                 let is_101 = head.status_code() == 101;
-                forward_informational_response(&mut downstream, &head, is_101).await?;
+                forward_informational_response(&mut downstream, &head, is_101, timeouts.write)
+                    .await?;
                 if is_101 {
                     // RFC 9110 Section 7.8: 101 Switching Protocols の後は HTTP ではなく
                     // トンネルになる。101 ヘッダーと同時に受信したバッファ済みデータを
@@ -1055,17 +1218,19 @@ async fn stream_response_on_connection(
                             bytes = leftover.len(),
                             "Drained response decoder leftover bytes"
                         );
-                        downstream.write_all(&leftover).await?;
+                        write_all_with_timeout(&mut downstream, &leftover, timeouts.write).await?;
                     }
-                    downstream.flush().await?;
-                    if !client_early_data.is_empty() {
+                    flush_with_timeout(&mut downstream, timeouts.write).await?;
+                    if !request.early_data.is_empty() {
                         debug!(
-                            bytes = client_early_data.len(),
+                            bytes = request.early_data.len(),
                             "Forwarding client early data to upstream"
                         );
-                        upstream.write_all(client_early_data).await?;
-                        upstream.flush().await?;
+                        write_all_with_timeout(upstream, request.early_data, timeouts.write)
+                            .await?;
+                        flush_with_timeout(upstream, timeouts.write).await?;
                     }
+                    // 101 のトンネル転送のタイムアウトは別 issue で扱う。
                     tokio::io::copy_bidirectional(downstream.get_mut(), upstream).await?;
                     return Ok(false);
                 }
@@ -1079,7 +1244,14 @@ async fn stream_response_on_connection(
             return Err("decoder buffer full".into());
         }
         let dst = decoder.mut_buf(want)?;
-        let n = read_with_timeout(upstream, dst).await?;
+        let n = read_with_timeout(
+            upstream,
+            dst,
+            response_header_deadline,
+            timeouts.read,
+            "upstream response header timeout",
+        )
+        .await?;
         if n == 0 {
             decoder.advance_buf(0);
             return Err("upstream connection closed".into());
@@ -1088,6 +1260,8 @@ async fn stream_response_on_connection(
 
         debug!(bytes = n, "Upstream received bytes");
     };
+    // レスポンスヘッダー完了時点から upstream のレスポンスボディのデッドラインを開始する。
+    let response_body_deadline = deadline_after(timeouts.response_body);
 
     debug!(
         version = %resp_head.version(),
@@ -1125,7 +1299,7 @@ async fn stream_response_on_connection(
 
     let use_chunked = matches!(body_kind, BodyKind::Chunked);
     // RFC 9110 Section 9.1: メソッドトークンは case-sensitive。
-    let is_head = method == "HEAD";
+    let is_head = request.method == "HEAD";
     // HEAD の場合は元のヘッダーから Content-Length を取得 (RFC 9110 Section 9.3.2)
     // resp_head.content_length() は smuggling 検知 (mismatched 複数行 CL 等) で
     // Err を返すため、ここで伝播する。
@@ -1170,8 +1344,8 @@ async fn stream_response_on_connection(
     }
 
     let header_bytes = encode_response_headers(&response_for_headers)?;
-    downstream.write_all(&header_bytes).await?;
-    downstream.flush().await?;
+    write_all_with_timeout(&mut downstream, &header_bytes, timeouts.write).await?;
+    flush_with_timeout(&mut downstream, timeouts.write).await?;
 
     // close-delimited body の場合の処理:
     // 1. ヘッダー終端の直後に decoder 内部バッファに残ったボディ先頭バイトを
@@ -1194,13 +1368,20 @@ async fn stream_response_on_connection(
                 bytes = leftover.len(),
                 "Drained decoder leftover body bytes"
             );
-            downstream.write_all(&leftover).await?;
+            write_all_with_timeout(&mut downstream, &leftover, timeouts.write).await?;
         }
 
         // 2. 続いて upstream から FIN まで直接転送
         let mut buf = [0u8; READ_CHUNK];
         loop {
-            let n = read_with_timeout(upstream, &mut buf).await?;
+            let n = read_with_timeout(
+                upstream,
+                &mut buf,
+                response_body_deadline,
+                timeouts.read,
+                "upstream response body timeout",
+            )
+            .await?;
             if n == 0 {
                 // upstream が閉じた = ボディ終了
                 debug!(
@@ -1209,11 +1390,11 @@ async fn stream_response_on_connection(
                 );
                 break;
             }
-            downstream.write_all(&buf[..n]).await?;
+            write_all_with_timeout(&mut downstream, &buf[..n], timeouts.write).await?;
             close_delimited_bytes += n;
             debug!(bytes = n, "Close-delimited body chunk");
         }
-        downstream.flush().await?;
+        flush_with_timeout(&mut downstream, timeouts.write).await?;
         return Ok(can_reuse);
     }
 
@@ -1228,16 +1409,22 @@ async fn stream_response_on_connection(
                         if use_chunked {
                             // 単一チャンクのフレーミングはライブラリの encode_chunk に委譲する
                             // (`size\r\n<data>\r\n` 形式、RFC 9112 Section 7.1)
-                            downstream.write_all(&encode_chunk(data)).await?;
+                            write_all_with_timeout(
+                                &mut downstream,
+                                &encode_chunk(data),
+                                timeouts.write,
+                            )
+                            .await?;
                         } else {
-                            downstream.write_all(data).await?;
+                            write_all_with_timeout(&mut downstream, data, timeouts.write).await?;
                         }
                         total_body_bytes += len;
 
                         match decoder.consume_body(len)? {
                             BodyProgress::Complete { trailers } => {
                                 if use_chunked {
-                                    write_last_chunk(&mut downstream, &trailers).await?;
+                                    write_last_chunk(&mut downstream, &trailers, timeouts.write)
+                                        .await?;
                                 }
                                 debug!(total_bytes = total_body_bytes, "Body complete");
                                 break 'outer;
@@ -1251,7 +1438,8 @@ async fn stream_response_on_connection(
                         match decoder.progress()? {
                             BodyProgress::Complete { trailers } => {
                                 if use_chunked {
-                                    write_last_chunk(&mut downstream, &trailers).await?;
+                                    write_last_chunk(&mut downstream, &trailers, timeouts.write)
+                                        .await?;
                                 }
                                 debug!(total_bytes = total_body_bytes, "Body complete");
                                 break 'outer;
@@ -1269,7 +1457,14 @@ async fn stream_response_on_connection(
                 return Err("decoder buffer full".into());
             }
             let dst = decoder.mut_buf(want)?;
-            let n = read_with_timeout(upstream, dst).await?;
+            let n = read_with_timeout(
+                upstream,
+                dst,
+                response_body_deadline,
+                timeouts.read,
+                "upstream response body timeout",
+            )
+            .await?;
             if n == 0 {
                 decoder.advance_buf(0);
                 // upstream が予期せず切断 - 終端チャンクを送らずにエラーを返す
@@ -1284,7 +1479,7 @@ async fn stream_response_on_connection(
     }
 
     // バッファをフラッシュ
-    downstream.flush().await?;
+    flush_with_timeout(&mut downstream, timeouts.write).await?;
 
     debug!(total_bytes = total_body_bytes, "Response body streamed");
 
@@ -1299,9 +1494,10 @@ async fn stream_response_on_connection(
 async fn write_last_chunk(
     downstream: &mut BufWriter<&mut TcpStream>,
     trailers: &[(HeaderName, String)],
+    write_timeout: Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if trailers.is_empty() {
-        downstream.write_all(&encode_chunk(b"")).await?;
+        write_all_with_timeout(downstream, &encode_chunk(b""), write_timeout).await?;
         return Ok(());
     }
     let mut end_chunk = b"0\r\n".to_vec();
@@ -1309,7 +1505,7 @@ async fn write_last_chunk(
         end_chunk.extend_from_slice(format!("{}: {}\r\n", name, value).as_bytes());
     }
     end_chunk.extend_from_slice(b"\r\n");
-    downstream.write_all(&end_chunk).await?;
+    write_all_with_timeout(downstream, &end_chunk, write_timeout).await?;
     Ok(())
 }
 

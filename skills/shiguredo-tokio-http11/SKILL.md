@@ -98,8 +98,12 @@ serve_http(listener, AppHandler, shutdown_signal(), config).await?;
 - `serve_http()` / `serve_https()` は `shutdown` の Future が完了するまで接続を受け付ける。完了後は実行中のタスクを `shutdown_timeout` まで待つ
 - Keep-Alive、`Connection: close`、リクエストボディの読み取り、`Expect: 100-continue` はサーバーが処理する
 - 受理された CONNECT (ヘッダーのみ / `Content-Length: 0`) はサーバーが 501 Not Implemented を返し、接続を閉じる。受理されない CONNECT (content を宣言する場合や Content-Length / Transfer-Encoding が不正な場合) はデコードエラーになり接続を閉じる (HTTP 400 応答は未実装)
+- リクエストのヘッダー受信開始から完了までは `request_header_timeout`、ボディ完了までは `request_body_timeout`、すべての書き込みは `write_timeout` で打ち切る。`keep_alive_timeout` は次のリクエストの先頭バイトを待つアイドル待機にだけ適用する
 - `ServerConfig` のデフォルト値
-  - `keep_alive_timeout`: 60 秒
+  - `keep_alive_timeout`: 60 秒 (次のリクエストの先頭バイトを待つアイドル待機)
+  - `request_header_timeout`: 30 秒
+  - `request_body_timeout`: 300 秒
+  - `write_timeout`: 30 秒
   - `max_requests`: 1 接続あたり 1000
   - `max_connections`: 1024
   - `shutdown_timeout`: 30 秒
@@ -130,9 +134,10 @@ let config = ProxyConfig {
 serve_proxy(listener, config, shutdown_signal()).await?;
 ```
 
-- `ProxyConfig` のデフォルト値は upstream URL が `https://example.com`、`max_connections` が 1024、`shutdown_timeout` が 30 秒
+- `ProxyConfig` のデフォルト値は upstream URL が `https://example.com`、`max_connections` が 1024、`request_header_timeout` が 30 秒、`request_body_timeout` が 300 秒、`response_header_timeout` が 30 秒、`response_body_timeout` が 300 秒、`read_timeout` が 30 秒、`write_timeout` が 30 秒、`shutdown_timeout` が 30 秒
 - `max_connections` は 1 から `Semaphore::MAX_PERMITS` の範囲。範囲外は起動時にエラーになる
 - downstream の接続数は `max_connections` で制限する。upstream 接続プールはホストあたり最大 10 接続、アイドル 60 秒、最大生存 300 秒
+- リクエストヘッダー、リクエストボディ、upstream のレスポンスヘッダー、upstream のレスポンスボディはそれぞれの `*_timeout` の総時間上限で打ち切る。各 read には `read_timeout` と期限までの残り時間の短い方を、すべての書き込みには `write_timeout` を適用する
 - 以下はプロキシが処理する
   - hop-by-hop ヘッダーの除去と Via ヘッダーの付与
   - absolute-form から origin-form への request-target 変換
@@ -194,7 +199,7 @@ assert_eq!(url.path(), "/path?q=1");
 - ライブラリ全体: `cargo test -p shiguredo_tokio_http11 --lib`
 - クライアント: `cargo test -p shiguredo_tokio_http11 --test client`
 - サーバー: `cargo test -p shiguredo_tokio_http11 --test 'server_*'`
-- プロキシ: `cargo test -p shiguredo_tokio_http11 --test proxy --test proxy_connection_lifecycle`
+- プロキシ: `cargo test -p shiguredo_tokio_http11 --test proxy --test proxy_connection_lifecycle --test proxy_connection_timeout`
 - nginx を使う E2E: `cargo test -p shiguredo_tokio_http11 --test 'nginx_*'`
   - Docker (macOS では Apple Container) と curl が必要
 - 例のビルド: `cargo build -p examples`
