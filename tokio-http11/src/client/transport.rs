@@ -379,6 +379,8 @@ impl ResponseSession {
             // RFC 9110 Section 8.4 の Content-Encoding は適用順のコーディング
             // リストで、Section 5.3 により複数の同名フィールド行も受信順に
             // 結合される。すべてのヘッダー値を順に集め、展開器チェーンを構築する。
+            // 本実装は本リリース時点の RFC 9110 に基づく。将来の RFC 改訂や
+            // erratum で規則が変更される可能性がある。
             let encoding_values: Vec<&str> = head
                 .headers()
                 .iter()

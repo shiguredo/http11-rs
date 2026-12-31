@@ -29,8 +29,10 @@ const NOFLATE_FEED_CHUNK: usize = 4096;
 ///
 /// shiguredo_zstd は一括復号のため、悪意ある入力による過大なメモリ確保を
 /// 防ぐ目的で上限を設ける。呼び出し側でも展開後のサイズを検証する。
+/// shiguredo_zstd のデコーダーは 0 個以上の完全なフレーム列を連結して
+/// 展開するため、この上限は連結後の合計出力に適用される。
 /// 最終ボディとチェーンの上限 (`MAX_DECOMPRESSED_BODY`) と同じ値にしているが、
-/// こちらは zstd の 1 フレームの展開結果に適用する別の上限である。
+/// こちらは zstd 展開器の一括復号に適用する別の上限である。
 const ZSTD_MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
 
 /// 展開後のボディサイズと Content-Encoding チェーンのデータ上限
@@ -41,12 +43,14 @@ const ZSTD_MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
 /// メモリ枯渇を防ぐ。
 pub(crate) const MAX_DECOMPRESSED_BODY: usize = 64 * 1024 * 1024;
 
-/// Content-Encoding のコーディング数上限
+/// Content-Encoding の非 identity コーディング数上限
 ///
 /// コーディング数に比例して展開器と段の状態を確保するため、過大な数を拒否する。
 /// RFC 9110 Section 5.6.1.2 は空要素の過剰受理を拒否するよう求めているが、
 /// 非空コーディング数の上限は定めていないため、本実装の防衛上の上限とする。
-const MAX_CHAIN_CODINGS: usize = 16;
+/// 本実装は本リリース時点の RFC 9110 に基づく。将来の RFC 改訂や erratum で
+/// 規則が変更される可能性がある。
+const MAX_CHAIN_STAGES: usize = 16;
 
 /// チェーン全体で各段へ渡す累積データの上限
 ///
@@ -54,6 +58,12 @@ const MAX_CHAIN_CODINGS: usize = 16;
 /// 最終ボディの上限に加えて、隣接する段の入出力を同時に保持できる 1 段分の
 /// 余裕を確保しつつ、段数に比例した中間データの蓄積を防ぐ。
 const MAX_CHAIN_TOTAL_DATA: usize = MAX_DECOMPRESSED_BODY * 2;
+
+/// チェーン全体で同時に保持するデータの上限
+///
+/// 段間の未消費データと各展開器の内部バッファ (zstd の展開済み出力を含む) の
+/// 合計に適用する。段数に比例して内部バッファが積み上がるのを防ぐ。
+const MAX_CHAIN_BUFFERED: usize = MAX_DECOMPRESSED_BODY * 2;
 
 /// チェーン内の段間出力を受け取る作業バッファのサイズ
 const CHAIN_SCRATCH_CAP: usize = 8192;
@@ -290,6 +300,11 @@ impl Decompressor for ZstdDecompressor {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<CompressionStatus, CompressionError> {
+        if self.finished && !input.is_empty() {
+            return Err(CompressionError::InvalidData(
+                "unexpected data after end of zstd stream".to_string(),
+            ));
+        }
         if !self.finished {
             self.input.extend_from_slice(input);
             let mut decoder = shiguredo_zstd::decoder::Decoder::new();
@@ -299,6 +314,8 @@ impl Decompressor for ZstdDecompressor {
                     self.output = decoded;
                     self.output_pos = 0;
                     self.finished = true;
+                    // 展開済みの入力は不要になったので解放する。
+                    self.input = Vec::new();
                 }
                 Err(shiguredo_zstd::error::Error::UnexpectedEof)
                 | Err(shiguredo_zstd::error::Error::EmptyInput) => {
@@ -356,6 +373,29 @@ pub enum AnyDecompressor {
 }
 
 impl AnyDecompressor {
+    /// 内部に保持している未消費データのバイト数
+    fn buffered_len(&self) -> usize {
+        match self {
+            AnyDecompressor::None(_) => 0,
+            AnyDecompressor::Gzip(d) => d.decoder.output().len(),
+            AnyDecompressor::Deflate(d) => d.decoder.output().len(),
+            AnyDecompressor::Zstd(d) => d
+                .input
+                .len()
+                .saturating_add(d.output.len().saturating_sub(d.output_pos)),
+        }
+    }
+
+    /// 同じ種類の空の展開器を作る
+    fn fresh_same_kind(&self) -> Self {
+        match self {
+            AnyDecompressor::None(_) => AnyDecompressor::None(NoCompression::new()),
+            AnyDecompressor::Gzip(_) => AnyDecompressor::Gzip(Box::default()),
+            AnyDecompressor::Deflate(_) => AnyDecompressor::Deflate(Box::default()),
+            AnyDecompressor::Zstd(_) => AnyDecompressor::Zstd(Box::default()),
+        }
+    }
+
     /// Content-Encoding 文字列から展開器を生成する
     ///
     /// `""` / `"identity"` は `None` (= `NoCompression`) を返す。
@@ -415,7 +455,11 @@ impl Decompressor for AnyDecompressor {
 #[derive(Debug)]
 pub(crate) struct DecompressorChain {
     stages: Vec<ChainStage>,
-    /// すべての段へ受け入れたデータの合計
+    /// すべての段へ受け入れたデータの累積値
+    ///
+    /// 初段の入力は受け入れ時、中間段の出力は次段へ追加した時点で加算する。
+    /// 最終段の出力は transport 側の `MAX_DECOMPRESSED_BODY` で管理する。
+    /// 現在のメモリ使用量ではなく、チェーン全体で処理したデータ量である。
     total_data: usize,
 }
 
@@ -479,6 +523,8 @@ impl DecompressorChain {
     /// 値は受信順に処理し、各値を `ContentEncoding::parse` で解析する。
     /// 解析結果のコーディングは適用順に並んでいるため、逆順にして
     /// 展開器の段を構築する。`identity` は段を作らずスキップする。
+    /// 非 identity のコーディング数が上限を超えた場合、解析エラー、
+    /// 未対応コーディングの場合はエラーを返す。
     pub(crate) fn for_encoding_values<'a, I>(values: I) -> Result<Self, crate::Error>
     where
         I: IntoIterator<Item = &'a str>,
@@ -490,9 +536,9 @@ impl DecompressorChain {
                 if matches!(coding, ContentCoding::Identity) {
                     continue;
                 }
-                if codings.len() >= MAX_CHAIN_CODINGS {
+                if codings.len() >= MAX_CHAIN_STAGES {
                     return Err(CompressionError::InvalidData(format!(
-                        "too many Content-Encoding codings: max {MAX_CHAIN_CODINGS}"
+                        "too many Content-Encoding codings: max {MAX_CHAIN_STAGES}"
                     ))
                     .into());
                 }
@@ -568,7 +614,7 @@ impl DecompressorChain {
                 if stage.total_input > MAX_DECOMPRESSED_BODY {
                     return Err(chain_size_error());
                 }
-                if produced > 0 {
+                if produced > 0 || matches!(status, CompressionStatus::OutputFull { .. }) {
                     stage.produced_any = true;
                 }
                 if complete {
@@ -576,8 +622,10 @@ impl DecompressorChain {
                         return Err(trailing_data_error());
                     }
                     stage.completed = true;
-                    // 完了した段の展開器を破棄し、内部バッファを解放する。
-                    stage.decompressor = AnyDecompressor::None(NoCompression::new());
+                    // 完了した段の内部バッファを解放する。展開器の種別は
+                    // 保持し、reset() で再利用できるようにする。
+                    let fresh = stage.decompressor.fresh_same_kind();
+                    stage.decompressor = fresh;
                     stage.input.clear();
                     stage.input_pos = 0;
                 } else if stage.input_pos == stage.input.len() {
@@ -620,6 +668,7 @@ impl DecompressorChain {
                 if i == last && produced_total == output.len() {
                     return Ok(produced_total);
                 }
+                self.ensure_buffer_limit(MAX_CHAIN_BUFFERED)?;
             }
 
             if !progressed {
@@ -628,6 +677,24 @@ impl DecompressorChain {
         }
 
         Ok(produced_total)
+    }
+
+    /// チェーン全体で保持している未消費データの合計
+    fn buffered_len(&self) -> usize {
+        self.stages.iter().fold(0usize, |total, stage| {
+            total
+                .saturating_add(stage.pending_len())
+                .saturating_add(stage.decompressor.buffered_len())
+        })
+    }
+
+    /// チェーン全体の保持データが `limit` 以内であることを確認する
+    fn ensure_buffer_limit(&self, limit: usize) -> Result<(), CompressionError> {
+        if self.buffered_len() > limit {
+            Err(chain_size_error())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -674,6 +741,7 @@ impl Decompressor for DecompressorChain {
             if self.total_data > MAX_CHAIN_TOTAL_DATA {
                 return Err(chain_size_error());
             }
+            self.ensure_buffer_limit(MAX_CHAIN_BUFFERED)?;
         }
 
         let produced = self.pump(output)?;
@@ -973,12 +1041,12 @@ mod tests {
     /// Content-Encoding のコーディング数には上限がある
     #[test]
     fn test_decompress_chain_rejects_too_many_codings() {
-        let values = vec!["gzip"; MAX_CHAIN_CODINGS + 1];
+        let values = vec!["gzip"; MAX_CHAIN_STAGES + 1];
         assert!(
             DecompressorChain::for_encoding_values(values).is_err(),
             "上限を超えるコーディング数は拒否されるはず (実装バグ)"
         );
-        let values = vec!["gzip"; MAX_CHAIN_CODINGS];
+        let values = vec!["gzip"; MAX_CHAIN_STAGES];
         assert!(
             DecompressorChain::for_encoding_values(values).is_ok(),
             "上限以内のコーディング数は受理されるはず (実装バグ)"
@@ -1009,32 +1077,145 @@ mod tests {
         );
     }
 
-    /// 中間段へ渡す累積データが上限を超えるとエラーになる
+    /// 段ごとの累積入力が上限を超えるとエラーになる
     #[test]
-    fn test_decompress_chain_rejects_too_much_intermediate_data() {
-        // `None` 段は `for_encoding_values` では作られないが、上限に達する
-        // データを現実的な時間で通すために、テストでは 2 段のパススルーとして使う。
+    fn test_decompress_chain_rejects_too_much_per_stage_input() {
+        let data = vec![0u8; MAX_DECOMPRESSED_BODY + 1];
+        let compressed =
+            shiguredo_zstd::encoder::encode(&data).expect("zstd の圧縮は成功するはず (実装バグ)");
+        drop(data);
         let mut chain = DecompressorChain::new(vec![
-            AnyDecompressor::None(NoCompression::new()),
+            AnyDecompressor::Zstd(Box::new(
+                ZstdDecompressor::new().expect("zstd の展開器を生成できるはず (実装バグ)"),
+            )),
             AnyDecompressor::None(NoCompression::new()),
         ]);
-        let chunk = vec![b'x'; 1024 * 1024];
-        let mut output = vec![0u8; 1024 * 1024];
-        let chunks = MAX_DECOMPRESSED_BODY / chunk.len();
-        assert_eq!(chunks * chunk.len(), MAX_DECOMPRESSED_BODY);
-
-        for _ in 0..chunks {
-            chain
-                .decompress(&chunk, &mut output)
-                .expect("上限以内のチェーン展開は成功するはず (実装バグ)");
-        }
-
-        let error = chain
-            .decompress(b"x", &mut output)
-            .expect_err("中間段の累積データが上限を超えるとエラーになるはず (実装バグ)");
+        let error = decompress_in_chunks_with(&mut chain, &compressed, 1024, 1024 * 1024)
+            .expect_err("段ごとの累積入力が上限を超えるとエラーになるはず (実装バグ)");
         assert!(
             matches!(error, CompressionError::InvalidData(_)),
             "上限超過は InvalidData になるはず (実装バグ): {error:?}"
+        );
+    }
+
+    /// 完了した段は reset で同じ種類の展開器として再利用できる
+    #[test]
+    fn test_decompressor_chain_reset_reuses_decompressors() {
+        let original = b"reset decompressor chain ".repeat(50);
+        let gzip =
+            noflate::gzip::compress(&original).expect("gzip の圧縮は成功するはず (実装バグ)");
+        let mut chain = DecompressorChain::for_encoding_values(["gzip"])
+            .expect("Content-Encoding のチェーン構築は成功するはず (実装バグ)");
+        let mut output = vec![0u8; original.len() + 16];
+        let status = chain
+            .decompress(&gzip, &mut output)
+            .expect("1 回目の展開は成功するはず (実装バグ)");
+        assert!(
+            status.is_complete(),
+            "1 回目の展開は完了するはず (実装バグ)"
+        );
+        assert_eq!(
+            &output[..status.produced()],
+            original.as_slice(),
+            "1 回目の展開結果が元データと一致するはず (実装バグ)"
+        );
+
+        chain.reset();
+        output.fill(0);
+        let status = chain
+            .decompress(&gzip, &mut output)
+            .expect("reset 後の展開は成功するはず (実装バグ)");
+        assert!(
+            status.is_complete(),
+            "reset 後の展開は完了するはず (実装バグ)"
+        );
+        assert_eq!(
+            &output[..status.produced()],
+            original.as_slice(),
+            "reset 後の展開結果が元データと一致するはず (実装バグ)"
+        );
+    }
+
+    /// チェーンの保持データ量に zstd の内部出力が含まれる
+    #[test]
+    fn test_decompressor_chain_counts_internal_buffered_output() {
+        let original = vec![b'x'; 1024 * 1024];
+        let compressed = shiguredo_zstd::encoder::encode(&original)
+            .expect("zstd の圧縮は成功するはず (実装バグ)");
+        let mut chain = DecompressorChain::for_encoding_values(["zstd"])
+            .expect("Content-Encoding のチェーン構築は成功するはず (実装バグ)");
+        let mut output = [0u8; 64];
+        let status = chain
+            .decompress(&compressed, &mut output)
+            .expect("zstd の展開は成功するはず (実装バグ)");
+        assert!(
+            status.produced() > 0,
+            "出力バッファへ展開結果の先頭が書かれるはず (実装バグ)"
+        );
+        assert!(
+            chain.buffered_len() > 1024,
+            "zstd の内部出力が保持データ量に含まれるはず (実装バグ)"
+        );
+        let error = chain
+            .ensure_buffer_limit(1024)
+            .expect_err("内部出力が上限を超える場合はエラーになるはず (実装バグ)");
+        assert!(
+            matches!(error, CompressionError::InvalidData(_)),
+            "上限超過は InvalidData になるはず (実装バグ): {error:?}"
+        );
+    }
+
+    /// zstd ストリーム終端後の入力は拒否される
+    #[test]
+    fn test_zstd_rejects_input_after_stream_end() {
+        let original = b"zstd stream end ".repeat(50);
+        let compressed = shiguredo_zstd::encoder::encode(&original)
+            .expect("zstd の圧縮は成功するはず (実装バグ)");
+        let mut decompressor = AnyDecompressor::for_encoding("zstd")
+            .expect("zstd の展開器を生成できるはず (実装バグ)");
+        let mut output = vec![0u8; original.len() + 16];
+        let status = decompressor
+            .decompress(&compressed, &mut output)
+            .expect("zstd の展開は成功するはず (実装バグ)");
+        assert!(
+            status.is_complete(),
+            "zstd ストリームの展開は完了するはず (実装バグ)"
+        );
+        let error = decompressor
+            .decompress(b"x", &mut output)
+            .expect_err("zstd ストリーム終端後の入力はエラーになるはず (実装バグ)");
+        assert!(
+            matches!(error, CompressionError::InvalidData(_)),
+            "終端後の入力は InvalidData になるはず (実装バグ): {error:?}"
+        );
+    }
+
+    /// フレーム境界で分割された複数 zstd フレームは現状エラーになる
+    #[test]
+    fn test_decompress_chain_rejects_split_zstd_frames() {
+        // 現在の ZstdDecompressor は最初のフレーム完了で終了するため、
+        // フレーム境界で分割された後続フレームは拒否される。zstd 展開器の
+        // 改善時に複数フレームとして展開できるようになる。
+        let first = shiguredo_zstd::encoder::encode(&b"first zstd frame ".repeat(50))
+            .expect("zstd の圧縮は成功するはず (実装バグ)");
+        let second = shiguredo_zstd::encoder::encode(&b"second zstd frame ".repeat(50))
+            .expect("zstd の圧縮は成功するはず (実装バグ)");
+        let mut chain = DecompressorChain::for_encoding_values(["zstd"])
+            .expect("Content-Encoding のチェーン構築は成功するはず (実装バグ)");
+        let mut output = vec![0u8; 64 * 1024];
+        let status = chain
+            .decompress(&first, &mut output)
+            .expect("最初の zstd フレームは成功するはず (実装バグ)");
+        assert!(
+            status.is_complete(),
+            "最初の zstd フレームは完了するはず (実装バグ)"
+        );
+        let error = chain
+            .decompress(&second, &mut output)
+            .expect_err("分割された後続の zstd フレームは現状エラーになるはず (実装バグ)");
+        assert!(
+            matches!(error, CompressionError::InvalidData(_)),
+            "後続フレームは InvalidData になるはず (実装バグ): {error:?}"
         );
     }
 

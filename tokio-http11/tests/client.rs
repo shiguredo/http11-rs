@@ -107,7 +107,7 @@ async fn request_single_response(response: Vec<u8>) -> Result<Response, String> 
         http_request("127.0.0.1", port, "GET", &request_bytes),
     )
     .await
-    .expect("クライアントの受信がタイムアウトした")
+    .expect("クライアントの受信がタイムアウトした (実装バグ)")
     .map_err(|e| e.to_string());
     abort_server(server).await;
     result
