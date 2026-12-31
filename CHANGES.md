@@ -51,6 +51,11 @@
   - `ContentCoding::Other` をパターンマッチしていた利用者は `ContentCodingToken::as_str()` で文字列を取得する。`ContentCodingToken::new` は入力した ASCII 大文字を小文字化して保持する
   - `ContentEncoding::parse` の受理挙動と ASCII 小文字化は変更しない
   - @voluntas
+- [CHANGE] `shiguredo_tokio_http11` の `ServerConfig` と `ProxyConfig` に接続タイムアウトの公開フィールドを追加する
+  - `ServerConfig` に `request_header_timeout` (既定 30 秒)、`request_body_timeout` (既定 300 秒)、`write_timeout` (既定 30 秒) を追加する
+  - `ProxyConfig` に `request_header_timeout` (既定 30 秒)、`request_body_timeout` (既定 300 秒)、`response_header_timeout` (既定 30 秒)、`response_body_timeout` (既定 300 秒)、`read_timeout` (既定 30 秒)、`write_timeout` (既定 30 秒) を追加する
+  - 公開フィールド追加のため、構造体リテラルで構築している利用者は `..Default::default()` の追加が必要になる
+  - @voluntas
 - [ADD] QUERY メソッド (RFC 10008) と Accept-Query ヘッダー (RFC 10008 Section 3 / RFC 9651 Structured Fields) のサポートを追加する
   - `Method::QUERY` 定数を追加する (safe, idempotent)
   - `accept_query::AcceptQuery` / `accept_query::MediaRangeItem` / `accept_query::AcceptQueryError` を追加する
@@ -209,6 +214,10 @@
 - [FIX] MultipartParser がパート先頭の空行を読み飛ばして後続をヘッダーとして受理するのを修正する
   - ヘッダー部の先頭が空行の場合はヘッダー部が空であるとして `MissingContentDisposition` で拒否する
   - ヘッダー行の空行スキップを削除し、境界行の直後に空行が 1 つだけ続く入力も、従来の `Incomplete` や `InvalidHeader` から `MissingContentDisposition` に変更する
+  - @voluntas
+- [FIX] `shiguredo_tokio_http11` の server / proxy が遅いクライアントや応答しない upstream で接続枠を長時間占有できるのを修正する
+  - ヘッダー完了・ボディ完了までの総時間上限と、すべての `write_all` / `flush` のタイムアウトを追加する
+  - `keep_alive_timeout` を接続直後とリクエスト完了後のアイドル待機に限定する
   - @voluntas
 
 ### misc

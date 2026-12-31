@@ -4,7 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-proxy-upgrade-tunnel-timeout
 - Polished: {YYYY-MM-DD}
-- Deps-Open: 0176
+- Deps-Closed: 0176
 
 ## 目的
 

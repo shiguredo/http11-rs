@@ -1,7 +1,7 @@
 # tokio-http11 の server / proxy が遅いクライアントで接続枠を長時間占有できるのを修正する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-31
 - Branch: feature/fix-tokio-http11-slow-connection-timeouts
 - Polished: 2026-12-31
 
@@ -102,3 +102,26 @@
 - issues/0185-change-server-request-body-limit.md (open。`ServerConfig` への公開フィールド追加の前例)
 - issues/closed/0187-fix-client-response-total-timeout.md
 - issues/0156-fix-tokio-http11-tls-close-notify.md (open)
+
+## 解決方法
+
+- `tokio-http11/src/server.rs` の `ServerConfig` に `request_header_timeout` (既定 30 秒)、`request_body_timeout` (既定 300 秒)、`write_timeout` (既定 30 秒) を追加した。`keep_alive_timeout` は接続直後とリクエスト完了後の先頭バイト待ちに限定し、ヘッダー受信途中とボディ受信途中には適用しない。
+  - 最初の 1 バイトを受信した時点でヘッダーのデッドラインを開始し、ヘッダー完了時点でボディのデッドラインに切り替える。パイプラインされた次リクエストは、すでにバッファにある場合に処理開始時点からヘッダーのデッドラインを開始する。
+  - `Expect: 100-continue` の書き込みはヘッダー完了後に開始するボディのデッドラインの経過に含め、書き込み自体は `write_timeout` で打ち切る。
+  - すべての `write_all` / `flush` を `write_timeout` でラップし、`write_response` で接続終了の判定と "Write timeout" ログを集約した。`write_timeout` が 0 でも、データがすでに届いているアイドル待機の read は成功する。
+- `tokio-http11/src/proxy.rs` の `ProxyConfig` に `request_header_timeout` (30 秒)、`request_body_timeout` (300 秒)、`response_header_timeout` (30 秒)、`response_body_timeout` (300 秒)、`read_timeout` (30 秒)、`write_timeout` (30 秒) を追加した。`IO_TIMEOUT` を `read_timeout` に置き換えた。
+  - downstream のリクエストヘッダーは接続開始、downstream のボディはヘッダー完了、upstream のレスポンスヘッダーはリクエスト送信完了、upstream のレスポンスボディはヘッダー完了からデッドラインを開始する。各 read にはデッドラインまでの残り時間と `read_timeout` の短い方を適用する。
+  - すべての `write_all` / `flush` (405 応答、100 Continue、upstream へのリクエスト送信、101 の leftover と client_early_data、close-delimited / chunked の転送、informational 応答を含む) に `write_timeout` を適用した。101 後の `copy_bidirectional` によるトンネル転送は変更していない。
+  - `read_with_timeout` のタイムアウトメッセージをフェーズ名 (`request header timeout`、`request body timeout`、`upstream response header timeout`、`upstream response body timeout` など) に統一した。
+- `tokio-http11/src/timeout.rs` に `deadline_after`、`write_all_with_timeout`、`flush_with_timeout` を追加し、server と proxy で共有した。`write_all_with_timeout` は 64 KiB 単位に分割して書き込むため、書き込みが進み続ける限り送信全体の総時間は制限されず、`write_timeout` は 1 回の書き込みの上限になる。`checked_add` が失敗する極端な値ではそのフェーズのデッドラインを設けない。
+- 結合テストを追加した。
+  - `tokio-http11/tests/server_connection_timeout.rs` (10 件): slowloris、ボディ停止、ボディ送信継続、keep-alive アイドル切断、最初のリクエスト・次のリクエスト・パイプライン済みリクエストの遅いヘッダー受理、write_timeout による permit 解放、ヘッダータイムアウトによる permit 解放、`keep_alive_timeout = 0` で到着済みリクエストの処理。
+  - `tokio-http11/tests/proxy_connection_timeout.rs` (11 件): downstream の slowloris、downstream のボディ停止と送信継続、upstream のレスポンスヘッダー・ボディ停止、downstream と upstream の各 read への `read_timeout` 適用 (ヘッダーとボディ)、write_timeout による permit 解放、ヘッダータイムアウトによる permit 解放。
+  - `tokio-http11/src/timeout.rs` の単体テスト (4 件): 書き込みの進捗継続、write_all / flush のタイムアウト、`deadline_after(Duration::MAX)`。
+  - `tokio-http11/tests/helpers.rs` に設定付きの server / proxy 起動、`read_until_close`、`assert_connection_closed`、`abort_task` を追加し、reverse proxy 起動の重複を整理した。write_timeout テストはクライアントの受信バッファを小さくし、permit 解放を期限付きの再試行で確認する。
+- `skills/shiguredo-tokio-http11/SKILL.md` に既定値、タイムアウトの説明、101 トンネルが書き込みタイムアウトの対象外であること、`timeout.rs` の対応関係、テスト選択コマンドを追記した。`CHANGES.md` の `## develop` に `[CHANGE]` (公開フィールド追加) と `[FIX]` を追記した。
+- 検証:
+  - `make fmt`、`make clippy`、`make check`、`cargo test --workspace --exclude shiguredo_tokio_http11`、`cargo test -p shiguredo_tokio_http11 --lib` (48 passed) が成功した。
+  - nginx 以外の `shiguredo_tokio_http11` 結合テスト (client 6、proxy 6、proxy_connection_lifecycle 1、proxy_connection_timeout 11、server_connection_lifecycle 2、server_connection_timeout 10、server_http_basic 8、server_http_compression 9、server_http_keep_alive 3、server_http_upload 3、server_https_tls 4 passed) が成功した。
+  - nginx テストの `--no-run` と、変更ファイルに対する `prek run --files` が成功した。nginx を含む E2E テストはローカルで実行せず CI の e2e-test で確認する。
+- review-diff-code を 3 周と最終確認パスで実施し、致命的・重要な指摘は 0 件だった。

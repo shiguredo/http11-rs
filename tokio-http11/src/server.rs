@@ -12,14 +12,16 @@ use std::time::Duration;
 use shiguredo_http11::{
     BodyKind, BodyProgress, Method, Request, RequestDecoder, RequestHead, Response, StatusCode,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info};
 
 use crate::Error;
+use crate::timeout::{deadline_after, flush_with_timeout, write_all_with_timeout};
 
 pub mod compression;
 pub mod date;
@@ -27,6 +29,12 @@ pub mod tls;
 
 /// Keep-Alive 接続で次のリクエストを待つタイムアウト
 const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// リクエストのヘッダー受信開始から完了までの総時間上限
+const DEFAULT_REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// リクエストのヘッダー完了からボディ完了までの総時間上限
+const DEFAULT_REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(300);
+/// 1 回の write_all / flush のタイムアウト
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 1 接続で処理する最大リクエスト数
 const DEFAULT_MAX_REQUESTS: u32 = 1000;
 /// graceful shutdown 時に実行中タスクを待つタイムアウト
@@ -42,7 +50,26 @@ const READ_CHUNK: usize = 8192;
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// Keep-Alive 接続で次のリクエストを待つタイムアウト
+    ///
+    /// 接続直後とリクエスト完了後に、次のリクエストの先頭バイトを待つ
+    /// アイドル待機にだけ適用する。ヘッダー受信途中やボディ受信途中には
+    /// 適用しない。既定値は 60 秒。
     pub keep_alive_timeout: Duration,
+    /// リクエストのヘッダー受信開始から完了までの総時間上限
+    ///
+    /// 最初の 1 バイトを受信した時点から計測する。すでにバッファに次の
+    /// リクエストのデータがある場合は、そのリクエストの処理を開始した時点から
+    /// 計測する。既定値は 30 秒。
+    pub request_header_timeout: Duration,
+    /// リクエストのヘッダー完了からボディ完了までの総時間上限
+    ///
+    /// ボディがないリクエストでは使用しない。既定値は 300 秒。
+    pub request_body_timeout: Duration,
+    /// 1 回の `write_all` / `flush` のタイムアウト
+    ///
+    /// 大きな応答は分割して書き込むため、書き込みが進み続ける限り送信全体の
+    /// 総時間は制限されない。既定値は 30 秒。
+    pub write_timeout: Duration,
     /// 1 接続で処理する最大リクエスト数
     pub max_requests: u32,
     /// 同時接続数の上限
@@ -57,6 +84,9 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             keep_alive_timeout: DEFAULT_KEEP_ALIVE_TIMEOUT,
+            request_header_timeout: DEFAULT_REQUEST_HEADER_TIMEOUT,
+            request_body_timeout: DEFAULT_REQUEST_BODY_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
             max_requests: DEFAULT_MAX_REQUESTS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
@@ -235,6 +265,75 @@ where
     Ok(())
 }
 
+/// デッドライン付きで 1 回読み取る
+///
+/// デッドラインが `None` の場合はタイムアウトなしで待つ。
+/// 期限を過ぎている場合とタイムアウトした場合は待機を打ち切り `Ok(None)` を返す。
+async fn read_until<S>(
+    reader: &mut S,
+    buf: &mut [u8],
+    deadline: Option<Instant>,
+) -> std::io::Result<Option<usize>>
+where
+    S: AsyncRead + Unpin,
+{
+    let Some(deadline) = deadline else {
+        return reader.read(buf).await.map(Some);
+    };
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Ok(None);
+    };
+    if remaining.is_zero() {
+        return Ok(None);
+    }
+    match tokio::time::timeout(remaining, reader.read(buf)).await {
+        Ok(result) => result.map(Some),
+        Err(_) => Ok(None),
+    }
+}
+
+/// 書き込みがタイムアウトした場合はログを出して `Ok(false)` を返す
+///
+/// I/O エラーの場合は `Err` を返す。
+async fn write_response<W>(
+    writer: &mut W,
+    bytes: &[u8],
+    timeout: Duration,
+    peer_addr: SocketAddr,
+    tls: bool,
+) -> Result<bool, Error>
+where
+    W: AsyncWrite + Unpin,
+{
+    match write_all_with_timeout(writer, bytes, timeout).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            info!(peer_addr = %peer_addr, tls = tls, "Write timeout");
+            return Ok(false);
+        }
+        Err(e) => return Err(e.into()),
+    }
+    match flush_with_timeout(writer, timeout).await {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            info!(peer_addr = %peer_addr, tls = tls, "Write timeout");
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// 読み取り待機の種類 (適用するデッドラインとタイムアウトのログに使う)
+#[derive(Debug, Clone, Copy)]
+enum ReadWait {
+    /// 次リクエストの先頭バイト待ち (Keep-Alive)
+    KeepAlive,
+    /// リクエストヘッダーの受信
+    RequestHeader,
+    /// リクエストボディの受信
+    RequestBody,
+}
+
 async fn handle_connection<S, H>(
     stream: S,
     handler: Arc<H>,
@@ -256,8 +355,15 @@ where
         request_count: 0,
         max_requests: config.max_requests,
         keep_alive_timeout: config.keep_alive_timeout,
+        write_timeout: config.write_timeout,
     };
     let mut state = StreamingState::new();
+    // リクエストヘッダーのデッドライン。最初の 1 バイトを受信した時点で開始する。
+    // `header_started` は、処理対象のリクエストのヘッダー受信を開始したかどうかを表す。
+    let mut header_started = false;
+    let mut header_deadline: Option<Instant> = None;
+    // リクエストボディのデッドライン。ヘッダー完了時に開始する。
+    let mut body_deadline: Option<Instant> = None;
 
     loop {
         let want = decoder.available_buf().min(READ_CHUNK);
@@ -266,50 +372,100 @@ where
             break;
         }
         let buf = decoder.mut_buf(want)?;
-        let read_result =
-            tokio::time::timeout(conn_state.keep_alive_timeout, reader.read(buf)).await;
-
+        let wait = if state.head.is_some() {
+            ReadWait::RequestBody
+        } else if header_started {
+            ReadWait::RequestHeader
+        } else {
+            ReadWait::KeepAlive
+        };
+        let read_result = match wait {
+            // アイドル待機は期限の事前判定をせず、read を先に poll する。
+            // データがすでに届いていれば keep_alive_timeout が 0 でも読める。
+            ReadWait::KeepAlive => {
+                match tokio::time::timeout(conn_state.keep_alive_timeout, reader.read(buf)).await {
+                    Ok(result) => result.map(Some),
+                    Err(_) => Ok(None),
+                }
+            }
+            ReadWait::RequestHeader => read_until(&mut reader, buf, header_deadline).await,
+            ReadWait::RequestBody => read_until(&mut reader, buf, body_deadline).await,
+        };
         let n = match read_result {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
+            Ok(Some(0)) => {
+                decoder.advance_buf(0);
+                info!(peer_addr = %peer_addr, tls = tls, "Connection closed by client");
+                break;
+            }
+            Ok(Some(n)) => n,
+            Ok(None) => {
+                decoder.advance_buf(0);
+                match wait {
+                    ReadWait::KeepAlive => {
+                        info!(peer_addr = %peer_addr, tls = tls, "Keep-Alive timeout")
+                    }
+                    ReadWait::RequestHeader => {
+                        info!(peer_addr = %peer_addr, tls = tls, "Request header timeout")
+                    }
+                    ReadWait::RequestBody => {
+                        info!(peer_addr = %peer_addr, tls = tls, "Request body timeout")
+                    }
+                }
+                break;
+            }
+            Err(e) => {
                 decoder.advance_buf(0);
                 error!(peer_addr = %peer_addr, tls = tls, error = %e, "Read error");
                 break;
             }
-            Err(_) => {
-                decoder.advance_buf(0);
-                info!(peer_addr = %peer_addr, tls = tls, "Keep-Alive timeout");
-                break;
-            }
         };
 
-        if n == 0 {
-            decoder.advance_buf(0);
-            info!(peer_addr = %peer_addr, tls = tls, "Connection closed by client");
-            break;
-        }
-
         decoder.advance_buf(n);
+        if matches!(wait, ReadWait::KeepAlive) {
+            // 最初の 1 バイトを受信したので、リクエストヘッダーのデッドラインを開始する。
+            header_started = true;
+            header_deadline = deadline_after(config.request_header_timeout);
+        }
 
         loop {
             if state.head.is_none() {
                 match decoder.decode_headers()? {
                     Some((h, k)) => {
+                        // ヘッダーが完了した時点でボディのデッドラインを開始する。
+                        // Expect への応答書き込みに要した時間は、後続のボディ read の
+                        // 残り時間に含まれる。
+                        header_started = false;
+                        header_deadline = None;
+                        body_deadline = deadline_after(config.request_body_timeout);
                         match expect_action(&h) {
                             ExpectAction::Unsupported => {
                                 let response =
                                     Response::with_status(StatusCode::EXPECTATION_FAILED)
                                         .header("Content-Length", "0")?
                                         .header("Connection", "close")?;
-                                writer.write_all(&response.encode()?).await?;
-                                writer.flush().await?;
+                                write_response(
+                                    &mut writer,
+                                    &response.encode()?,
+                                    config.write_timeout,
+                                    peer_addr,
+                                    tls,
+                                )
+                                .await?;
                                 return Ok(());
                             }
                             ExpectAction::Continue => {
                                 // ボディを持つリクエストでのみ 100 Continue を送る。
-                                if matches!(k, BodyKind::ContentLength(_) | BodyKind::Chunked) {
-                                    writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
-                                    writer.flush().await?;
+                                if matches!(k, BodyKind::ContentLength(_) | BodyKind::Chunked)
+                                    && !write_response(
+                                        &mut writer,
+                                        b"HTTP/1.1 100 Continue\r\n\r\n",
+                                        config.write_timeout,
+                                        peer_addr,
+                                        tls,
+                                    )
+                                    .await?
+                                {
+                                    return Ok(());
                                 }
                             }
                             ExpectAction::None => {}
@@ -347,6 +503,16 @@ where
             if !keep_alive {
                 return Ok(());
             }
+            // 次のリクエストの待機に戻る。バッファに残ったデータは次のリクエストの
+            // 先頭として扱い、すでに受信を開始したものとしてヘッダーのデッドラインを
+            // 開始する。
+            header_started = false;
+            header_deadline = None;
+            body_deadline = None;
+            if !decoder.remaining().is_empty() {
+                header_started = true;
+                header_deadline = deadline_after(config.request_header_timeout);
+            }
         }
     }
 
@@ -358,6 +524,7 @@ struct ConnectionState {
     request_count: u32,
     max_requests: u32,
     keep_alive_timeout: Duration,
+    write_timeout: Duration,
 }
 
 /// ストリーミングデコードの状態
@@ -389,7 +556,7 @@ async fn serve_request<H>(
     state: &mut StreamingState,
     conn_state: &mut ConnectionState,
     handler: &Arc<H>,
-    writer: &mut (impl AsyncWriteExt + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
     peer_addr: SocketAddr,
     tls: bool,
     shutting_down: bool,
@@ -419,8 +586,14 @@ where
         let response = Response::with_status(StatusCode::NOT_IMPLEMENTED)
             .header("Content-Length", "0")?
             .header("Connection", "close")?;
-        writer.write_all(&response.encode()?).await?;
-        writer.flush().await?;
+        write_response(
+            writer,
+            &response.encode()?,
+            conn_state.write_timeout,
+            peer_addr,
+            tls,
+        )
+        .await?;
         return Ok(false);
     }
 
@@ -461,8 +634,17 @@ where
         response.set_header("Connection", "close")?;
     }
     let response_bytes = response.encode()?;
-    writer.write_all(&response_bytes).await?;
-    writer.flush().await?;
+    if !write_response(
+        writer,
+        &response_bytes,
+        conn_state.write_timeout,
+        peer_addr,
+        tls,
+    )
+    .await?
+    {
+        return Ok(false);
+    }
 
     if shutting_down {
         info!(peer_addr = %peer_addr, tls = tls, "Connection close (shutting down)");
