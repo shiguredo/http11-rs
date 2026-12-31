@@ -65,12 +65,8 @@ async fn abort_server(server: JoinHandle<()>) {
 }
 
 /// 1 接続だけ受け付けて固定の応答を返すローカルサーバーを起動する
-async fn spawn_single_response_server(response: &'static [u8]) -> (u16, JoinHandle<()>) {
-    spawn_single_response_server_with_response(response.to_vec()).await
-}
-
-/// 1 接続だけ受け付けて固定の応答を返すローカルサーバーを起動する
-async fn spawn_single_response_server_with_response(response: Vec<u8>) -> (u16, JoinHandle<()>) {
+async fn spawn_single_response_server(response: impl AsRef<[u8]>) -> (u16, JoinHandle<()>) {
+    let response = response.as_ref().to_vec();
     let (listener, port) = bind_local_listener().await;
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener
@@ -104,7 +100,7 @@ fn response_with_encoding(encoding_values: &[&str], body: &[u8]) -> Vec<u8> {
 
 /// 1 接続 1 応答のローカルサーバーへリクエストを送り、結果を返す
 async fn request_single_response(response: Vec<u8>) -> Result<Response, String> {
-    let (port, server) = spawn_single_response_server_with_response(response).await;
+    let (port, server) = spawn_single_response_server(response).await;
     let request_bytes = build_get_request();
     let result = tokio::time::timeout(
         READ_TIMEOUT,
@@ -160,6 +156,17 @@ async fn multiple_content_encoding_headers_are_decoded_in_order() {
         original.as_slice(),
         "identity と gzip の複数ヘッダーが 1 回だけ展開されるはず (実装バグ)"
     );
+
+    let deflate = noflate::zlib::compress(&gzip)
+        .expect("テストデータの deflate 圧縮は成功するはず (実装バグ)");
+    let response = request_single_response(response_with_encoding(&["gzip", "deflate"], &deflate))
+        .await
+        .expect("2 つの非 identity ヘッダーの応答は成功するはず (実装バグ)");
+    assert_eq!(
+        response.body_bytes().unwrap_or(&[]),
+        original.as_slice(),
+        "2 つの非 identity ヘッダーが受信順に展開されるはず (実装バグ)"
+    );
 }
 
 /// Content-Encoding のチェーンが逆順に展開される
@@ -200,7 +207,7 @@ async fn unknown_content_encoding_is_rejected() {
         .expect_err("未知の Content-Encoding は失敗するはず (実装バグ)");
     assert!(
         error.contains("unsupported Content-Encoding: br"),
-        "未知のコーディングのエラーメッセージが異なる: {error}"
+        "未知のコーディングのエラーメッセージが異なる: {error} (実装バグ)"
     );
 }
 
@@ -212,11 +219,11 @@ async fn content_encoding_with_non_ascii_ows_is_rejected() {
         .expect_err("Unicode 空白を含む Content-Encoding は失敗するはず (実装バグ)");
     assert!(
         error.contains("invalid Content-Encoding"),
-        "不正な Content-Encoding のエラーメッセージが異なる: {error}"
+        "不正な Content-Encoding のエラーメッセージが異なる: {error} (実装バグ)"
     );
     assert!(
         !error.contains('\u{00A0}'),
-        "エラーメッセージに Unicode 空白が含まれてはならない: {error}"
+        "エラーメッセージに Unicode 空白が含まれてはならない: {error} (実装バグ)"
     );
 }
 

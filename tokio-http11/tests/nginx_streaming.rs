@@ -4,7 +4,7 @@
 //!   - `Transfer-Encoding: chunked` 受信 + gzip 展開 (chunked decoder + decompressor の合流経路)
 //!   - 1 MiB のボディを Content-Length 経由で完全受信する (`BodyKind::Length`)
 //!   - `keepalive_timeout 0` で nginx が `Connection: close` を返す (close 終端の挙動確認)
-//!   - 1 MiB クラスの gzip 圧縮ボディを `AnyDecompressor` 経路で 8 KiB 出力
+//!   - 1 MiB クラスの gzip 圧縮ボディを `DecompressorChain` 経路で 8 KiB 出力
 //!     バッファでストリーミング展開できることを検証 (transport.rs の堅牢性確認)
 //!   - `ResponseDecoder::peek_body_decompressed` 経路を使って 8 KiB バッファで
 //!     1 MiB クラスの gzip 圧縮ボディを段階的に展開できることを検証
@@ -129,7 +129,7 @@ async fn chunked_response_decoded_properly() {
         "Transfer-Encoding は chunked であるべき (gzip フィルタが Content-Length を破棄するため)"
     );
 
-    // body_bytes() は transport.rs 内で AnyDecompressor によりストリーミング展開済み
+    // body_bytes() は transport.rs 内で DecompressorChain によりストリーミング展開済み
     let received = response.body_bytes().expect("ボディバイトを取得できるべき");
     let recovered = std::str::from_utf8(received).expect("解凍ボディは UTF-8 であるべき");
     assert_eq!(recovered, body_text);
@@ -196,7 +196,7 @@ async fn connection_close_terminates_request() {
     assert_eq!(body, b"<html><body>hello</body></html>");
 }
 
-/// 1 MiB クラスの gzip 圧縮ボディを `transport.rs` (= `AnyDecompressor` 経路) で
+/// 1 MiB クラスの gzip 圧縮ボディを `transport.rs` (= `DecompressorChain` 経路) で
 /// 受信し、ストリーミング展開が完全 / 正確に行われることを検証する
 ///
 /// transport.rs は内部で 8 KiB の出力バッファを使うため、複数 OutputFull を経由して
